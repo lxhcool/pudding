@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Version>0.1.121</Version>
+    <StartupObject>Pudding.EntryPoint</StartupObject>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>assets\Pudding.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.ConserveMemory" Value="5" />
+    <Compile Remove="tools\**\*.cs" />
+    <Page Remove="tools\**\*.xaml" />
+    <Resource Include="assets\Pudding.png" />
+    <None Update="assets\Pudding.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="dock-style.json" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="licenses\Hugeicons.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(PuddingPreview)' == 'true'">
+    <AssemblyMetadata Include="PuddingPreviewStylePath" Value="$(MSBuildProjectDirectory)\dock-style.json" />
+  </ItemGroup>
+</Project>

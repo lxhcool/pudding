@@ -1,0 +1,194 @@
+<UserControl x:Class="Pudding.Lighting.LightingView" x:ClassModifier="internal"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Foreground="{DynamicResource TextBrush}" FontFamily="Segoe UI, Microsoft YaHei UI" FontSize="12"
+    UseLayoutRounding="True" FocusVisualStyle="{x:Null}">
+    <UserControl.Resources>
+        <Style x:Key="LightPowerSwitch" TargetType="ToggleButton">
+            <Setter Property="Width" Value="40"/><Setter Property="Height" Value="30"/><Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToggleButton">
+                <Grid Background="Transparent"><Border x:Name="Track" Width="30" Height="17" CornerRadius="8.5" Background="#30FFFFFF" BorderBrush="Transparent" BorderThickness="1">
+                    <Ellipse x:Name="Thumb" Width="11" Height="11" Fill="#BAB4C1" HorizontalAlignment="Left" Margin="2,0"/>
+                </Border></Grid>
+                <ControlTemplate.Triggers>
+                    <Trigger Property="IsChecked" Value="True"><Setter TargetName="Track" Property="Background" Value="#10B981"/><Setter TargetName="Track" Property="BorderBrush" Value="#5534D399"/><Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/><Setter TargetName="Thumb" Property="Fill" Value="#FFFFFF"/></Trigger>
+                    <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Track" Property="BorderBrush" Value="#6EE7B7"/></Trigger>
+                    <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Track" Property="Opacity" Value="0.4"/></Trigger>
+                </ControlTemplate.Triggers>
+            </ControlTemplate></Setter.Value></Setter>
+        </Style>
+        <SolidColorBrush x:Key="LightingMuted" Color="#9898A4" />
+        <Style x:Key="RecipeInput" TargetType="TextBox">
+            <Setter Property="Foreground" Value="#F4F4F6"/><Setter Property="Background" Value="#16161A"/><Setter Property="BorderBrush" Value="#2E2E38"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CaretBrush" Value="White"/><Setter Property="Padding" Value="7,6"/><Setter Property="FontSize" Value="11.5"/>
+        </Style>
+        <Style x:Key="LightButton" TargetType="Button">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Background" Value="#0DFFFFFF" />
+            <Setter Property="BorderBrush" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Padding" Value="9,6" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="Button">
+                    <Border x:Name="Surface" CornerRadius="7" Background="{TemplateBinding Background}"
+                        BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="#24FFFFFF" /></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Surface" Property="Opacity" Value="0.65" /></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Surface" Property="BorderBrush" Value="#B8FFFFFF" /></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Surface" Property="Opacity" Value="0.35" /></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+        <Style x:Key="LightSegment" TargetType="Button" BasedOn="{StaticResource LightButton}">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Padding" Value="0,6" />
+        </Style>
+        <Style x:Key="LightTrackPart" TargetType="RepeatButton">
+            <Setter Property="Focusable" Value="False" />
+            <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Background="Transparent" /></ControlTemplate></Setter.Value></Setter>
+        </Style>
+        <Style x:Key="LightSlider" TargetType="Slider">
+            <Setter Property="Height" Value="28" />
+            <Setter Property="Background" Value="#3AFFFFFF" />
+            <Setter Property="IsMoveToPointEnabled" Value="False" />
+            <EventSetter Event="PreviewMouseLeftButtonDown" Handler="BeginSliderDrag" />
+            <EventSetter Event="PreviewMouseMove" Handler="MoveSliderDrag" />
+            <EventSetter Event="PreviewMouseLeftButtonUp" Handler="FinishSliderDrag" />
+            <EventSetter Event="LostMouseCapture" Handler="SliderCaptureLost" />
+            <EventSetter Event="PreviewKeyDown" Handler="SliderKeyDown" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template"><Setter.Value>
+                <ControlTemplate TargetType="Slider">
+                    <Grid Margin="7,0" Background="Transparent">
+                        <Border Height="7" CornerRadius="3.5" Background="{TemplateBinding Background}" />
+                        <Track x:Name="PART_Track">
+                            <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource LightTrackPart}" Command="Slider.DecreaseLarge" /></Track.DecreaseRepeatButton>
+                            <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource LightTrackPart}" Command="Slider.IncreaseLarge" /></Track.IncreaseRepeatButton>
+                            <Track.Thumb><Thumb Width="14" Height="28" Cursor="Hand"><Thumb.Template><ControlTemplate TargetType="Thumb">
+                                <Grid Background="Transparent"><Ellipse Width="14" Height="14" Fill="#F6F2F8" Stroke="#60000000" StrokeThickness="1" /></Grid>
+                            </ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+                        </Track>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value></Setter>
+        </Style>
+    </UserControl.Resources>
+    <StackPanel Margin="7,1,7,4">
+        <StackPanel x:Name="ConnectPanel" Visibility="Collapsed" Margin="0,8,0,4">
+            <Border Width="44" Height="44" CornerRadius="14" Background="#133329" BorderBrush="#2834D399" BorderThickness="1" HorizontalAlignment="Center" Margin="0,0,0,13">
+                <Viewbox Width="22" Height="22"><Canvas Width="24" Height="24"><Path Stroke="#34D399" StrokeThickness="1.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    Data="M 9,18 H 15 M 10,21 H 14 M 8,14 C 3,10 6,3 12,3 C 18,3 21,10 16,14 L 15,16 H 9 Z" /></Canvas></Viewbox>
+            </Border>
+            <TextBlock Text="把灯光放在手边" FontSize="15" FontWeight="Medium" HorizontalAlignment="Center" />
+            <TextBlock Text="连接米家，调出喜欢的颜色。" Foreground="{StaticResource LightingMuted}" HorizontalAlignment="Center" Margin="0,7,0,16" />
+            <Border x:Name="QrSurface" Background="White" CornerRadius="10" Padding="8" Width="176" Height="176" HorizontalAlignment="Center" Visibility="Collapsed" Margin="0,0,0,12">
+                <Image x:Name="QrImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
+            </Border>
+            <Button x:Name="LoginButton" Style="{StaticResource LightButton}" Content="连接米家" Click="LoginClicked" HorizontalAlignment="Center" MinWidth="116" />
+        </StackPanel>
+        <StackPanel x:Name="DevicePanel" Visibility="Collapsed">
+            <Grid Margin="0,2,0,14">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="40"/></Grid.ColumnDefinitions>
+                <StackPanel VerticalAlignment="Center">
+                    <Button x:Name="DevicePicker" HorizontalContentAlignment="Left" Padding="0,2" Background="Transparent" Style="{StaticResource LightButton}" Click="ChooseDevice" ToolTip="选择灯具" AutomationProperties.Name="选择灯具">
+                        <StackPanel Orientation="Horizontal"><TextBlock x:Name="DeviceName" Text="米家灯具" FontSize="13" FontWeight="Medium" MaxWidth="182" TextTrimming="CharacterEllipsis" /><TextBlock x:Name="DeviceChevron" Text="⌄" Foreground="{StaticResource LightingMuted}" Margin="5,0,0,0" /></StackPanel>
+                    </Button>
+                    <StackPanel Orientation="Horizontal" Margin="0,3,0,0"><Ellipse x:Name="OnlineDot" Width="4" Height="4" Fill="#A5C6AA" Margin="1,0,5,0"/><TextBlock x:Name="DeviceState" Foreground="{StaticResource LightingMuted}" FontSize="10.5" Text="正在连接" /></StackPanel>
+                </StackPanel>
+                <ToggleButton x:Name="PowerSwitch" Grid.Column="1" Style="{StaticResource LightPowerSwitch}" Click="TogglePower" AutomationProperties.Name="灯光开关" ToolTip="灯光开关" />
+            </Grid>
+            <Grid x:Name="ModeTabs" Margin="0,0,0,12">
+                <Border Background="#16161A" BorderBrush="#2B2B33" BorderThickness="1" CornerRadius="9" />
+                <UniformGrid Columns="4" Margin="3">
+                    <Button x:Name="ColorTab" Style="{StaticResource LightSegment}" Content="彩光" Tag="color" Click="ChangeTab" />
+                    <Button x:Name="WhiteTab" Style="{StaticResource LightSegment}" Content="白光" Tag="white" Click="ChangeTab" />
+                    <Button x:Name="SceneTab" Style="{StaticResource LightSegment}" Content="场景" Tag="scene" Click="ChangeTab" />
+                    <Button x:Name="RecipesTab" Style="{StaticResource LightSegment}" Content="我的" Tag="custom" Click="ChangeTab" />
+                </UniformGrid>
+            </Grid>
+            <StackPanel x:Name="ColorPanel">
+                <Grid x:Name="ColorPlane" Height="126" Cursor="Cross" MouseLeftButtonDown="StartColor" MouseMove="MoveColor" MouseLeftButtonUp="FinishColor" LostMouseCapture="ColorCaptureLost" SizeChanged="ColorPlaneSizeChanged" AutomationProperties.Name="颜色选择区域">
+                    <Border x:Name="HueSurface" CornerRadius="9" Background="Red" />
+                    <Border CornerRadius="9"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="White" Offset="0"/><GradientStop Color="#00FFFFFF" Offset="1"/></LinearGradientBrush></Border.Background></Border>
+                    <Border CornerRadius="9"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#00000000" Offset="0"/><GradientStop Color="Black" Offset="1"/></LinearGradientBrush></Border.Background></Border>
+                    <Canvas IsHitTestVisible="False"><Ellipse x:Name="ColorCursor" Width="12" Height="12" Stroke="White" StrokeThickness="2" Fill="#10000000"><Ellipse.Effect><DropShadowEffect BlurRadius="3" ShadowDepth="0" Opacity="0.5" /></Ellipse.Effect></Ellipse></Canvas>
+                </Grid>
+                <Slider x:Name="HueSlider" Style="{StaticResource LightSlider}" Minimum="0" Maximum="359" ValueChanged="HueChanged" KeyUp="ColorKeyUp" AutomationProperties.Name="色相" Margin="0,7,0,4">
+                    <Slider.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FF5656" Offset="0"/><GradientStop Color="#FFFF56" Offset="0.1667"/><GradientStop Color="#56FF56" Offset="0.3333"/><GradientStop Color="#56FFFF" Offset="0.5"/><GradientStop Color="#5656FF" Offset="0.6667"/><GradientStop Color="#FF56FF" Offset="0.8333"/><GradientStop Color="#FF5656" Offset="1"/></LinearGradientBrush></Slider.Background>
+                </Slider>
+                <UniformGrid x:Name="ColorPresets" Columns="7" Margin="0,1,0,10" />
+                <DockPanel Margin="0,0,0,12">
+                    <TextBlock Text="HEX" Foreground="{StaticResource LightingMuted}" VerticalAlignment="Center" FontSize="10.5" Margin="1,0,10,0" />
+                    <Border Background="#09FFFFFF" BorderBrush="#18FFFFFF" BorderThickness="1" CornerRadius="6" Padding="8,5">
+                        <DockPanel><Ellipse x:Name="ColorSample" Width="9" Height="9" Fill="White" Margin="0,0,8,0"/><TextBox x:Name="HexInput" Text="#FFFFFF" Background="Transparent" Foreground="#EEEAF1" BorderThickness="0" CaretBrush="White" FontFamily="Consolas" FontSize="12" MaxLength="7" KeyDown="HexKeyDown" TextChanged="HexTextChanged" AutomationProperties.Name="HEX 颜色" /></DockPanel>
+                    </Border>
+                </DockPanel>
+            </StackPanel>
+            <StackPanel x:Name="WhitePanel" Visibility="Collapsed" Margin="0,4,0,12">
+                <DockPanel Margin="0,0,0,8"><TextBlock Text="色温" /><TextBlock x:Name="TemperatureValue" Text="— K" HorizontalAlignment="Right" Foreground="{StaticResource LightingMuted}" /></DockPanel>
+                <Slider x:Name="TemperatureSlider" Style="{StaticResource LightSlider}" Minimum="1800" Maximum="6500" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="TemperatureChanged" KeyUp="TemperatureKeyUp" AutomationProperties.Name="灯光色温">
+                    <Slider.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FFB258" Offset="0"/><GradientStop Color="#FFF0D5" Offset="0.5"/><GradientStop Color="#C4DEFF" Offset="1"/></LinearGradientBrush></Slider.Background>
+                </Slider>
+                <DockPanel Margin="1,1,1,14"><TextBlock Text="暖" FontSize="10" Foreground="{StaticResource LightingMuted}"/><TextBlock Text="冷" HorizontalAlignment="Right" FontSize="10" Foreground="{StaticResource LightingMuted}" /></DockPanel>
+                <UniformGrid Columns="3"><Button Content="暖光" Tag="2700" Click="TemperaturePreset" Style="{StaticResource LightButton}" Margin="0,0,4,0"/><Button Content="自然" Tag="4000" Click="TemperaturePreset" Style="{StaticResource LightButton}" Margin="2,0"/><Button Content="冷白" Tag="6500" Click="TemperaturePreset" Style="{StaticResource LightButton}" Margin="4,0,0,0"/></UniformGrid>
+            </StackPanel>
+            <ScrollViewer x:Name="ScenePanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="196" Margin="0,0,0,12"><UniformGrid x:Name="ScenePresets" Columns="2" /></ScrollViewer>
+            <StackPanel x:Name="CustomPanel" Visibility="Collapsed" Margin="0,0,0,10">
+                <StackPanel x:Name="RecipeBrowse">
+                <DockPanel Margin="0,0,0,8">
+                    <Button DockPanel.Dock="Right" Content="新建" Click="NewRecipe" Style="{StaticResource LightButton}" Padding="8,3" AutomationProperties.Name="新建灯光预设"/>
+                    <TextBlock Text="我的灯光" VerticalAlignment="Center" Foreground="{StaticResource LightingMuted}" FontSize="11"/>
+                </DockPanel>
+                <ScrollViewer MaxHeight="252" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><UniformGrid x:Name="RecipeCards" Columns="2"/></ScrollViewer>
+                <Button x:Name="UndoRecipeButton" Content="撤销移除" Visibility="Collapsed" Click="UndoRecipe" Style="{StaticResource LightButton}" Margin="2,7,2,0"/>
+                </StackPanel>
+                <Button x:Name="StopRecipeButton" Content="停止灯效" Visibility="Collapsed" Click="StopRecipe" Style="{StaticResource LightButton}" Margin="2,7,2,0"/>
+                <Border x:Name="RecipeEditor" Visibility="Collapsed" CornerRadius="9" Background="#09000000" Padding="8" Margin="0,10,0,0">
+                    <StackPanel>
+                        <TextBlock Text="设计灯光" FontWeight="Medium" Margin="0,0,0,8"/>
+                        <TextBox x:Name="RecipeNameInput" Style="{StaticResource RecipeInput}" MaxLength="24" AutomationProperties.Name="预设名称" ToolTip="预设名称"/>
+                        <UniformGrid Columns="4" Margin="0,8,0,8">
+                            <Button x:Name="StaticRecipeKind" Content="静态" Tag="Static" Click="ChangeRecipeKind" Style="{StaticResource LightSegment}" FontSize="11"/>
+                            <Button x:Name="BreatheRecipeKind" Content="呼吸" Tag="Breathe" Click="ChangeRecipeKind" Style="{StaticResource LightSegment}" FontSize="11"/>
+                            <Button x:Name="GradientRecipeKind" Content="渐变" Tag="Gradient" Click="ChangeRecipeKind" Style="{StaticResource LightSegment}" FontSize="11"/>
+                            <Button x:Name="CycleRecipeKind" Content="循环" Tag="Cycle" Click="ChangeRecipeKind" Style="{StaticResource LightSegment}" FontSize="11"/>
+                        </UniformGrid>
+                        <CheckBox x:Name="RecipeWhiteInput" Content="使用白光色温" Foreground="{DynamicResource TextBrush}" FontSize="11" Checked="RecipeWhiteChanged" Unchecked="RecipeWhiteChanged" Margin="0,0,0,8"/>
+                        <StackPanel x:Name="RecipeColorsRow">
+                            <TextBlock Text="颜色（HEX，多个颜色用逗号分隔）" Foreground="{StaticResource LightingMuted}" FontSize="10" Margin="0,0,0,4"/>
+                            <TextBox x:Name="RecipeColorsInput" Style="{StaticResource RecipeInput}" TextWrapping="Wrap" MaxLength="80" AutomationProperties.Name="灯效颜色列表"/>
+                            <UniformGrid x:Name="RecipePalette" Columns="7" Margin="0,5,0,0" ToolTip="静态或呼吸：替换颜色；渐变或循环：添加颜色"/>
+                        </StackPanel>
+                        <StackPanel x:Name="RecipeTemperatureRow" Visibility="Collapsed"><TextBlock Text="色温（K）" Foreground="{StaticResource LightingMuted}" FontSize="10" Margin="0,0,0,4"/><TextBox x:Name="RecipeTemperatureInput" Style="{StaticResource RecipeInput}" Text="2700" MaxLength="5" AutomationProperties.Name="预设色温"/></StackPanel>
+                        <Grid Margin="0,8,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <StackPanel><TextBlock Text="亮度（%）" Foreground="{StaticResource LightingMuted}" FontSize="10" Margin="0,0,0,4"/><TextBox x:Name="RecipeBrightnessInput" Style="{StaticResource RecipeInput}" Text="40" MaxLength="3" AutomationProperties.Name="预设亮度"/></StackPanel>
+                            <StackPanel x:Name="RecipePeriodRow" Grid.Column="2"><TextBlock Text="一轮时长（秒）" Foreground="{StaticResource LightingMuted}" FontSize="10" Margin="0,0,0,4"/><TextBox x:Name="RecipePeriodInput" Style="{StaticResource RecipeInput}" Text="20" MaxLength="3" AutomationProperties.Name="灯效周期"/></StackPanel>
+                        </Grid>
+                        <StackPanel x:Name="RecipeMinimumRow" Margin="0,8,0,0"><TextBlock Text="呼吸最低亮度（%）" Foreground="{StaticResource LightingMuted}" FontSize="10" Margin="0,0,0,4"/><TextBox x:Name="RecipeMinimumInput" Style="{StaticResource RecipeInput}" Text="10" MaxLength="3" AutomationProperties.Name="呼吸最低亮度"/></StackPanel>
+                        <DockPanel Margin="0,10,0,0">
+                            <Button Content="保存" DockPanel.Dock="Right" Click="SaveRecipe" Style="{StaticResource LightButton}" Margin="5,0,0,0"/>
+                            <Button Content="试用" DockPanel.Dock="Right" Click="PreviewRecipe" Style="{StaticResource LightButton}"/>
+                            <Button Content="返回" Click="CloseRecipeEditor" Style="{StaticResource LightButton}" Background="Transparent" HorizontalAlignment="Left"/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+            <StackPanel x:Name="BrightnessPanel" Margin="0,3,0,4">
+                <DockPanel><TextBlock Text="亮度" /><TextBlock x:Name="BrightnessValue" Text="—%" HorizontalAlignment="Right" Foreground="{StaticResource LightingMuted}" /></DockPanel>
+                <Slider x:Name="BrightnessSlider" Style="{StaticResource LightSlider}" Minimum="1" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True" ValueChanged="BrightnessChanged" KeyUp="BrightnessKeyUp" AutomationProperties.Name="灯光亮度" Margin="0,4,0,0">
+                    <Slider.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#46505B" Offset="0"/><GradientStop Color="#E6E1EB" Offset="1"/></LinearGradientBrush></Slider.Background>
+                </Slider>
+            </StackPanel>
+        </StackPanel>
+        <DockPanel Margin="0,6,0,0">
+            <Button x:Name="RetryButton" DockPanel.Dock="Right" Content="重试" Style="{StaticResource LightButton}" Padding="6,2" Visibility="Collapsed" Click="RetryClicked" />
+            <TextBlock x:Name="Message" Text="正在读取灯具…" FontSize="10.5" Foreground="{StaticResource LightingMuted}" TextWrapping="Wrap" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite" />
+        </DockPanel>
+    </StackPanel>
+</UserControl>

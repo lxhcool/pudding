@@ -1,0 +1,238 @@
+<Window x:Class="Pudding.DockWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:Pudding"
+        Title="Pudding Dock" Width="424" Height="132"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="NoResize" ShowInTaskbar="False" ShowActivated="False"
+        UseLayoutRounding="True" SnapsToDevicePixels="True" AllowDrop="True">
+    <Window.Resources>
+        <BooleanToVisibilityConverter x:Key="NotificationMessageVisibility"/>
+        <Style x:Key="StatusButton" TargetType="Button">
+            <Setter Property="Width" Value="27" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Foreground" Value="{DynamicResource DockControlAccent}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="ControlSurface" CornerRadius="7" Background="{TemplateBinding Background}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="ControlSurface" Property="Background" Value="{DynamicResource DockHoverBrush}" /></Trigger>
+                            <Trigger Property="IsPressed" Value="True"><Setter TargetName="ControlSurface" Property="Background" Value="{DynamicResource DockPressedBrush}" /></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="StatusIconBox" TargetType="FrameworkElement">
+            <Setter Property="Width" Value="17" />
+            <Setter Property="Height" Value="16" />
+        </Style>
+        <Style x:Key="StatusGlyph" TargetType="Path">
+            <Setter Property="Stroke" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+            <Setter Property="Width" Value="16" />
+            <Setter Property="Height" Value="16" />
+            <Setter Property="Stretch" Value="None" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="StrokeThickness" Value="1.25" />
+            <Setter Property="StrokeStartLineCap" Value="Round" />
+            <Setter Property="StrokeEndLineCap" Value="Round" />
+            <Setter Property="StrokeLineJoin" Value="Round" />
+        </Style>
+        <Style x:Key="MusicGlyph" TargetType="Path">
+            <Setter Property="Width" Value="14" />
+            <Setter Property="Height" Value="14" />
+            <Setter Property="Stretch" Value="Uniform" />
+            <Setter Property="Fill" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+        </Style>
+    </Window.Resources>
+    <Canvas x:Name="Surface" MouseMove="MovePointer" MouseLeave="LeaveDock"
+            PreviewMouseMove="TrackTileDrag" PreviewDragEnter="PreviewDockDrop" PreviewDragOver="PreviewDockDrop"
+            PreviewDragLeave="LeaveDockDrop" PreviewDrop="DropOnDock">
+        <Border x:Name="Backdrop" BorderThickness="1" BorderBrush="{DynamicResource DockGlassBorderBrush}" />
+        <Border x:Name="DropMarker" Width="3" CornerRadius="1.5" Background="{DynamicResource DockActiveIndicatorBrush}"
+                Visibility="Collapsed" IsHitTestVisible="False" Panel.ZIndex="4" />
+        <local:MusicSpectrumWave x:Name="MusicWave" Width="180" Height="15"
+                                 Visibility="Collapsed" IsHitTestVisible="False" />
+        <StackPanel x:Name="SystemStrip" Orientation="Horizontal">
+            <StackPanel x:Name="MusicStrip" Orientation="Horizontal" Visibility="Collapsed" Margin="0,0,9,0"
+                        AutomationProperties.Name="网易云音乐播放控制">
+                <Border Width="1" Height="12" Margin="0,0,9,0" VerticalAlignment="Center" Background="#18FFFFFF" />
+                <Grid x:Name="MusicInfo" VerticalAlignment="Center">
+                    <StackPanel Orientation="Horizontal">
+                        <Grid Width="25" Height="25" Margin="0,0,7,0" VerticalAlignment="Center" IsHitTestVisible="False">
+                            <Border Background="#23FFFFFF" CornerRadius="5">
+                                <Path x:Name="MusicNoteGlyph" Width="12" Height="12" Stretch="Uniform"
+                                      Stroke="#D3CFD9" StrokeThickness="1.25" StrokeLineJoin="Round"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                            </Border>
+                            <Border x:Name="MusicArtwork" CornerRadius="5" />
+                        </Grid>
+                        <StackPanel x:Name="MusicTrackLabel" Width="96" Margin="0,0,4,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="MusicTitle" FontSize="12" Foreground="#EEEAF0" TextTrimming="CharacterEllipsis" />
+                            <TextBlock x:Name="MusicArtist" FontSize="10" Foreground="#BDB8C4" TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                    </StackPanel>
+                </Grid>
+                <Button x:Name="MusicPrevious" Width="24" Style="{StaticResource StatusButton}" Click="ControlMusic"
+                        Tag="{x:Static local:MusicCommand.Previous}" AutomationProperties.Name="网易云音乐上一首" ToolTip="上一首">
+                    <Path x:Name="MusicPreviousGlyph" Style="{StaticResource MusicGlyph}" Width="12" Height="12" />
+                </Button>
+                <Button x:Name="MusicToggle" Width="28" Style="{StaticResource StatusButton}" Click="ControlMusic"
+                        Tag="{x:Static local:MusicCommand.Toggle}" ToolTipService.ShowOnDisabled="True">
+                    <Path x:Name="MusicToggleGlyph" Style="{StaticResource MusicGlyph}" />
+                </Button>
+                <Button x:Name="MusicNext" Width="24" Style="{StaticResource StatusButton}" Click="ControlMusic"
+                        Tag="{x:Static local:MusicCommand.Next}" AutomationProperties.Name="网易云音乐下一首" ToolTip="下一首">
+                    <Path x:Name="MusicNextGlyph" Style="{StaticResource MusicGlyph}" Width="12" Height="12" />
+                </Button>
+            </StackPanel>
+            <Border x:Name="SystemStripDivider" Width="1" Height="12" Margin="0,0,7,0" VerticalAlignment="Center"
+                    Background="#18FFFFFF" IsHitTestVisible="False" />
+            <StackPanel x:Name="StatusButtons" Orientation="Horizontal">
+                <Button x:Name="InputButton" Style="{StaticResource StatusButton}" TabIndex="1000" Width="30" Focusable="False"
+                        Click="ToggleInputMode" AutomationProperties.Name="输入法" ToolTip="左键切换中英，右键查看输入法设置">
+                    <Path x:Name="InputBadge" Style="{StaticResource StatusGlyph}" Stroke="{x:Null}"
+                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" />
+                </Button>
+                <Button x:Name="QuickControlsButton" Width="55" Style="{StaticResource StatusButton}" TabIndex="1001"
+                        Tag="{x:Static local:QuickControlPage.Overview}" Click="ToggleQuickControls"
+                        AutomationProperties.Name="快速设置" ToolTip="快速设置">
+                    <StackPanel Orientation="Horizontal">
+                        <Grid Style="{StaticResource StatusIconBox}">
+                            <Path x:Name="NetworkBadge" Style="{StaticResource StatusGlyph}" />
+                        </Grid>
+                        <Grid Style="{StaticResource StatusIconBox}" Margin="5,0,0,0">
+                            <Path x:Name="VolumeBadge" Style="{StaticResource StatusGlyph}" />
+                        </Grid>
+                    </StackPanel>
+                </Button>
+            </StackPanel>
+            <Button x:Name="NotificationButton" Style="{StaticResource StatusButton}" Width="30" Margin="4,0,0,0"
+                    TabIndex="1002" Click="ToggleNotifications" ToolTip="通知" AutomationProperties.Name="通知">
+                <Grid Width="20" Height="18">
+                    <Path Style="{StaticResource StatusGlyph}"
+                          Data="M 3,11 C 4,10 4.6,8.6 4.6,6.8 A 3.4,3.4 0 1 1 11.4,6.8 C 11.4,8.6 12,10 13,11 L 3,11 Z M 6.5,13.3 C 6.9,14.6 9.1,14.6 9.5,13.3"/>
+                    <Ellipse x:Name="NotificationDot" Width="5" Height="5" Fill="{DynamicResource DockActiveIndicatorBrush}"
+                             HorizontalAlignment="Right" VerticalAlignment="Top" Visibility="Collapsed" IsHitTestVisible="False"/>
+                </Grid>
+            </Button>
+            <Button x:Name="SystemClock" Style="{StaticResource StatusButton}" MinWidth="82" Height="36" Margin="7,0,0,0"
+                    TabIndex="1003" Click="ToggleCalendar" ToolTip="日历和通知" AutomationProperties.Name="日历和通知">
+                <StackPanel Margin="4,0" TextElement.FontFamily="Segoe UI">
+                    <TextBlock x:Name="ClockTime" FontSize="12.5" Foreground="{DynamicResource DockClockTimeBrush}" TextAlignment="Right"
+                               Typography.NumeralAlignment="Tabular" />
+                    <TextBlock x:Name="ClockDate" FontSize="10.5" Foreground="{DynamicResource DockClockDateBrush}" TextAlignment="Right"
+                               Typography.NumeralAlignment="Tabular" />
+                </StackPanel>
+            </Button>
+        </StackPanel>
+        <Popup x:Name="QuickControlsPopup" PlacementTarget="{Binding ElementName=Backdrop}" Placement="Custom"
+               AllowsTransparency="True" Focusable="False" Opened="QuickControlsOpened" Closed="QuickControlsClosed">
+        </Popup>
+        <Popup x:Name="CalendarPopup" PlacementTarget="{Binding ElementName=Backdrop}" Placement="Custom"
+               AllowsTransparency="True" Focusable="False" StaysOpen="False"
+               Opened="CalendarOpened" Closed="CalendarClosed">
+            <Border x:Name="CalendarSurface" Style="{StaticResource DockStatusPopupSurface}"
+                    Padding="13,12" Width="328" PreviewKeyDown="DismissCalendar">
+                <StackPanel>
+                    <StackPanel Margin="6,2,6,11">
+                        <TextBlock x:Name="CalendarToday" Style="{StaticResource DockStatusPopupTitle}"
+                                   FontSize="15.5" FontWeight="SemiBold"/>
+                        <TextBlock x:Name="CalendarLunarDate" Foreground="{DynamicResource MutedBrush}"
+                                   FontSize="12" Margin="0,3,0,0"/>
+                    </StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button x:Name="CalendarPrevious" Style="{StaticResource StatusButton}" Content="‹" Width="28" Height="26"
+                                    FontSize="18" Click="PreviousCalendarMonth" AutomationProperties.Name="上个月"/>
+                            <Button x:Name="CalendarNext" Style="{StaticResource StatusButton}" Content="›" Width="28" Height="26"
+                                    FontSize="18" Click="NextCalendarMonth" AutomationProperties.Name="下个月"/>
+                        </StackPanel>
+                        <TextBlock x:Name="CalendarMonth" Style="{StaticResource DockStatusPopupTitle}" Margin="6,0,0,0" />
+                    </DockPanel>
+                    <UniformGrid x:Name="CalendarGrid" Columns="7" Rows="7" />
+                    <Border Background="{DynamicResource DockStatusRuleBrush}" Height="1" Margin="3,8,3,6"/>
+                    <DockPanel LastChildFill="False">
+                        <Button DockPanel.Dock="Left" Style="{StaticResource DockStatusTextAction}" Content="今天" Height="26" Padding="10,0"
+                                Click="ShowCurrentMonth"/>
+                        <Button DockPanel.Dock="Right" Style="{StaticResource DockStatusTextAction}" Content="通知" Height="26" Padding="10,0"
+                                Click="OpenNotifications"/>
+                    </DockPanel>
+                </StackPanel>
+            </Border>
+        </Popup>
+        <Popup x:Name="NotificationsPopup" PlacementTarget="{Binding ElementName=Backdrop}" Placement="Custom"
+               AllowsTransparency="True" Focusable="False" StaysOpen="False"
+               Opened="NotificationsOpened" Closed="NotificationsClosed">
+            <Border x:Name="NotificationsSurface" Style="{StaticResource DockStatusPopupSurface}"
+                    Width="328" Padding="13,12" PreviewKeyDown="DismissNotifications">
+                <StackPanel>
+                    <DockPanel Margin="3,0,0,8">
+                        <Button x:Name="SystemNotificationsLink" DockPanel.Dock="Right" Style="{StaticResource DockStatusTextAction}"
+                                Height="26" Padding="9,0" Content="系统通知中心" Click="OpenSystemNotifications"/>
+                        <TextBlock Text="通知" Style="{StaticResource DockStatusPopupTitle}" />
+                    </DockPanel>
+                    <TextBlock x:Name="NotificationsStatus" Text="正在读取通知…" Foreground="{DynamicResource MutedBrush}"
+                               Margin="4,10,4,12" TextWrapping="Wrap"/>
+                    <Button x:Name="EnableNotificationsButton" Content="允许访问" Style="{StaticResource StatusButton}"
+                            Width="94" Height="28" HorizontalAlignment="Left" Click="EnableNotifications"
+                            Visibility="Collapsed" Margin="0,0,0,8"/>
+                    <ScrollViewer x:Name="NotificationsScroll" MaxHeight="390" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled" Focusable="False"
+                                  PanningMode="VerticalOnly" Margin="0,0,-4,0" Padding="0,0,4,0">
+                        <ItemsControl x:Name="NotificationsList">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Background="{DynamicResource DockStatusHoverBrush}" BorderBrush="{DynamicResource DockStatusRuleBrush}" BorderThickness="1"
+                                            CornerRadius="10" Padding="11,9" Margin="0,0,0,6">
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="26"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Margin="0,0,6,0">
+                                                <DockPanel Margin="0,0,0,4">
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding DisplayTime}" FontSize="10.5"
+                                                               Foreground="{DynamicResource MutedBrush}" Margin="8,0,0,0"/>
+                                                    <TextBlock Text="{Binding Application}" FontSize="11.5"
+                                                               Foreground="{DynamicResource MutedBrush}" TextTrimming="CharacterEllipsis"/>
+                                                </DockPanel>
+                                                <TextBlock Text="{Binding Title}" Foreground="{DynamicResource TextBrush}" FontSize="13"
+                                                           FontWeight="Medium" TextWrapping="Wrap"/>
+                                                <TextBlock Text="{Binding Body}" FontSize="12" Foreground="{DynamicResource MutedBrush}"
+                                                           Margin="0,3,0,0" TextWrapping="Wrap"
+                                                           Visibility="{Binding HasMessage, Converter={StaticResource NotificationMessageVisibility}}"/>
+                                            </StackPanel>
+                                            <Button Grid.Column="1" Style="{StaticResource StatusButton}" Width="24" Height="24"
+                                                    VerticalAlignment="Top" Click="DismissNotificationEntry" ToolTip="清除此通知"
+                                                    AutomationProperties.Name="清除此通知">
+                                                <Path Style="{StaticResource StatusGlyph}" Width="10" Height="10"
+                                                      Data="M 2,2 L 8,8 M 8,2 L 2,8"/>
+                                            </Button>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </ScrollViewer>
+                </StackPanel>
+            </Border>
+        </Popup>
+        <Border x:Name="Caption" Panel.ZIndex="2" Visibility="Collapsed"
+                IsHitTestVisible="False" CornerRadius="9" Height="28"
+                Background="{DynamicResource PanelBrush}" BorderBrush="{DynamicResource DockGlassBorderBrush}" BorderThickness="1"
+                Padding="10,0" MaxWidth="236">
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="12" ShadowDepth="2" Opacity="0.35" Color="#000000" />
+            </Border.Effect>
+            <TextBlock x:Name="CaptionText" Foreground="{DynamicResource TextBrush}"
+                       FontSize="12" FontWeight="Medium" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+        </Border>
+    </Canvas>
+</Window>

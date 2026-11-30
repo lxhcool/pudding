@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+*.user
+/design/
+/promo/
+/vendor/
+/Pudding-Promo-Xiaohongshu.mp4

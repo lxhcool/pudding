@@ -1,0 +1,784 @@
+use crate::{
+    popup::{self, Popup},
+    shell, shell_actions,
+};
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::{
+    UI::Notifications::{
+        KnownNotificationBindings,
+        Management::{UserNotificationListener, UserNotificationListenerAccessStatus as Access},
+        NotificationKinds, UserNotification,
+    },
+    Win32::{
+        Foundation::{FILETIME, HINSTANCE, HWND, POINT, RECT, SYSTEMTIME},
+        Globalization::*,
+        Graphics::DirectWrite::*,
+        System::{
+            SystemInformation::GetLocalTime,
+            Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime},
+            WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+        },
+        UI::WindowsAndMessaging::SW_SHOWNORMAL,
+    },
+    core::{Result, s, w},
+};
+
+const CHINESE: [&str; 11] = [
+    "〇", "一", "二", "三", "四", "五", "六", "七", "八", "九", "十",
+];
+const MONTHS: [&str; 12] = [
+    "正", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "腊",
+];
+const NOTICE_LIST_TOP: f32 = 48.;
+const NOTICE_LIST_LEFT: f32 = 14.5;
+const NOTICE_CARD_GAP: f32 = 6.;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Calendar,
+    Notices,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    BackMonth,
+    ForwardMonth,
+    Today,
+    Notices,
+    SystemNotices,
+    Consent,
+    Remove(usize),
+}
+
+pub enum Change {
+    Notices,
+}
+
+pub struct Panel {
+    popup: Popup,
+    anchor: POINT,
+    work: RECT,
+    kind: Kind,
+    today: SYSTEMTIME,
+    month: (u16, u16),
+    fonts: [IDWriteTextFormat; 7],
+    snapshot: NoticeStatus,
+    task: Option<Receiver<NoticeStatus>>,
+    next_read: Instant,
+    scroll: f32,
+    cards: Vec<NoticeCard>,
+    cards_height: f32,
+    notice_view: f32,
+    rows: Vec<([f32; 4], Hit)>,
+    hovered: Option<Hit>,
+    pressed: Option<Hit>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct NoticeStatus {
+    access: Option<Access>,
+    rows: Arc<[Notice]>,
+    loaded: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct Notice {
+    id: u32,
+    created: i64,
+    app: String,
+    title: String,
+    body: String,
+}
+
+struct NoticeCard {
+    title: IDWriteTextLayout,
+    body: Option<IDWriteTextLayout>,
+    title_height: f32,
+    height: f32,
+}
+
+impl Panel {
+    pub fn open(
+        kind: Kind,
+        instance: HINSTANCE,
+        anchor: POINT,
+        work: RECT,
+        scale: f32,
+        light: bool,
+        tint: [u8; 4],
+        snapshot: NoticeStatus,
+    ) -> Result<Self> {
+        let today = unsafe { GetLocalTime() };
+        let (width, height, title) = match kind {
+            Kind::Calendar => (328., 371., w!("Pudding Rust Calendar")),
+            Kind::Notices => (328., 96., w!("Pudding Rust Notifications")),
+        };
+        let scale = scale.min(((work.right - work.left) as f32 - 16. * scale) / width);
+        let mut popup = Popup::new(instance, title, width, height, scale, light, Some(tint))?;
+        popup.place_above(anchor, work, true);
+        let center = |size, weight| -> Result<IDWriteTextFormat> {
+            let format = popup::font(size, scale, weight)?;
+            unsafe {
+                format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            }
+            Ok(format)
+        };
+        let mut panel = Self {
+            popup,
+            anchor,
+            work,
+            kind,
+            today,
+            month: (today.wYear, today.wMonth),
+            fonts: [
+                popup::font(16., scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+                center(11., DWRITE_FONT_WEIGHT_NORMAL)?,
+                center(12., DWRITE_FONT_WEIGHT_NORMAL)?,
+                center(12., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                center(19., DWRITE_FONT_WEIGHT_NORMAL)?,
+                popup::font(13., scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            ],
+            snapshot,
+            task: None,
+            next_read: Instant::now(),
+            scroll: 0.,
+            cards: Vec::new(),
+            cards_height: 0.,
+            notice_view: 0.,
+            rows: Vec::new(),
+            hovered: None,
+            pressed: None,
+        };
+        if kind == Kind::Notices {
+            panel.resize_notices()?;
+            panel.read();
+        }
+        panel.paint()?;
+        Ok(panel)
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.popup.hwnd()
+    }
+    pub fn contains(&self, point: POINT) -> bool {
+        self.popup.local(point).is_some()
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    pub(crate) fn notice_snapshot(&self) -> Option<NoticeStatus> {
+        (self.kind == Kind::Notices && self.snapshot.loaded).then(|| self.snapshot.clone())
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Result<bool> {
+        self.popup.tick(now)
+    }
+
+    pub fn begin_close(&mut self) {
+        self.popup.begin_close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.popup.is_closed()
+    }
+
+    pub fn poll(&mut self, now: Instant) -> Result<()> {
+        self.popup.tick(now)?;
+        if self.kind == Kind::Calendar {
+            let today = unsafe { GetLocalTime() };
+            if (self.today.wYear, self.today.wMonth, self.today.wDay)
+                != (today.wYear, today.wMonth, today.wDay)
+            {
+                if self.month == (self.today.wYear, self.today.wMonth) {
+                    self.month = (today.wYear, today.wMonth);
+                }
+                self.today = today;
+                self.paint()?;
+            }
+        } else {
+            if let Some(task) = &self.task {
+                match task.try_recv() {
+                    Ok(state) => {
+                        self.task = None;
+                        if self.snapshot != state {
+                            self.snapshot = state;
+                            self.resize_notices()?;
+                            self.paint()?;
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => self.task = None,
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
+            if now >= self.next_read && self.task.is_none() {
+                self.read();
+            }
+        }
+        Ok(())
+    }
+
+    fn resize_notices(&mut self) -> Result<()> {
+        self.cards.clear();
+        self.cards_height = 0.;
+        let p = &self.popup;
+        if !self.snapshot.rows.is_empty() {
+            let factory: IDWriteFactory =
+                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+            let format = |size, weight| -> Result<IDWriteTextFormat> {
+                let text = popup::font(size, p.scale, weight)?;
+                unsafe {
+                    text.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                    text.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+                }
+                Ok(text)
+            };
+            let title = format(13., DWRITE_FONT_WEIGHT_MEDIUM)?;
+            let body = format(12., DWRITE_FONT_WEIGHT_NORMAL)?;
+            let layout =
+                |text: &str, format: &IDWriteTextFormat| -> Result<(IDWriteTextLayout, f32)> {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    let layout = unsafe {
+                        factory.CreateTextLayout(
+                            &text,
+                            format,
+                            p.pixel(p.width - 92.),
+                            p.pixel(4096.),
+                        )?
+                    };
+                    let mut metrics = DWRITE_TEXT_METRICS::default();
+                    unsafe { layout.GetMetrics(&mut metrics)? };
+                    Ok((layout, metrics.height / p.scale))
+                };
+            for notice in self.snapshot.rows.iter() {
+                let (title, title_height) = layout(&notice.title, &title)?;
+                let (body, body_height) = if notice.body.is_empty() {
+                    (None, 0.)
+                } else {
+                    let (body, height) = layout(&notice.body, &body)?;
+                    (Some(body), height + 3.)
+                };
+                let height = 40. + title_height + body_height;
+                self.cards.push(NoticeCard {
+                    title,
+                    body,
+                    title_height,
+                    height,
+                });
+                self.cards_height += height + NOTICE_CARD_GAP;
+            }
+        }
+        let screen_max = ((self.anchor.y - self.work.top) as f32 / p.scale - 62.).clamp(0., 390.);
+        self.notice_view = self.cards_height.min(screen_max);
+        self.scroll = self
+            .scroll
+            .min((self.cards_height - self.notice_view).max(0.));
+        let height = if self.snapshot.rows.is_empty() {
+            if matches!(
+                self.snapshot.access,
+                Some(Access::Unspecified | Access::Denied)
+            ) {
+                122.
+            } else {
+                96.
+            }
+        } else {
+            NOTICE_LIST_TOP + self.notice_view + 14.
+        };
+        if (height - self.popup.height).abs() < 0.1 {
+            return Ok(());
+        }
+        self.popup.resize(height)?;
+        self.popup.place_above(self.anchor, self.work, true);
+        Ok(())
+    }
+
+    fn read(&mut self) {
+        self.next_read = Instant::now() + Duration::from_secs(3);
+        self.submit(read_notifications);
+    }
+
+    fn submit(&mut self, read: impl FnOnce() -> NoticeStatus + Send + 'static) {
+        self.task = Some(read_background(read));
+    }
+
+    pub fn scroll(&mut self, delta: i32) -> Result<()> {
+        if self.kind == Kind::Notices {
+            let next = (self.scroll - 54. * delta as f32)
+                .clamp(0., (self.cards_height - self.notice_view).max(0.));
+            if next != self.scroll {
+                self.scroll = next;
+                self.paint()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn hit(&self, point: POINT) -> Option<Hit> {
+        let (x, y) = self.popup.local(point)?;
+        self.rows
+            .iter()
+            .find(|(bounds, _)| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
+            .map(|(_, hit)| *hit)
+    }
+
+    pub fn feedback(&mut self, point: POINT, held: bool) -> Result<()> {
+        let hovered = self.hit(point);
+        let pressed = held.then_some(hovered).flatten();
+        if self.hovered != hovered || self.pressed != pressed {
+            self.hovered = hovered;
+            self.pressed = pressed;
+            self.paint()?;
+        }
+        Ok(())
+    }
+
+    pub fn click(&mut self, point: POINT) -> Result<Option<Change>> {
+        self.pressed = None;
+        let Some(hit) = self.hit(point) else {
+            self.paint()?;
+            return Ok(None);
+        };
+        match hit {
+            Hit::BackMonth | Hit::ForwardMonth => {
+                let (year, month) = self.month;
+                let at = i32::from(year) * 12 + i32::from(month - 1);
+                let next = (at + if matches!(hit, Hit::BackMonth) { -1 } else { 1 })
+                    .clamp(12, 9999 * 12 + 11);
+                self.month = ((next / 12) as u16, (next % 12 + 1) as u16);
+            }
+            Hit::Today => self.month = (self.today.wYear, self.today.wMonth),
+            Hit::Notices => return Ok(Some(Change::Notices)),
+            Hit::SystemNotices => {
+                shell_actions::windows_shortcut(b'N'.into());
+            }
+            Hit::Consent if self.snapshot.access == Some(Access::Denied) => {
+                let _ = shell::launch(
+                    "ms-settings:privacy-notifications",
+                    "",
+                    "",
+                    "",
+                    SW_SHOWNORMAL.0,
+                );
+            }
+            Hit::Consent => {
+                if let Ok(request) = UserNotificationListener::Current()
+                    .and_then(|listener| listener.RequestAccessAsync())
+                {
+                    self.submit(move || {
+                        let _ = request.join();
+                        read_notifications()
+                    });
+                }
+            }
+            Hit::Remove(index) => {
+                if let Some(notice) = self.snapshot.rows.get(index) {
+                    let (id, created) = (notice.id, notice.created);
+                    self.submit(move || {
+                        if let Ok(listener) = UserNotificationListener::Current()
+                            && listener.GetAccessStatus().ok() == Some(Access::Allowed)
+                            && listener
+                                .GetNotification(id)
+                                .ok()
+                                .and_then(|notice| notice.CreationTime().ok())
+                                .is_some_and(|time| time.UniversalTime == created)
+                        {
+                            let _ = listener.RemoveNotification(id);
+                        }
+                        read_notifications()
+                    });
+                }
+            }
+        }
+        self.paint()?;
+        Ok(None)
+    }
+
+    fn paint(&mut self) -> Result<()> {
+        self.rows.clear();
+        self.popup.surface()?;
+        let p = &self.popup;
+        let button = |hit, bounds, filled| {
+            let alpha = if self.pressed == Some(hit) {
+                if p.light { 30 } else { 38 }
+            } else if self.hovered == Some(hit) || filled {
+                if p.light { 18 } else { 26 }
+            } else {
+                return;
+            };
+            let shade = if p.light { 0 } else { 255 };
+            p.tile(bounds, 7., [shade, shade, shade, alpha]);
+        };
+        let [title, text, small, number, selected, arrow, month] = &self.fonts;
+        if self.kind == Kind::Calendar {
+            let date = self.today;
+            p.text(
+                &format!(
+                    "{}月{}日，星期{}",
+                    date.wMonth,
+                    date.wDay,
+                    if date.wDayOfWeek == 0 {
+                        "日"
+                    } else {
+                        CHINESE[date.wDayOfWeek as usize]
+                    }
+                ),
+                [21., 16., 307., 41.],
+                p.ink(),
+                title,
+            );
+            if let Some(lunar) = lunar_date(date) {
+                p.text(&lunar, [21., 40., 307., 59.], p.muted(), text);
+            }
+            p.text(
+                &format!("{} 年 {} 月", self.month.0, self.month.1),
+                [21., 69., 218., 97.],
+                p.ink(),
+                month,
+            );
+            let previous = [254., 70., 283., 97.];
+            let next = [283., 70., 312., 97.];
+            button(Hit::BackMonth, previous, false);
+            button(Hit::ForwardMonth, next, false);
+            p.text("‹", previous, p.ink(), arrow);
+            p.text("›", next, p.ink(), arrow);
+            self.rows
+                .extend([(previous, Hit::BackMonth), (next, Hit::ForwardMonth)]);
+            let cell = (p.width - 28.) / 7.;
+            for (index, day) in ["一", "二", "三", "四", "五", "六", "日"]
+                .into_iter()
+                .enumerate()
+            {
+                let left = 14. + index as f32 * cell;
+                p.text(day, [left, 103., left + cell, 133.], p.muted(), small);
+            }
+            let offset = month_offset(self.month.0, self.month.1);
+            for day in 1..=days(self.month.0, self.month.1) {
+                let index = offset + day - 1;
+                let x = 14. + (index % 7) as f32 * cell;
+                let y = 133. + (index / 7) as f32 * 30.;
+                let today = (self.month.0, self.month.1, day as u16)
+                    == (date.wYear, date.wMonth, date.wDay);
+                if today {
+                    p.tile([x + 3., y + 1., x + cell - 3., y + 29.], 6., p.hover());
+                }
+                p.text(
+                    &day.to_string(),
+                    [x, y, x + cell, y + 30.],
+                    p.ink(),
+                    if today { selected } else { number },
+                );
+            }
+            let y = 322.;
+            let shade = if p.light { 0 } else { 255 };
+            p.tile([18., y, 309., y + 1.], 0., [shade, shade, shade, 24]);
+            let today = [15., y + 7., 62., y + 34.];
+            let notices = [266., y + 7., 313., y + 34.];
+            button(Hit::Today, today, false);
+            button(Hit::Notices, notices, false);
+            p.text("今天", today, p.ink(), number);
+            p.text("通知", notices, p.ink(), number);
+            self.rows
+                .extend([(today, Hit::Today), (notices, Hit::Notices)]);
+        } else {
+            let right = p.width - 13.;
+            p.text("通知", [17., 14., 188., 43.], p.ink(), title);
+            let system = [right - 92., 15., right, 43.];
+            button(Hit::SystemNotices, system, false);
+            p.text(
+                "系统通知中心",
+                [right - 80., 15., right - 1., 43.],
+                p.ink(),
+                text,
+            );
+            self.rows.push((system, Hit::SystemNotices));
+            if self.snapshot.rows.is_empty() {
+                let state = if !self.snapshot.loaded {
+                    "正在读取通知…"
+                } else {
+                    match self.snapshot.access {
+                        Some(Access::Unspecified) => {
+                            "允许 Pudding 读取 Windows 通知后，可在这里查看。"
+                        }
+                        Some(Access::Denied) => "Windows 尚未允许 Pudding 读取通知。",
+                        Some(Access::Allowed) => "暂无通知",
+                        _ => "暂时无法读取 Windows 通知。",
+                    }
+                };
+                p.text(state, [17., 41., right, 71.], p.muted(), text);
+                if matches!(
+                    self.snapshot.access,
+                    Some(Access::Unspecified | Access::Denied)
+                ) {
+                    button(Hit::Consent, [14., 79., 108., 108.], true);
+                    p.text(
+                        if self.snapshot.access == Some(Access::Denied) {
+                            "权限设置"
+                        } else {
+                            "允许访问"
+                        },
+                        [23., 79., 107., 108.],
+                        p.ink(),
+                        text,
+                    );
+                    self.rows.push(([14., 79., 108., 108.], Hit::Consent));
+                }
+            } else {
+                let bottom = NOTICE_LIST_TOP + self.notice_view;
+                let shade = if p.light { 0 } else { 255 };
+                let card_right = p.width - 22.;
+                p.canvas
+                    .clip(p.rect([0., NOTICE_LIST_TOP, p.width, bottom]));
+                let mut y = NOTICE_LIST_TOP - self.scroll;
+                for (index, (notice, card)) in
+                    self.snapshot.rows.iter().zip(&self.cards).enumerate()
+                {
+                    if y >= bottom {
+                        break;
+                    }
+                    let end = y + card.height;
+                    if end > NOTICE_LIST_TOP {
+                        let bounds = [NOTICE_LIST_LEFT, y, card_right, end];
+                        p.tile(bounds, 10., [shade, shade, shade, 20]);
+                        p.stroke(bounds, 10., [shade, shade, shade, 18]);
+                        p.text(
+                            &notice.app,
+                            [26.5, y + 9., card_right - 105., y + 26.],
+                            p.muted(),
+                            text,
+                        );
+                        p.text(
+                            &notice_time(notice.created, self.today),
+                            [card_right - 82., y + 9., card_right - 37., y + 26.],
+                            p.muted(),
+                            small,
+                        );
+                        p.canvas.text_layout(
+                            p.point([26.5, y + 29.]),
+                            &card.title,
+                            crate::graphics::rgba_color(p.ink()),
+                        );
+                        if let Some(body) = &card.body {
+                            p.canvas.text_layout(
+                                p.point([26.5, y + 32. + card.title_height]),
+                                body,
+                                crate::graphics::rgba_color(p.muted()),
+                            );
+                        }
+                        let dismiss = [card_right - 38., y + 10., card_right - 14., y + 34.];
+                        button(Hit::Remove(index), dismiss, false);
+                        p.text("×", dismiss, p.ink(), selected);
+                        let hit = [
+                            dismiss[0],
+                            dismiss[1].max(NOTICE_LIST_TOP),
+                            dismiss[2],
+                            dismiss[3].min(bottom),
+                        ];
+                        if hit[1] < hit[3] {
+                            self.rows.push((hit, Hit::Remove(index)));
+                        }
+                    }
+                    y = end + NOTICE_CARD_GAP;
+                }
+                p.canvas.unclip();
+                if self.cards_height > self.notice_view && self.notice_view > 0. {
+                    let width = p.width - 14.;
+                    let length = (self.notice_view * self.notice_view / self.cards_height)
+                        .max(24.)
+                        .min(self.notice_view);
+                    let y = NOTICE_LIST_TOP
+                        + (self.notice_view - length) * self.scroll
+                            / (self.cards_height - self.notice_view);
+                    p.tile(
+                        [width, y + 4., width + 3.5, y + length],
+                        2.,
+                        [shade, shade, shade, 40],
+                    );
+                }
+            }
+        }
+        p.canvas.finish()?;
+        self.popup.show()
+    }
+}
+
+pub(crate) fn prefetch_notices() -> Receiver<NoticeStatus> {
+    read_background(read_notifications)
+}
+
+fn read_background(read: impl FnOnce() -> NoticeStatus + Send + 'static) -> Receiver<NoticeStatus> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
+            let _ = send.send(read());
+            unsafe { RoUninitialize() };
+        }
+    });
+    receive
+}
+
+fn read_notifications() -> NoticeStatus {
+    let mut output = NoticeStatus {
+        loaded: true,
+        ..Default::default()
+    };
+    if let Ok(listener) = UserNotificationListener::Current() {
+        output.access = listener.GetAccessStatus().ok();
+        if output.access == Some(Access::Allowed)
+            && let Ok(notices) = listener
+                .GetNotificationsAsync(NotificationKinds::Toast)
+                .and_then(|op| op.join())
+        {
+            let mut rows: Vec<_> = notices.into_iter().filter_map(read_notice).collect();
+            rows.sort_by_key(|notice| std::cmp::Reverse((notice.created, notice.id)));
+            output.rows = rows.into();
+        }
+    }
+    output
+}
+
+fn read_notice(notice: UserNotification) -> Option<Notice> {
+    let id = notice.Id().ok()?;
+    let created = notice.CreationTime().ok()?.UniversalTime;
+    let app = notice
+        .AppInfo()
+        .and_then(|app| app.DisplayInfo())
+        .and_then(|info| info.DisplayName())
+        .ok()
+        .map_or_else(|| "应用通知".into(), |name| name.to_string_lossy());
+    let visual = notice.Notification().ok()?.Visual().ok()?;
+    let binding = KnownNotificationBindings::ToastGeneric()
+        .and_then(|key| visual.GetBinding(&key))
+        .or_else(|_| visual.Bindings()?.GetAt(0))
+        .ok()?;
+    let mut elements = binding
+        .GetTextElements()
+        .ok()?
+        .into_iter()
+        .filter_map(|element| element.Text().ok())
+        .map(|element| element.to_string_lossy().trim().to_string())
+        .filter(|element| !element.is_empty());
+    let title = elements.next().unwrap_or_else(|| "通知".into());
+    Some(Notice {
+        id,
+        created,
+        app,
+        title,
+        body: elements.collect::<Vec<_>>().join(" "),
+    })
+}
+
+fn notice_time(created: i64, today: SYSTEMTIME) -> String {
+    let time = created as u64;
+    let file = FILETIME {
+        dwLowDateTime: time as u32,
+        dwHighDateTime: (time >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    if unsafe {
+        FileTimeToSystemTime(&file, &mut utc).is_ok()
+            && SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok()
+    } {
+        if (local.wYear, local.wMonth, local.wDay) == (today.wYear, today.wMonth, today.wDay) {
+            format!("{:02}:{:02}", local.wHour, local.wMinute)
+        } else {
+            format!(
+                "{}月{}日 {:02}:{:02}",
+                local.wMonth, local.wDay, local.wHour, local.wMinute
+            )
+        }
+    } else {
+        String::new()
+    }
+}
+
+fn month_offset(year: u16, month: u16) -> u32 {
+    let y = i32::from(year) - i32::from(month < 3);
+    let methods = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    ((y + y / 4 - y / 100 + y / 400 + methods[(month - 1) as usize] + 7) % 7) as u32
+}
+
+fn days(year: u16, month: u16) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn lunar_date(date: SYSTEMTIME) -> Option<String> {
+    let mut value = FILETIME::default();
+    let date = SYSTEMTIME {
+        wHour: 12,
+        wMinute: 0,
+        wSecond: 0,
+        wMilliseconds: 0,
+        ..date
+    };
+    unsafe { SystemTimeToFileTime(&date, &mut value) }.ok()?;
+    let ticks = (u64::from(value.dwHighDateTime) << 32) | u64::from(value.dwLowDateTime);
+    let instant = ticks as f64 / 10_000. - 11_644_473_600_000.;
+    let mut error = UErrorCode(0);
+    let zone = [71u16, 77, 84];
+    unsafe {
+        let calendar = ucal_open(
+            zone.as_ptr(),
+            3,
+            s!("zh_CN@calendar=chinese"),
+            UCAL_DEFAULT,
+            &mut error,
+        );
+        if calendar.is_null() || error.0 > 0 {
+            return None;
+        }
+        ucal_setMillis(calendar, instant, &mut error);
+        let leap = ucal_get(calendar.cast(), UCAL_IS_LEAP_MONTH, &mut error) != 0;
+        let month = ucal_get(calendar.cast(), UCAL_MONTH, &mut error);
+        let day = ucal_get(calendar.cast(), UCAL_DATE, &mut error);
+        ucal_close(calendar);
+        if error.0 > 0 || !(0..12).contains(&month) || !(1..=30).contains(&day) {
+            return None;
+        }
+        let day = match day {
+            1..=10 => format!("初{}", CHINESE[day as usize]),
+            11..=19 => format!("十{}", CHINESE[day as usize - 10]),
+            20 => "二十".into(),
+            21..=29 => format!("廿{}", CHINESE[day as usize - 20]),
+            _ => "三十".into(),
+        };
+        Some(format!(
+            "{}{}月{}",
+            if leap { "闰" } else { "" },
+            MONTHS[month as usize],
+            day
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn civil_and_lunar_calendar_match_the_existing_dock_dates() {
+        let date = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 11,
+            wDay: 26,
+            ..Default::default()
+        };
+        assert_eq!(month_offset(2026, 11), 6);
+        assert_eq!(days(2024, 2), 29);
+        assert_eq!(days(2100, 2), 28);
+        assert_eq!(lunar_date(date).as_deref(), Some("十月十八"));
+    }
+}

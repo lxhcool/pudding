@@ -1,0 +1,960 @@
+use crate::{
+    graphics::{Drawing, color, rgba_color},
+    popup::{CLOSE_DURATION, OPEN_DURATION, POPUP_GAP, ease_out_cubic, ease_out_quad},
+    shell::Icon,
+};
+use std::{mem::size_of, path::Path, time::Instant};
+use windows::{
+    Win32::{
+        Foundation::{
+            COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+        },
+        Graphics::{
+            DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, IDWriteTextFormat},
+            Dwm::*,
+            Gdi::{
+                BLACK_BRUSH, BeginPaint, EndPaint, GetStockObject, HBRUSH, InvalidateRect,
+                PAINTSTRUCT,
+            },
+        },
+        System::{
+            LibraryLoader::GetModuleHandleW,
+            Threading::{
+                OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+                QueryFullProcessImageNameW,
+            },
+        },
+        UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, Error, PCWSTR, PWSTR, Result, w},
+};
+
+const CLASS: PCWSTR = w!("PuddingNativeDockPrototype");
+
+pub struct WindowMask {
+    window: HWND,
+    owner: u32,
+    style: isize,
+    added: isize,
+    layer: Option<(COLORREF, u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
+}
+
+impl WindowMask {
+    pub fn begin(window: HWND, no_activate: bool) -> Option<Self> {
+        unsafe {
+            let mut owner = 0;
+            if GetWindowThreadProcessId(window, Some(&mut owner)) == 0 {
+                return None;
+            }
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+            let mut layer = None;
+            if style & WS_EX_LAYERED.0 as isize != 0 {
+                let (mut color, mut alpha, mut flags) = Default::default();
+                GetLayeredWindowAttributes(
+                    window,
+                    Some(&mut color),
+                    Some(&mut alpha),
+                    Some(&mut flags),
+                )
+                .ok()?;
+                layer = Some((color, alpha, flags));
+            }
+            let mut required = (WS_EX_LAYERED | WS_EX_TRANSPARENT).0 as isize;
+            if no_activate {
+                required |= WS_EX_NOACTIVATE.0 as isize;
+            }
+            let mask = Self {
+                window,
+                owner,
+                style,
+                added: required & !style,
+                layer,
+            };
+            SetWindowLongPtrW(window, GWL_EXSTYLE, style | required);
+            if GetWindowLongPtrW(window, GWL_EXSTYLE) & required != required
+                || SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA).is_err()
+            {
+                return None;
+            }
+            Some(mask)
+        }
+    }
+}
+
+impl Drop for WindowMask {
+    fn drop(&mut self) {
+        unsafe {
+            let mut owner = 0;
+            if GetWindowThreadProcessId(self.window, Some(&mut owner)) == 0 || owner != self.owner {
+                return;
+            }
+            if let Some((color, opacity, flags)) = self.layer {
+                let _ = SetLayeredWindowAttributes(self.window, color, opacity, flags);
+            }
+            let current = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
+            SetWindowLongPtrW(
+                self.window,
+                GWL_EXSTYLE,
+                (current & !self.added) | self.style,
+            );
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_MOUSEACTIVATE {
+        return LRESULT(MA_NOACTIVATE as isize);
+    }
+    if msg == WM_NCHITTEST
+        && unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT.0 != 0
+    {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(window, msg, wp, lp) }
+}
+
+pub fn register_class() -> Result<HINSTANCE> {
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
+        let atom = RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+            lpszClassName: CLASS,
+            ..Default::default()
+        });
+        if atom == 0 {
+            return Err(Error::from_thread());
+        }
+        Ok(instance)
+    }
+}
+
+pub struct Window(pub HWND);
+
+impl Window {
+    pub fn child(instance: HINSTANCE, parent: HWND, title: PCWSTR) -> Result<Self> {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS,
+                title,
+                WS_CHILD,
+                0,
+                0,
+                1,
+                1,
+                Some(parent),
+                None,
+                Some(instance),
+                None,
+            )
+            .map(Self)
+        }
+    }
+
+    pub fn new(instance: HINSTANCE, title: PCWSTR, extra: WINDOW_EX_STYLE) -> Result<Self> {
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | extra,
+                CLASS,
+                title,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+            .map(Self)
+        }
+    }
+
+    pub fn place(&self, origin: POINT, width: i32, height: i32, after: HWND) -> Result<()> {
+        unsafe {
+            SetWindowPos(
+                self.0,
+                Some(after),
+                origin.x,
+                origin.y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+pub struct AppTile {
+    pid: u32,
+    pub icon: HICON,
+    pub windows: Vec<HWND>,
+}
+
+impl Drop for AppTile {
+    fn drop(&mut self) {
+        if !self.icon.is_invalid() {
+            let _ = unsafe { DestroyIcon(self.icon) };
+        }
+    }
+}
+
+pub fn window_title(hwnd: HWND) -> Vec<u16> {
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetWindowTextW(hwnd, &mut buffer) }.max(0) as usize;
+    buffer[..length].to_vec()
+}
+
+fn class(hwnd: HWND, buffer: &mut [u16]) -> usize {
+    unsafe { GetClassNameW(hwnd, buffer) }.max(0) as usize
+}
+
+pub fn player() -> Option<(HWND, u32)> {
+    let mut found = None;
+    unsafe extern "system" fn visit(window: HWND, arg: LPARAM) -> BOOL {
+        let mut name = [0u16; 64];
+        let count = class(window, &mut name);
+        if name[..count]
+            .iter()
+            .copied()
+            .eq("OrpheusBrowserHost".encode_utf16())
+        {
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut pid));
+            }
+            if let Ok(process) =
+                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            {
+                let mut buffer = [0u16; 1024];
+                let mut length = buffer.len() as u32;
+                let path = unsafe {
+                    QueryFullProcessImageNameW(
+                        process,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buffer.as_mut_ptr()),
+                        &mut length,
+                    )
+                };
+                let _ = unsafe { CloseHandle(process) };
+                if path.is_ok()
+                    && Path::new(&String::from_utf16_lossy(&buffer[..length as usize]))
+                        .file_name()
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case("cloudmusic.exe"))
+                {
+                    unsafe {
+                        *(arg.0 as *mut Option<(HWND, u32)>) = Some((window, pid));
+                    }
+                    return false.into();
+                }
+            }
+        }
+        true.into()
+    }
+    // EnumWindows invokes the callback synchronously, so the stack value is live throughout.
+    let _ = unsafe {
+        EnumWindows(
+            Some(visit),
+            LPARAM((&mut found as *mut Option<(HWND, u32)>) as isize),
+        )
+    };
+    found
+}
+
+pub fn app_tiles(limit: usize) -> Vec<AppTile> {
+    struct Search {
+        tiles: Vec<AppTile>,
+        limit: usize,
+        own: u32,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, arg: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(arg.0 as *mut Search) };
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } || window_title(hwnd).is_empty() {
+            return true.into();
+        }
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_TOOLWINDOW.0 != 0
+            || (style & WS_EX_APPWINDOW.0 == 0 && unsafe { GetWindow(hwnd, GW_OWNER).is_ok() })
+        {
+            return true.into();
+        }
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        let mut cloaked = 0u32;
+        let _ = unsafe {
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4)
+        };
+        if pid == 0 || pid == search.own || cloaked != 0 {
+            return true.into();
+        }
+        if let Some(tile) = search.tiles.iter_mut().find(|tile| tile.pid == pid) {
+            if tile.windows.len() < 3 {
+                tile.windows.push(hwnd);
+            }
+        } else if search.tiles.len() < search.limit {
+            search.tiles.push(AppTile {
+                pid,
+                icon: window_icon(hwnd),
+                windows: vec![hwnd],
+            });
+        }
+        true.into()
+    }
+    let mut search = Search {
+        tiles: Vec::with_capacity(limit),
+        limit,
+        own: std::process::id(),
+    };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
+    search.tiles
+}
+
+pub fn window_icon(hwnd: HWND) -> HICON {
+    unsafe {
+        let mut icon = GetClassLongPtrW(hwnd, GCLP_HICON);
+        if icon == 0 {
+            let _ = SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                WPARAM(1),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG,
+                25,
+                Some(&mut icon),
+            );
+        }
+        if icon == 0 {
+            icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default().0 as usize;
+        }
+        CopyIcon(HICON(icon as *mut _)).unwrap_or_default()
+    }
+}
+
+pub fn activate(window: HWND) {
+    if unsafe { IsWindow(Some(window)).as_bool() } {
+        unsafe {
+            if IsIconic(window).as_bool() {
+                let _ = ShowWindowAsync(window, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(window);
+        }
+    }
+}
+
+struct Thumbnail(isize);
+
+impl Drop for Thumbnail {
+    fn drop(&mut self) {
+        let _ = unsafe { DwmUnregisterThumbnail(self.0) };
+    }
+}
+
+const PREVIEW_CARD_WIDTH: f64 = 170.;
+const PREVIEW_CARD_HEIGHT: f64 = 127.;
+const PREVIEW_PADDING: f64 = 8.;
+const PREVIEW_GAP: f64 = 6.;
+
+#[derive(Clone, Copy, PartialEq)]
+enum PreviewHit {
+    Card(usize),
+    Page(i32),
+}
+
+struct PreviewCard {
+    source: HWND,
+    title: Vec<u16>,
+    _thumbnail: Option<Thumbnail>,
+    fallback: Option<Icon>,
+}
+
+struct PreviewFrame {
+    origin: POINT,
+    size: (i32, i32),
+    dpi: f64,
+    card_width: f64,
+    canvas: Drawing,
+    font: IDWriteTextFormat,
+}
+
+#[derive(Clone, Copy)]
+enum PreviewMotion {
+    Opening { started: Instant },
+    Open,
+    Closing { started: Instant, from_offset: f32, from_alpha: f32 },
+}
+
+pub struct Preview {
+    pub window: Window,
+    sources: Vec<HWND>,
+    cards: Vec<PreviewCard>,
+    frame: Option<PreviewFrame>,
+    view: Option<(POINT, RECT, f64)>,
+    hovered: Option<PreviewHit>,
+    pressed: Option<PreviewHit>,
+    page: usize,
+    page_size: usize,
+    light: bool,
+    motion: PreviewMotion,
+}
+
+impl Preview {
+    pub fn new(instance: HINSTANCE, extra: WINDOW_EX_STYLE) -> Result<Self> {
+        let window = Window::new(instance, w!("Pudding Rust preview"), extra)?;
+        set_u32(window.0, DWMWA_WINDOW_CORNER_PREFERENCE, 2);
+        set_u32(window.0, DWMWA_BORDER_COLOR, 0xffff_fffe);
+        Ok(Self {
+            window,
+            sources: Vec::new(),
+            cards: Vec::with_capacity(5),
+            frame: None,
+            view: None,
+            hovered: None,
+            pressed: None,
+            page: 0,
+            page_size: 1,
+            light: false,
+            motion: PreviewMotion::Open,
+        })
+    }
+
+    pub fn set_light(&mut self, light: bool) {
+        self.light = light;
+    }
+
+    pub fn begin_hide(&mut self) {
+        if self.frame.is_none() || matches!(self.motion, PreviewMotion::Closing { .. }) {
+            return;
+        }
+        let now = Instant::now();
+        let (from_offset, from_alpha) = self.motion_state(now);
+        self.motion = PreviewMotion::Closing {
+            started: now,
+            from_offset,
+            from_alpha,
+        };
+    }
+
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let Some((base_origin, size, dpi)) = self
+            .frame
+            .as_ref()
+            .map(|frame| (frame.origin, frame.size, frame.dpi))
+        else {
+            return false;
+        };
+        if matches!(self.motion, PreviewMotion::Open) {
+            return false;
+        }
+        let finished = match self.motion {
+            PreviewMotion::Opening { started } => {
+                now.saturating_duration_since(started) >= OPEN_DURATION
+            }
+            PreviewMotion::Closing { started, .. } => {
+                now.saturating_duration_since(started) >= CLOSE_DURATION
+            }
+            PreviewMotion::Open => true,
+        };
+        if finished {
+            if matches!(self.motion, PreviewMotion::Closing { .. }) {
+                self.hide();
+                return false;
+            }
+            self.motion = PreviewMotion::Open;
+        }
+        let (offset, alpha) = self.motion_state(now);
+        let shift = (f64::from(offset) * dpi).round() as i32;
+        let origin = POINT {
+            x: base_origin.x,
+            y: base_origin.y + shift,
+        };
+        let _ = unsafe {
+            SetWindowPos(
+                self.window.0,
+                None,
+                origin.x,
+                origin.y,
+                size.0,
+                size.1,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        let opacity = (alpha * 255.).round().clamp(0., 255.) as u8;
+        self.set_thumbnail_opacity(opacity);
+        !matches!(self.motion, PreviewMotion::Open)
+    }
+
+    fn motion_state(&self, now: Instant) -> (f32, f32) {
+        match self.motion {
+            PreviewMotion::Opening { started } => {
+                let t = (now.saturating_duration_since(started).as_secs_f32()
+                    / OPEN_DURATION.as_secs_f32())
+                .clamp(0., 1.);
+                (10. * (1. - ease_out_cubic(t)), ease_out_cubic((t / 0.72).min(1.)))
+            }
+            PreviewMotion::Open => (0., 1.),
+            PreviewMotion::Closing {
+                started,
+                from_offset,
+                from_alpha,
+            } => {
+                let t = (now.saturating_duration_since(started).as_secs_f32()
+                    / CLOSE_DURATION.as_secs_f32())
+                .clamp(0., 1.);
+                let eased = ease_out_quad(t);
+                (from_offset + (8. - from_offset) * eased, from_alpha * (1. - eased))
+            }
+        }
+    }
+
+    fn set_thumbnail_opacity(&self, opacity: u8) {
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_OPACITY,
+            opacity,
+            ..Default::default()
+        };
+        for card in &self.cards {
+            if let Some(thumb) = &card._thumbnail {
+                let _ = unsafe { DwmUpdateThumbnailProperties(thumb.0, &properties) };
+            }
+        }
+    }
+
+    pub fn show(&mut self, sources: &[HWND], anchor: POINT, screen_width: i32) -> usize {
+        self.show_in(
+            sources,
+            anchor,
+            RECT {
+                left: 0,
+                top: 0,
+                right: screen_width,
+                bottom: anchor.y,
+            },
+            1.,
+        )
+    }
+
+    pub fn show_in(&mut self, sources: &[HWND], anchor: POINT, work: RECT, dpi: f64) -> usize {
+        self.hide();
+        if sources.is_empty() {
+            return 0;
+        }
+        let available = f64::from(work.right - work.left) / dpi - 32.;
+        self.page_size =
+            (((available + PREVIEW_GAP) / (PREVIEW_CARD_WIDTH + PREVIEW_GAP)) as usize).clamp(1, 5);
+        self.view = Some((anchor, work, dpi));
+        self.sources.extend_from_slice(sources);
+        if self.render_page().is_err() {
+            self.hide();
+        }
+        self.cards.len()
+    }
+
+    fn page_count(&self) -> usize {
+        self.sources.len().div_ceil(self.page_size)
+    }
+
+    fn render_page(&mut self) -> Result<()> {
+        let Some((anchor, work, monitor_dpi)) = self.view else {
+            return Ok(());
+        };
+        self.cards.clear();
+        self.hovered = None;
+        self.pressed = None;
+        let columns = self.sources.len().min(self.page_size);
+        let footer = if self.page_count() > 1 { 28. } else { 0. };
+        let height = 2. * PREVIEW_PADDING + PREVIEW_CARD_HEIGHT + footer;
+        let card_width =
+            (f64::from(work.right - work.left) / monitor_dpi - 32.).clamp(92., PREVIEW_CARD_WIDTH);
+        let width =
+            2. * PREVIEW_PADDING + columns as f64 * (card_width + PREVIEW_GAP) - PREVIEW_GAP;
+        let edge = (8. * monitor_dpi).ceil() as i32;
+        let dpi = monitor_dpi
+            .min(f64::from(work.right - work.left - 2 * edge) / width)
+            .min((f64::from(anchor.y - work.top - edge) - POPUP_GAP * monitor_dpi) / height);
+        if dpi <= 0. {
+            return Err(Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "No room for the window preview",
+            ));
+        }
+        let px = |dip: f64| (dip * dpi).round() as i32;
+        let (width, height) = (px(width), px(height));
+        let origin = POINT {
+            x: (anchor.x - width / 2).clamp(
+                work.left + edge,
+                (work.right - width - edge).max(work.left + edge),
+            ),
+            y: (anchor.y - height - px(POPUP_GAP)).max(work.top + edge),
+        };
+        self.frame = Some(PreviewFrame {
+            origin,
+            size: (width, height),
+            dpi,
+            card_width,
+            canvas: Drawing::opaque(width, height)?,
+            font: crate::popup::font(12., dpi as f32, DWRITE_FONT_WEIGHT_NORMAL)?,
+        });
+        for (index, &source) in self
+            .sources
+            .iter()
+            .skip(self.page * self.page_size)
+            .take(self.page_size)
+            .enumerate()
+        {
+            let left = PREVIEW_PADDING + index as f64 * (card_width + PREVIEW_GAP);
+            let mut title = window_title(source);
+            if title.is_empty() {
+                title = "应用窗口".encode_utf16().collect();
+            }
+            let thumbnail = if unsafe { IsIconic(source).as_bool() } {
+                None
+            } else {
+                self.thumbnail(
+                    source,
+                    px(left + 5.),
+                    px(PREVIEW_PADDING + 5.),
+                    px(card_width - 10.),
+                    px(94.),
+                )
+            };
+            let fallback = thumbnail.is_none().then(|| Icon(window_icon(source)));
+            self.cards.push(PreviewCard {
+                source,
+                title,
+                _thumbnail: thumbnail,
+                fallback,
+            });
+        }
+        self.paint()?;
+        self.motion = PreviewMotion::Opening {
+            started: Instant::now(),
+        };
+        let start_origin = POINT {
+            x: origin.x,
+            y: origin.y + px(10.),
+        };
+        self.set_thumbnail_opacity(0);
+        self.window.place(start_origin, width, height, HWND_TOPMOST)
+    }
+
+    fn thumbnail(
+        &self,
+        source: HWND,
+        left: i32,
+        top: i32,
+        area_width: i32,
+        area_height: i32,
+    ) -> Option<Thumbnail> {
+        let handle = unsafe { DwmRegisterThumbnail(self.window.0, source) }.ok()?;
+        let thumbnail = Thumbnail(handle);
+        let size = unsafe { DwmQueryThumbnailSourceSize(handle) }.ok()?;
+        if size.cx <= 0 || size.cy <= 0 {
+            return None;
+        }
+        let scale = (f64::from(area_width) / f64::from(size.cx))
+            .min(f64::from(area_height) / f64::from(size.cy));
+        let width = (f64::from(size.cx) * scale).round().max(1.) as i32;
+        let height = (f64::from(size.cy) * scale).round().max(1.) as i32;
+        let x = left + (area_width - width) / 2;
+        let y = top + (area_height - height) / 2;
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+            rcDestination: RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+            opacity: 255,
+            fVisible: true.into(),
+            ..Default::default()
+        };
+        unsafe { DwmUpdateThumbnailProperties(handle, &properties) }.ok()?;
+        Some(thumbnail)
+    }
+
+    fn paint(&mut self) -> Result<()> {
+        let pages = self.page_count();
+        let Some(frame) = &mut self.frame else {
+            return Ok(());
+        };
+        let p = |dip: f64| (dip * frame.dpi) as f32;
+        let (width, height) = (frame.size.0 as f32, frame.size.1 as f32);
+        let canvas = &mut frame.canvas;
+        let top = PREVIEW_PADDING;
+        let light = self.light;
+        let bg = if light {
+            color(246, 248, 252, 255)
+        } else {
+            color(32, 34, 38, 255)
+        };
+        canvas.begin(None, bg)?;
+        let border_stops = if light {
+            [
+                (0., [255, 255, 255, 176]),
+                (0.45, [0, 0, 0, 40]),
+                (1., [0, 0, 0, 32]),
+            ]
+        } else {
+            [
+                (0., [255, 255, 255, 56]),
+                (0.45, [255, 255, 255, 28]),
+                (1., [255, 255, 255, 18]),
+            ]
+        };
+        let border = canvas.gradient(0., height, &border_stops)?;
+        canvas.outline(
+            [p(0.5), p(0.5), width - p(0.5), height - p(0.5)],
+            p(8.),
+            p(1.),
+            &border,
+        );
+        for (index, card) in self.cards.iter().enumerate() {
+            let left = PREVIEW_PADDING + index as f64 * (frame.card_width + PREVIEW_GAP);
+            let right = left + frame.card_width;
+            let hover = self.hovered == Some(PreviewHit::Card(index));
+            let down = hover && self.pressed == self.hovered;
+            let (fill, edge) = match (light, down, hover) {
+                (true, true, _) => ([221, 226, 236, 255], [16, 185, 129, 200]),
+                (true, false, true) => ([232, 236, 243, 255], [16, 185, 129, 180]),
+                (true, false, false) => ([255, 255, 255, 255], [0, 0, 0, 22]),
+                (false, true, _) => ([61, 72, 73, 255], [52, 211, 153, 168]),
+                (false, false, true) => ([52, 57, 64, 255], [52, 211, 153, 168]),
+                (false, false, false) => ([40, 42, 47, 255], [255, 255, 255, 22]),
+            };
+            let bounds = [p(left), p(top), p(right), p(top + PREVIEW_CARD_HEIGHT)];
+            canvas.tile(bounds, p(7.), rgba_color(fill));
+            let edge = canvas.gradient(bounds[1], bounds[3], &[(0., edge), (1., edge)])?;
+            canvas.outline(
+                [
+                    p(left + 0.5),
+                    p(top + 0.5),
+                    p(right - 0.5),
+                    p(top + PREVIEW_CARD_HEIGHT - 0.5),
+                ],
+                p(6.5),
+                p(1.),
+                &edge,
+            );
+            let slot_bg = if light {
+                color(236, 239, 245, 255)
+            } else {
+                color(17, 19, 22, 255)
+            };
+            canvas.tile(
+                [p(left + 5.), p(top + 5.), p(right - 5.), p(top + 99.)],
+                0.,
+                slot_bg,
+            );
+            let title_color = if light {
+                color(24, 26, 31, 255)
+            } else {
+                color(244, 245, 249, 255)
+            };
+            canvas.formatted_text(
+                &card.title,
+                [p(left + 8.), p(top + 103.), p(right - 8.), p(top + 123.)],
+                title_color,
+                &frame.font,
+            );
+        }
+        if pages > 1 {
+            let y = height - p(30.);
+            for (step, x, text, enabled) in [
+                (-1, p(PREVIEW_PADDING), "‹", self.page > 0),
+                (
+                    1,
+                    width - p(PREVIEW_PADDING + 30.),
+                    "›",
+                    self.page + 1 < pages,
+                ),
+            ] {
+                if enabled && self.hovered == Some(PreviewHit::Page(step)) {
+                    canvas.tile(
+                        [x, y, x + p(30.), y + p(22.)],
+                        p(6.),
+                        color(255, 255, 255, 24),
+                    );
+                }
+                canvas.formatted_text(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    [x + p(12.), y, x + p(30.), y + p(22.)],
+                    color(244, 245, 247, if enabled { 255 } else { 95 }),
+                    &frame.font,
+                );
+            }
+            let page = format!("{} / {pages}", self.page + 1);
+            canvas.formatted_text(
+                &page.encode_utf16().collect::<Vec<_>>(),
+                [width / 2. - p(14.), y, width / 2. + p(28.), y + p(22.)],
+                color(173, 179, 190, 255),
+                &frame.font,
+            );
+        }
+        canvas.finish()?;
+        for (index, card) in self.cards.iter().enumerate() {
+            if let Some(icon) = &card.fallback {
+                if !icon.0.is_invalid() {
+                    let center = PREVIEW_PADDING
+                        + index as f64 * (frame.card_width + PREVIEW_GAP)
+                        + frame.card_width / 2.;
+                    canvas.icon(
+                        icon.0,
+                        p(center - 14.).round() as i32,
+                        p(top + 38.).round() as i32,
+                        p(28.).round() as i32,
+                    );
+                }
+            }
+        }
+        let _ = unsafe { InvalidateRect(Some(self.window.0), None, false) };
+        Ok(())
+    }
+
+    pub fn contains(&self, pt: POINT) -> bool {
+        self.frame.as_ref().is_some_and(|frame| {
+            (frame.origin.x..frame.origin.x + frame.size.0).contains(&pt.x)
+                && (frame.origin.y..frame.origin.y + frame.size.1).contains(&pt.y)
+        })
+    }
+
+    fn hit(&self, point: POINT) -> Option<PreviewHit> {
+        let frame = self.frame.as_ref()?;
+        let x = f64::from(point.x - frame.origin.x) / frame.dpi;
+        let y = f64::from(point.y - frame.origin.y) / frame.dpi;
+        if (PREVIEW_PADDING..PREVIEW_PADDING + PREVIEW_CARD_HEIGHT).contains(&y) {
+            self.card_at(point.x - frame.origin.x).map(PreviewHit::Card)
+        } else if self.page_count() > 1
+            && (PREVIEW_PADDING + PREVIEW_CARD_HEIGHT + 6.
+                ..PREVIEW_PADDING + PREVIEW_CARD_HEIGHT + 28.)
+                .contains(&y)
+        {
+            let right = f64::from(frame.size.0) / frame.dpi - PREVIEW_PADDING;
+            if self.page > 0 && (PREVIEW_PADDING..PREVIEW_PADDING + 30.).contains(&x) {
+                Some(PreviewHit::Page(-1))
+            } else if self.page + 1 < self.page_count() && (right - 30. ..right).contains(&x) {
+                Some(PreviewHit::Page(1))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    pub fn feedback(&mut self, point: POINT, down: bool) -> Result<()> {
+        let hovered = self.hit(point);
+        let pressed = if down {
+            hovered
+        } else {
+            self.pressed
+                .filter(|_| unsafe { GetAsyncKeyState(VK_LBUTTON.0.into()) < 0 })
+        };
+        if self.hovered != hovered || self.pressed != pressed {
+            self.hovered = hovered;
+            self.pressed = pressed;
+            self.paint()?;
+        }
+        Ok(())
+    }
+
+    pub fn turn_page(&mut self, step: i32) -> Result<()> {
+        let next = self
+            .page
+            .saturating_add_signed(step as isize)
+            .min(self.page_count().saturating_sub(1));
+        if self.page != next {
+            self.page = next;
+            self.render_page()?;
+        }
+        Ok(())
+    }
+
+    pub fn click_at(&mut self, point: POINT) -> Result<Option<HWND>> {
+        match self.hit(point) {
+            Some(PreviewHit::Card(index)) => Ok(Some(self.cards[index].source)),
+            Some(PreviewHit::Page(step)) => {
+                self.turn_page(step)?;
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.frame.is_some() && !matches!(self.motion, PreviewMotion::Closing { .. })
+    }
+
+    pub fn choose(&self, x: i32) {
+        if let Some(index) = self.card_at(x) {
+            activate(self.cards[index].source);
+        }
+    }
+
+    fn card_at(&self, x: i32) -> Option<usize> {
+        let frame = self.frame.as_ref()?;
+        let x = f64::from(x) / frame.dpi - PREVIEW_PADDING;
+        let pitch = frame.card_width + PREVIEW_GAP;
+        let index = (x / pitch) as usize;
+        (x >= 0. && x % pitch < frame.card_width && index < self.cards.len()).then_some(index)
+    }
+
+    pub fn hide(&mut self) {
+        if self.frame.take().is_some() {
+            let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
+        }
+        self.cards.clear();
+        self.sources.clear();
+        self.view = None;
+        self.page = 0;
+        self.hovered = None;
+        self.pressed = None;
+    }
+
+    pub fn redraw(&self) {
+        let mut paint = PAINTSTRUCT::default();
+        unsafe {
+            let dc = BeginPaint(self.window.0, &mut paint);
+            if !dc.is_invalid()
+                && let Some(frame) = &self.frame
+            {
+                let _ = frame.canvas.blit(
+                    dc,
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: frame.size.0,
+                        bottom: frame.size.1,
+                    },
+                );
+            }
+            let _ = EndPaint(self.window.0, &paint);
+        }
+    }
+}
+
+pub fn set_u32(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: u32) {
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr,
+            (&value as *const u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+}

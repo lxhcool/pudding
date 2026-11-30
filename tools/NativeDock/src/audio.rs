@@ -1,0 +1,137 @@
+use crate::spectrum::{RATE, Spectrum};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    thread::{self, JoinHandle},
+};
+use wasapi::{AudioClient, Direction, SampleType, StreamMode, WasapiError, WaveFormat};
+
+#[derive(Default)]
+struct CaptureState {
+    stop: AtomicBool,
+    packets: AtomicU64,
+    voiced_frames: AtomicU64,
+    bands: Mutex<[f32; 3]>,
+    error: Mutex<Option<i32>>,
+}
+
+pub struct Audio {
+    state: Arc<CaptureState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Audio {
+    pub fn start(player: u32) -> Self {
+        let state = Arc::new(CaptureState::default());
+        let shared = state.clone();
+        let worker = thread::spawn(move || {
+            if let Err(error) = capture(player, &shared) {
+                let code = match error {
+                    WasapiError::Windows(error) => error.code().0,
+                    _ => -1,
+                };
+                *shared.error.lock().unwrap() = Some(code);
+            }
+        });
+        Self {
+            state,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn bands(&self) -> [f32; 3] {
+        *self.state.bands.lock().unwrap()
+    }
+
+    pub fn status(&self) -> (u64, u64, Option<i32>) {
+        (
+            self.state.packets.load(Relaxed),
+            self.state.voiced_frames.load(Relaxed),
+            *self.state.error.lock().unwrap(),
+        )
+    }
+}
+
+impl Drop for Audio {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        wasapi::deinitialize();
+    }
+}
+
+fn capture(player: u32, state: &CaptureState) -> Result<(), WasapiError> {
+    wasapi::initialize_mta().ok()?;
+    let _apartment = Apartment;
+    let format = WaveFormat::new(16, 16, SampleType::Int, RATE as usize, 2, None);
+    let mut client = AudioClient::new_application_loopback_client(player, true)?;
+    client.initialize_client(
+        &format,
+        Direction::Capture,
+        StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 0,
+        },
+        None,
+    )?;
+    let ready = client.set_get_eventhandle()?;
+    let input = client.get_audiocaptureclient()?;
+    client.start_stream()?;
+    let result = (|| {
+        let mut spectrum = Spectrum::new();
+        let mut bytes = Vec::new();
+        let mut samples = Vec::new();
+        while !state.stop.load(Relaxed) {
+            match ready.wait_for_event(250) {
+                Ok(()) => (),
+                Err(WasapiError::EventTimeout) => {
+                    *state.bands.lock().unwrap() = [0.; 3];
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            while !state.stop.load(Relaxed) {
+                let frames = input.get_next_packet_size()?.unwrap_or_default() as usize;
+                if frames == 0 {
+                    break;
+                }
+                bytes.resize(frames * 4, 0);
+                let (count, packet) = input.read_from_device(&mut bytes)?;
+                if packet.flags.data_discontinuity {
+                    spectrum.reset();
+                }
+                let input = if packet.flags.silent {
+                    None
+                } else {
+                    samples.clear();
+                    samples.extend(
+                        bytes[..count as usize * 4]
+                            .chunks_exact(2)
+                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]])),
+                    );
+                    if samples.iter().any(|sample| sample.unsigned_abs() > 24) {
+                        state.voiced_frames.fetch_add(count as u64, Relaxed);
+                    }
+                    Some(samples.as_slice())
+                };
+                state.packets.fetch_add(1, Relaxed);
+                if let Some(bands) = spectrum.feed(input, count as usize) {
+                    *state.bands.lock().unwrap() = bands;
+                }
+            }
+        }
+        Ok(())
+    })();
+    let _ = client.stop_stream();
+    result
+}

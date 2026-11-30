@@ -1,0 +1,1007 @@
+mod process_launch;
+
+use crate::{appearance::App, desktop};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    mem::size_of,
+    path::Path,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, SIZE},
+        Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringEx, NORM_IGNORECASE},
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::{BITMAP, CreateBitmap, DeleteObject, GetObjectW},
+        },
+        Storage::{
+            FileSystem::FILE_FLAGS_AND_ATTRIBUTES, Packaging::Appx::GetApplicationUserModelId,
+        },
+        System::{
+            Com::{
+                CLSCTX_LOCAL_SERVER, CoAllowSetForegroundWindow, CoCreateInstance, CoTaskMemFree,
+                IDispatch, IServiceProvider,
+                StructuredStorage::{PropVariantClear, PropVariantToString},
+            },
+            Diagnostics::ToolHelp::*,
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::*,
+            Variant::VARIANT,
+            WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
+        },
+        UI::{
+            Shell::{
+                PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+                *,
+            },
+            WindowsAndMessaging::*,
+        },
+    },
+    core::{BOOL, BSTR, GUID, Interface, PCWSTR, PWSTR, w},
+};
+
+const APP_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    pid: 5,
+};
+pub const SETTINGS_ID: &str = "pudding:settings";
+pub const RECYCLE_ID: &str = "pudding:recycle-bin";
+const RECYCLE_LAUNCH: &str = "shell:RecycleBinFolder";
+
+pub fn installed_apps() -> Vec<App> {
+    unsafe {
+        let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
+            w!("shell:AppsFolder"),
+            None::<&windows::Win32::System::Com::IBindCtx>,
+        ) else {
+            return Vec::new();
+        };
+        let Ok(items) = folder.BindToHandler::<_, IEnumShellItems>(
+            None::<&windows::Win32::System::Com::IBindCtx>,
+            &BHID_EnumItems,
+        ) else {
+            return Vec::new();
+        };
+        let mut used = HashSet::new();
+        let mut apps = Vec::new();
+        loop {
+            let mut rows = [None];
+            let mut count = 0;
+            if items.Next(&mut rows, Some(&mut count)).is_err() || count == 0 {
+                break;
+            }
+            let Some(row) = rows[0].take() else {
+                break;
+            };
+            let get_name = |kind| {
+                let text = row.GetDisplayName(kind).ok()?;
+                let value = text.to_string().ok();
+                CoTaskMemFree(Some(text.0.cast()));
+                value
+            };
+            let (Some(name), Some(parsing)) = (
+                get_name(SIGDN_NORMALDISPLAY),
+                get_name(SIGDN_DESKTOPABSOLUTEPARSING),
+            ) else {
+                continue;
+            };
+            let store = row.cast::<IShellItem2>().ok();
+            let property = |key| {
+                let ptr = store.as_ref()?.GetString(key).ok()?;
+                let value = ptr.to_string().ok();
+                CoTaskMemFree(Some(ptr.0.cast()));
+                value
+            };
+            let prefix = "shell:AppsFolder\\";
+            let id = property(&APP_ID)
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| parsing.rsplit_once('\\').map(|(_, id)| id.to_string()));
+            let Some(id) = id else {
+                continue;
+            };
+            if name.trim().is_empty() || id.trim().is_empty() || !used.insert(id.to_lowercase()) {
+                continue;
+            }
+            let target = PROPERTYKEY {
+                fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
+                pid: 2,
+            };
+            let image_path = property(&target).filter(|path| Path::new(path).is_absolute());
+            apps.push(App {
+                launch_item: format!("{prefix}{id}"),
+                id,
+                name,
+                image_path,
+                background: false,
+            });
+        }
+        let mut named: Vec<_> = apps
+            .into_iter()
+            .map(|app| (app.name.encode_utf16().collect::<Vec<_>>(), app))
+            .collect();
+        named.sort_by(|(first, _), (second, _)| {
+            match CompareStringEx(
+                PCWSTR::null(),
+                NORM_IGNORECASE,
+                first,
+                second,
+                None,
+                None,
+                None,
+            ) {
+                CSTR_LESS_THAN => std::cmp::Ordering::Less,
+                CSTR_GREATER_THAN => std::cmp::Ordering::Greater,
+                _ => std::cmp::Ordering::Equal,
+            }
+        });
+        apps = named.into_iter().map(|(_, app)| app).collect();
+        apps
+    }
+}
+
+pub fn pudding_icon(size: i32) -> windows::core::Result<Icon> {
+    unsafe {
+        CreateIconFromResourceEx(
+            include_bytes!("../../../assets/Pudding.png"),
+            true,
+            0x0003_0000,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+        .map(Icon)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Process {
+    image: Option<String>,
+    app_id: Option<String>,
+}
+
+fn process(pid: u32) -> Process {
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return Process::default();
+        };
+        let mut path = [0u16; 2048];
+        let mut length = path.len() as u32;
+        let image = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path.as_mut_ptr()),
+            &mut length,
+        )
+        .ok()
+        .map(|()| String::from_utf16_lossy(&path[..length as usize]));
+        let mut id = [0u16; 512];
+        length = id.len() as u32;
+        let app_id = (GetApplicationUserModelId(handle, &mut length, Some(PWSTR(id.as_mut_ptr())))
+            == ERROR_SUCCESS)
+            .then(|| string(&id));
+        let _ = CloseHandle(handle);
+        Process { image, app_id }
+    }
+}
+
+pub fn process_image(pid: u32) -> Option<String> {
+    process(pid).image
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenWindow {
+    pub handle: HWND,
+    pub owner: u32,
+    pub title: String,
+    pub app_id: Option<String>,
+    pub image: Option<String>,
+}
+
+// HWND is a borrowed system identifier. No pointer is dereferenced or owned here.
+unsafe impl Send for OpenWindow {}
+
+impl OpenWindow {
+    pub fn valid(&self) -> bool {
+        owner(self.handle) == self.owner
+    }
+}
+
+fn app_id(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+        let mut variant = store.GetValue(&APP_ID).ok()?;
+        let mut buffer = [0u16; 512];
+        let converted = PropVariantToString(&variant, &mut buffer);
+        let _ = PropVariantClear(&mut variant);
+        converted.ok()?;
+        let value = string(&buffer);
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+fn owner(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+pub fn window_owner(hwnd: HWND) -> u32 {
+    owner(hwnd)
+}
+
+fn string(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..end])
+}
+
+fn same(a: Option<&str>, b: Option<&str>) -> bool {
+    a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
+    struct Search {
+        windows: Vec<OpenWindow>,
+        processes: HashMap<u32, Process>,
+        include_hidden: bool,
+        own: u32,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, arg: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(arg.0 as *mut Search) };
+        let minimized = unsafe { IsIconic(hwnd).as_bool() };
+        if !search.include_hidden && !minimized && !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return true.into();
+        }
+        let mut class = [0u16; 64];
+        unsafe { GetClassNameW(hwnd, &mut class) };
+        let class = string(&class);
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        ) || style & WS_EX_TOOLWINDOW.0 != 0
+            || (style & WS_EX_APPWINDOW.0 == 0 && unsafe { GetWindow(hwnd, GW_OWNER).is_ok() })
+        {
+            return true.into();
+        }
+        let pid = owner(hwnd);
+        if pid == 0 || pid == search.own {
+            return true.into();
+        }
+        let mut cloaked = 0u32;
+        unsafe {
+            let _ =
+                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        }
+        // Application cloaking can accompany minimization. Shell and inherited cloaking
+        // still exclude windows on other virtual desktops and shell-hosted surfaces.
+        if cloaked != 0 && !(minimized && cloaked == 1) {
+            return true.into();
+        }
+        let title = String::from_utf16_lossy(&desktop::window_title(hwnd));
+        if title.is_empty() {
+            return true.into();
+        }
+        let explicit = app_id(hwnd);
+        let mut app_process = pid;
+        if class == "ApplicationFrameWindow" {
+            unsafe extern "system" fn child(hwnd: HWND, arg: LPARAM) -> BOOL {
+                let (frame, result) = unsafe { &mut *(arg.0 as *mut (u32, u32)) };
+                let pid = owner(hwnd);
+                if pid != 0 && pid != *frame && process(pid).app_id.is_some() {
+                    *result = pid;
+                    return false.into();
+                }
+                true.into()
+            }
+            let mut packaged = (pid, 0);
+            let _ = unsafe {
+                EnumChildWindows(
+                    Some(hwnd),
+                    Some(child),
+                    LPARAM((&mut packaged as *mut (u32, u32)) as isize),
+                )
+            };
+            if packaged.1 != 0 {
+                app_process = packaged.1;
+            } else if explicit.is_none() {
+                return true.into();
+            }
+        }
+        let info = search
+            .processes
+            .entry(app_process)
+            .or_insert_with(|| process(app_process));
+        search.windows.push(OpenWindow {
+            handle: hwnd,
+            owner: pid,
+            title,
+            app_id: explicit.or_else(|| info.app_id.clone()),
+            image: info.image.clone(),
+        });
+        true.into()
+    }
+    let mut search = Search {
+        windows: Vec::new(),
+        processes: HashMap::new(),
+        include_hidden,
+        own: std::process::id(),
+    };
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
+    search.windows
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Indicator {
+    #[default]
+    Closed,
+    Background,
+    Minimized,
+    Open,
+    Active,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tile {
+    pub app: App,
+    pub windows: Vec<OpenWindow>,
+    pub indicator: Indicator,
+}
+
+impl Tile {
+    fn new(app: App) -> Self {
+        Self {
+            app,
+            windows: Vec::new(),
+            indicator: Indicator::Closed,
+        }
+    }
+}
+
+pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
+    let windows = snapshot(false);
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut tiles = vec![Tile::new(App::new(SETTINGS_ID, "Pudding · Dock 设置", ""))];
+    tiles[0].indicator = Indicator::Background;
+    tiles.extend(
+        pins.iter()
+            .filter(|app| !app.background)
+            .cloned()
+            .map(Tile::new),
+    );
+    let running_start = tiles.len();
+    let mut background: Vec<_> = pins
+        .iter()
+        .filter(|app| app.background)
+        .cloned()
+        .map(Tile::new)
+        .collect();
+    let processes = background_processes(pins, wallpaper_enabled);
+    if let Some(wallpaper) = processes.wallpaper.as_ref().filter(|image| {
+        !pins
+            .iter()
+            .any(|p| same(p.image_path.as_deref(), Some(image)))
+    }) {
+        let mut app = App::new(wallpaper, "Wallpaper Engine", wallpaper);
+        app.image_path = Some(wallpaper.clone());
+        app.background = true;
+        background.push(Tile::new(app));
+    }
+    let mut names: HashMap<String, String> = HashMap::new();
+    for win in windows {
+        if win.title == "Pudding"
+            && win
+                .image
+                .as_deref()
+                .and_then(file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("Pudding.exe"))
+        {
+            tiles[0].windows.push(win);
+            continue;
+        }
+        if let Some(tile) = background
+            .iter_mut()
+            .chain(tiles.iter_mut())
+            .find(|tile| matches_window(&tile.app, &win))
+        {
+            tile.windows.push(win);
+            continue;
+        }
+        let mut package_matches = tiles[..running_start]
+            .iter_mut()
+            .filter(|tile| same_package(&tile.app, &win));
+        if let Some(tile) = package_matches.next()
+            && package_matches.next().is_none()
+        {
+            tile.windows.push(win);
+            continue;
+        }
+        let id = win
+            .app_id
+            .clone()
+            .or_else(|| win.image.clone())
+            .unwrap_or_else(|| format!("window:{}", win.owner));
+        let name = names
+            .entry(id.clone())
+            .or_insert_with(|| display_name(&win))
+            .to_owned();
+        let launch_item = win
+            .app_id
+            .as_ref()
+            .map(|id| format!("shell:AppsFolder\\{id}"))
+            .or_else(|| win.image.clone())
+            .unwrap_or_default();
+        let mut tile = Tile::new(App {
+            id,
+            name,
+            launch_item,
+            image_path: win.image.clone(),
+            background: false,
+        });
+        tile.windows.push(win);
+        tiles.push(tile);
+    }
+    tiles[running_start..].sort_by_cached_key(|tile| tile.app.name.to_lowercase());
+    tiles.extend(background);
+    tiles.push(Tile::new(App::new(RECYCLE_ID, "回收站", RECYCLE_LAUNCH)));
+    for tile in &mut tiles {
+        tile.indicator = if tile.windows.iter().any(|window| {
+            window.handle == foreground && !unsafe { IsIconic(window.handle).as_bool() }
+        }) {
+            Indicator::Active
+        } else if !tile.windows.is_empty() {
+            if tile
+                .windows
+                .iter()
+                .all(|window| unsafe { IsIconic(window.handle).as_bool() })
+            {
+                Indicator::Minimized
+            } else {
+                Indicator::Open
+            }
+        } else if tile.app.id == SETTINGS_ID
+            || tile.app.image_path.as_ref().is_some_and(|path| {
+                processes.paths.contains(&path.to_lowercase())
+                    || processes.wallpaper.as_deref() == Some(path)
+            })
+        {
+            Indicator::Background
+        } else {
+            Indicator::Closed
+        };
+    }
+    tiles
+}
+
+fn display_name(win: &OpenWindow) -> String {
+    match win
+        .image
+        .as_deref()
+        .and_then(file_name)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("explorer.exe") => "文件资源管理器".into(),
+        Some("league of legends.exe") => "League of Legends".into(),
+        Some("taskmgr.exe") => "任务管理器".into(),
+        _ => win
+            .image
+            .as_deref()
+            .and_then(|path| Path::new(path).file_stem())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| win.title.clone()),
+    }
+}
+
+fn file_name(path: &str) -> Option<&str> {
+    Path::new(path).file_name()?.to_str()
+}
+
+fn matches_window(app: &App, window: &OpenWindow) -> bool {
+    same(Some(&app.id), window.app_id.as_deref())
+        || same(app.image_path.as_deref(), window.image.as_deref())
+        || (app.id == "Microsoft.Windows.Explorer"
+            && window
+                .image
+                .as_deref()
+                .and_then(file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe")))
+}
+
+fn same_package(app: &App, window: &OpenWindow) -> bool {
+    let Some((family, "App")) = app.id.split_once('!') else {
+        return false;
+    };
+    if !display_name(window).eq_ignore_ascii_case(&app.name) {
+        return false;
+    }
+    if let Some((actual, _)) = window.app_id.as_deref().and_then(|id| id.split_once('!')) {
+        return actual.eq_ignore_ascii_case(family);
+    }
+    let Some((name, publisher)) = family.rsplit_once('_') else {
+        return false;
+    };
+    let tail = format!("__{publisher}");
+    window.image.as_deref().is_some_and(|image| {
+        Path::new(image).components().any(|part| {
+            let part = part.as_os_str().to_string_lossy();
+            part.strip_prefix(name)
+                .is_some_and(|suffix| suffix.starts_with('_') && suffix.ends_with(&tail))
+        })
+    })
+}
+
+#[derive(Default)]
+struct Background {
+    paths: HashSet<String>,
+    wallpaper: Option<String>,
+}
+
+fn background_processes(pins: &[App], wallpaper_enabled: bool) -> Background {
+    let names: HashSet<_> = pins
+        .iter()
+        .filter_map(|app| app.image_path.as_deref().and_then(file_name))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut result = Background::default();
+    unsafe {
+        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return result;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(handle, &mut entry).is_ok() {
+            loop {
+                let name = string(&entry.szExeFile).to_ascii_lowercase();
+                let wallpaper = wallpaper_enabled
+                    && matches!(name.as_str(), "wallpaper32.exe" | "wallpaper64.exe");
+                if (wallpaper || names.contains(&name))
+                    && let Some(path) = process(entry.th32ProcessID).image
+                {
+                    if wallpaper {
+                        result.wallpaper = Some(path.clone());
+                    }
+                    result.paths.insert(path.to_lowercase());
+                }
+                if Process32NextW(handle, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(handle);
+    }
+    result
+}
+
+pub fn background_apps() -> Vec<App> {
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+        return Vec::new();
+    }
+    let root = std::env::var("SystemRoot")
+        .unwrap_or_else(|_| "C:\\Windows".into())
+        .to_lowercase();
+    let visible: HashSet<_> = snapshot(false)
+        .into_iter()
+        .filter_map(|window| window.image)
+        .map(|name| name.to_lowercase())
+        .collect();
+    let mut result = Vec::new();
+    let mut found = HashSet::new();
+    unsafe {
+        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return result;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = Process32FirstW(handle, &mut entry);
+        while next.is_ok() {
+            let mut pid_session = 0;
+            if entry.th32ProcessID != std::process::id()
+                && ProcessIdToSessionId(entry.th32ProcessID, &mut pid_session).is_ok()
+                && pid_session == session
+                && let Some(path) = process_image(entry.th32ProcessID)
+            {
+                let lower = path.to_lowercase();
+                if !lower.starts_with(&root)
+                    && !visible.contains(&lower)
+                    && found.insert(lower)
+                    && let Some(name) = Path::new(&path).file_stem().and_then(|part| part.to_str())
+                {
+                    result.push(App {
+                        id: path.clone(),
+                        name: name.into(),
+                        launch_item: path.clone(),
+                        image_path: Some(path),
+                        background: true,
+                    });
+                }
+            }
+            next = Process32NextW(handle, &mut entry);
+        }
+        let _ = CloseHandle(handle);
+    }
+    result.sort_by_cached_key(|app| app.name.to_lowercase());
+    result
+}
+
+pub struct Icon(pub HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
+
+pub fn icon(tile: &Tile) -> Icon {
+    if tile.app.id == RECYCLE_ID {
+        return recycle_icon();
+    }
+    let registered = tile.app.launch_item.starts_with("shell:AppsFolder\\");
+    let packaged = registered
+        && tile
+            .app
+            .id
+            .split_once('!')
+            .is_some_and(|(family, _)| family.contains('_'));
+    if packaged && let Some(icon) = file_icon(&tile.app.launch_item) {
+        return icon;
+    }
+    if registered
+        && let Some(icon) = tile
+            .windows
+            .iter()
+            .filter_map(|window| window.image.as_deref())
+            .find_map(file_icon)
+    {
+        return icon;
+    }
+    for source in [
+        Some(tile.app.launch_item.as_str()),
+        tile.app.image_path.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    {
+        if let Some(icon) = file_icon(source) {
+            return icon;
+        }
+    }
+    Icon(tile.windows.first().map_or(HICON::default(), |window| {
+        desktop::window_icon(window.handle)
+    }))
+}
+
+pub fn file_icon(source: &str) -> Option<Icon> {
+    let source: Vec<u16> = source.encode_utf16().chain([0]).collect();
+    let path = PCWSTR(source.as_ptr());
+    if let Some(icon) = item_icon(path) {
+        return Some(icon);
+    }
+    let mut info = SHFILEINFOW::default();
+    let icon_flags = SHGFI_ICON | SHGFI_LARGEICON;
+    unsafe {
+        let mut item = std::ptr::null_mut();
+        let used = if SHParseDisplayName(PCWSTR(source.as_ptr()), None, &mut item, 0, None).is_ok()
+        {
+            let used = SHGetFileInfoW(
+                PCWSTR(item.cast()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut info),
+                size_of::<SHFILEINFOW>() as u32,
+                icon_flags | SHGFI_PIDL,
+            );
+            CoTaskMemFree(Some(item.cast()));
+            used
+        } else {
+            SHGetFileInfoW(
+                PCWSTR(source.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut info),
+                size_of::<SHFILEINFOW>() as u32,
+                icon_flags,
+            )
+        };
+        (used != 0 && !info.hIcon.is_invalid()).then_some(Icon(info.hIcon))
+    }
+}
+
+pub fn shortcut_icon(source: &str, index: i32) -> Option<Icon> {
+    let source: Vec<_> = source.encode_utf16().chain([0]).collect();
+    let mut icon = HICON::default();
+    let count = unsafe { ExtractIconExW(PCWSTR(source.as_ptr()), index, None, Some(&mut icon), 1) };
+    (count == 1 && !icon.is_invalid()).then_some(Icon(icon))
+}
+
+pub fn can_exit(tile: &Tile) -> bool {
+    !exit_images(tile).is_empty()
+}
+
+pub fn exit_images(tile: &Tile) -> Vec<String> {
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    let system_prefix = format!("{}\\", system_root.trim_end_matches('\\').to_lowercase());
+    let mut unique = HashSet::new();
+    tile.windows
+        .iter()
+        .filter_map(|window| window.image.as_ref())
+        .chain(
+            tile.app
+                .image_path
+                .iter()
+                .filter(|_| tile.indicator == Indicator::Background),
+        )
+        .filter(|image| {
+            let lower = image.to_lowercase();
+            Path::new(image).is_absolute()
+                && lower.ends_with(".exe")
+                && !lower.starts_with(&system_prefix)
+                && !lower.ends_with("\\msedgewebview2.exe")
+                && unique.insert(lower)
+        })
+        .cloned()
+        .collect()
+}
+
+fn item_icon(path: PCWSTR) -> Option<Icon> {
+    unsafe {
+        let factory: IShellItemImageFactory = SHCreateItemFromParsingName(path, None).ok()?;
+        let bitmap = factory
+            .GetImage(
+                SIZE { cx: 96, cy: 96 },
+                SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0),
+            )
+            .ok()?;
+        let mut description = BITMAP::default();
+        let size = GetObjectW(
+            bitmap.into(),
+            size_of::<BITMAP>() as i32,
+            Some((&mut description as *mut BITMAP).cast()),
+        );
+        let result = if size == 0 {
+            None
+        } else {
+            let mask = CreateBitmap(description.bmWidth, description.bmHeight, 1, 1, None);
+            let icon = CreateIconIndirect(&ICONINFO {
+                fIcon: true.into(),
+                hbmMask: mask,
+                hbmColor: bitmap,
+                ..Default::default()
+            })
+            .ok()
+            .map(Icon);
+            let _ = DeleteObject(mask.into());
+            icon
+        };
+        let _ = DeleteObject(bitmap.into());
+        result
+    }
+}
+
+pub fn recycle_count() -> u64 {
+    let mut info = SHQUERYRBINFO {
+        cbSize: size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }
+        .ok()
+        .map_or(0, |()| info.i64NumItems.max(0) as u64)
+}
+
+pub fn recycle_icon() -> Icon {
+    let mut info = SHSTOCKICONINFO {
+        cbSize: size_of::<SHSTOCKICONINFO>() as u32,
+        ..Default::default()
+    };
+    let kind = if recycle_count() == 0 {
+        SIID_RECYCLER
+    } else {
+        SIID_RECYCLERFULL
+    };
+    Icon(
+        unsafe { SHGetStockIconInfo(kind, SHGSI_ICON | SHGSI_LARGEICON, &mut info) }
+            .map_or(HICON::default(), |()| info.hIcon),
+    )
+}
+
+pub fn start_menu() -> bool {
+    let shell = unsafe { GetShellWindow() };
+    !shell.is_invalid()
+        && unsafe {
+            PostMessageW(
+                Some(shell),
+                WM_SYSCOMMAND,
+                windows::Win32::Foundation::WPARAM(0xf130),
+                LPARAM(0),
+            )
+        }
+        .is_ok()
+}
+
+pub fn start_foreground() -> bool {
+    process_image(owner(unsafe { GetForegroundWindow() })).is_some_and(|image| {
+        Path::new(&image)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.eq_ignore_ascii_case("StartMenuExperienceHost.exe")
+                    || name.eq_ignore_ascii_case("SearchHost.exe")
+            })
+    })
+}
+
+pub fn activate_running(tile: &Tile) -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    for window in tile.windows.iter().filter(|window| window.valid()) {
+        if window.handle == foreground && !unsafe { IsIconic(window.handle).as_bool() } {
+            let _ = unsafe { ShowWindowAsync(window.handle, SW_MINIMIZE) };
+            return true;
+        }
+    }
+    if let Some(window) = tile.windows.iter().find(|window| window.valid()) {
+        desktop::activate(window.handle);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<()> {
+    if reopen_background
+        && let Some(window) = snapshot(true)
+            .iter()
+            .find(|window| matches_window(app, window) && window.valid())
+        && unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool()
+    {
+        desktop::activate(window.handle);
+        return Ok(());
+    }
+    launch_app(app)
+}
+
+#[derive(Default)]
+pub struct Launches(HashMap<String, Receiver<bool>>);
+
+impl Launches {
+    pub fn submit(&mut self, key: String, open: impl FnOnce() -> bool + Send + 'static) -> bool {
+        let Entry::Vacant(slot) = self.0.entry(key) else {
+            return true;
+        };
+        let (send, receive) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new().name("Pudding shell launch".into());
+        if worker
+            .spawn(move || {
+                let started = if unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok() {
+                    let started = open();
+                    unsafe { RoUninitialize() };
+                    started
+                } else {
+                    false
+                };
+                let _ = send.send(started);
+            })
+            .is_err()
+        {
+            return false;
+        }
+        slot.insert(receive);
+        true
+    }
+
+    pub fn take_failure(&mut self) -> bool {
+        let mut failed = false;
+        self.0.retain(|_, running| match running.try_recv() {
+            Err(TryRecvError::Empty) => true,
+            result => {
+                failed |= result != Ok(true);
+                false
+            }
+        });
+        failed
+    }
+}
+
+pub fn launch(
+    item: &str,
+    args: &str,
+    directory: &str,
+    verb: &str,
+    show: i32,
+) -> windows::core::Result<()> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
+        let desktop = windows.FindWindowSW(
+            &VARIANT::from(0i32),
+            &VARIANT::default(),
+            SWC_DESKTOP,
+            &mut 0,
+            SWFO_NEEDDISPATCH,
+        )?;
+        let services: IServiceProvider = desktop.cast()?;
+        let browser: IShellBrowser = services.QueryService(&SID_STopLevelBrowser)?;
+        let dispatch: IDispatch = browser
+            .QueryActiveShellView()?
+            .GetItemObject(SVGIO_BACKGROUND)?;
+        let folder: IShellFolderViewDual = dispatch.cast()?;
+        let application: IShellDispatch2 = folder.Application()?.cast()?;
+        application.ShellExecute(
+            &BSTR::from(item),
+            &VARIANT::from(args),
+            &VARIANT::from(directory),
+            &VARIANT::from(verb),
+            &VARIANT::from(show),
+        )
+    }
+}
+
+fn launch_app(app: &App) -> windows::core::Result<()> {
+    // Older pins put absolute executable paths inside the AppsFolder namespace.
+    let item = app.launch_item.as_str();
+    let id = item.strip_prefix("shell:AppsFolder\\");
+    if let Some(packaged) = id.filter(|id| !Path::new(id).is_absolute() && id.contains('!')) {
+        let id = windows::core::HSTRING::from(packaged);
+        if let Ok(manager) = unsafe {
+            CoCreateInstance::<_, IApplicationActivationManager>(
+                &ApplicationActivationManager,
+                None,
+                CLSCTX_LOCAL_SERVER,
+            )
+        } {
+            unsafe {
+                let _ = CoAllowSetForegroundWindow(&manager, None);
+                if manager
+                    .ActivateApplication(&id, PCWSTR::null(), AO_NONE)
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let path = id.filter(|id| Path::new(id).is_absolute()).unwrap_or(item);
+    let target = process_launch::Target::executable(path)
+        .or_else(|| process_launch::Target::shortcut(path))
+        .or_else(|| {
+            id.is_some()
+                .then_some(app.image_path.as_deref())
+                .flatten()
+                .and_then(process_launch::Target::executable)
+        });
+    if let Some(target) = target
+        && target.start().is_ok()
+    {
+        return Ok(());
+    }
+    launch(path, "", "", "open", SW_SHOWNORMAL.0)
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_waiting_launch_does_not_delay_an_unrelated_launch() {
+        let (release, wait) = mpsc::channel();
+        let (entered, slow) = mpsc::channel();
+        let (done, fast) = mpsc::channel();
+        let mut launches = Launches::default();
+        assert!(launches.submit("slow".into(), move || {
+            entered.send(()).unwrap();
+            wait.recv().is_ok()
+        }));
+        slow.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(launches.submit("slow".into(), || panic!("duplicate launch")));
+        assert!(launches.submit("fast".into(), move || done.send(()).is_ok()));
+        fast.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!launches.take_failure());
+        release.send(()).unwrap();
+    }
+}

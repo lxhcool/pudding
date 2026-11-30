@@ -1,0 +1,50 @@
+<Window x:Class="Pudding.DockWindowPreview" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="窗口预览" WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" ShowActivated="False"
+        Topmost="True" SizeToContent="WidthAndHeight" Background="{DynamicResource ShellSurface}"
+        FontFamily="Segoe UI, Microsoft YaHei UI" UseLayoutRounding="True" SnapsToDevicePixels="True">
+    <Window.Resources>
+        <Style x:Key="PreviewCardStyle" TargetType="Button">
+            <Setter Property="Background" Value="{DynamicResource DockStatusHoverBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DockStatusRuleBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="Padding" Value="5" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Card" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Card" Property="Background" Value="{DynamicResource DockStatusSelectionBrush}" />
+                                <Setter TargetName="Card" Property="BorderBrush" Value="{DynamicResource DockActiveIndicatorBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Card" Property="Opacity" Value="0.86" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Border x:Name="PreviewSurface" Background="{DynamicResource ShellSurface}"
+            BorderThickness="1" BorderBrush="{DynamicResource DockGlassBorderBrush}" Padding="8">
+        <StackPanel>
+            <StackPanel x:Name="Cards" Orientation="Horizontal" />
+            <DockPanel x:Name="PageControls" Visibility="Collapsed" Margin="0,6,0,0" LastChildFill="True">
+                <Button x:Name="PreviousPage" Content="‹" DockPanel.Dock="Left" Style="{StaticResource DockStatusTextAction}"
+                        AutomationProperties.Name="上一组窗口" Click="OnPreviousPage" Padding="9,0" Height="22" FontSize="15" />
+                <Button x:Name="NextPage" Content="›" DockPanel.Dock="Right" Style="{StaticResource DockStatusTextAction}"
+                        AutomationProperties.Name="下一组窗口" Click="OnNextPage" Padding="9,0" Height="22" FontSize="15" />
+                <TextBlock x:Name="PageLabel" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{DynamicResource MutedBrush}" FontSize="11" />
+            </DockPanel>
+        </StackPanel>
+    </Border>
+</Window>

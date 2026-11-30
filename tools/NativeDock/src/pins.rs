@@ -1,0 +1,260 @@
+use crate::{
+    appearance::{App, Settings},
+    shell::Tile,
+};
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+};
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+};
+use windows::{
+    Win32::{
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
+        UI::Shell::{DragFinish, DragQueryFileW, HDROP, IShellLinkW, ShellLink},
+    },
+    core::{Interface, PCWSTR},
+};
+
+pub fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+    let mut paths = Vec::new();
+    for index in 0..count.min(512) {
+        let len = unsafe { DragQueryFileW(drop, index, None) } as usize;
+        let mut path = vec![0; len + 1];
+        let length = unsafe { DragQueryFileW(drop, index, Some(&mut path)) } as usize;
+        if length != 0 {
+            paths.push(OsString::from_wide(&path[..length]).into());
+        }
+    }
+    unsafe { DragFinish(drop) };
+    paths
+}
+
+pub fn reorder(
+    settings: &mut Settings,
+    id: &str,
+    background: bool,
+    destination: usize,
+) -> io::Result<()> {
+    settings.refresh();
+    let mut section: Vec<_> = settings
+        .pins
+        .iter()
+        .filter(|pin| pin.background == background)
+        .cloned()
+        .collect();
+    let Some(from) = section
+        .iter()
+        .position(|pin| pin.id.eq_ignore_ascii_case(id))
+    else {
+        return Ok(());
+    };
+    let destination = destination.min(section.len());
+    let to = destination - usize::from(from < destination);
+    if to == from {
+        return Ok(());
+    }
+    let app = section.remove(from);
+    section.insert(to, app);
+    save_section(settings, section, background)
+}
+
+pub fn pin_files(
+    settings: &mut Settings,
+    tiles: &[Tile],
+    sources: &[PathBuf],
+    index: usize,
+) -> io::Result<()> {
+    settings.refresh();
+    let mut destination = index;
+    let mut section: Vec<_> = settings
+        .pins
+        .iter()
+        .filter(|pin| !pin.background)
+        .cloned()
+        .collect();
+    let mut inserted = Vec::new();
+    let mut copied = Vec::new();
+    let mut seen = HashSet::new();
+    let result = (|| {
+        for source in sources {
+            if let Some(mut app) = from_file(source, tiles)
+                && seen.insert(app.id.to_lowercase())
+                && !settings
+                    .pins
+                    .iter()
+                    .any(|pin| pin.background && pin.id.eq_ignore_ascii_case(&app.id))
+            {
+                if let Some(old) = section
+                    .iter()
+                    .position(|pin| pin.id.eq_ignore_ascii_case(&app.id))
+                {
+                    app = section.remove(old);
+                    destination = destination.saturating_sub(usize::from(old < destination));
+                } else if is_shortcut(source) {
+                    let copy = settings.copy_shortcut(source)?;
+                    app.launch_item = copy.to_string_lossy().into_owned();
+                    copied.push(copy);
+                }
+                inserted.push(app);
+            }
+        }
+        if inserted.is_empty() {
+            return Ok(());
+        }
+        let index = destination.min(section.len());
+        section.splice(index..index, inserted);
+        save_section(settings, section, false)
+    })();
+    if result.is_err() {
+        for copy in copied {
+            let _ = std::fs::remove_file(copy);
+        }
+    }
+    result
+}
+
+fn save_section(settings: &mut Settings, section: Vec<App>, background: bool) -> io::Result<()> {
+    let others = settings
+        .pins
+        .iter()
+        .filter(|pin| pin.background != background)
+        .cloned();
+    let updated = if background {
+        others.chain(section).collect()
+    } else {
+        section.into_iter().chain(others).collect()
+    };
+    settings.save_pins(updated)
+}
+
+fn from_file(path: &Path, tiles: &[Tile]) -> Option<App> {
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let executable = extension(path).eq_ignore_ascii_case("exe");
+    if !executable && !is_shortcut(path) {
+        return None;
+    }
+    let source = path.to_str()?;
+    let name = path.file_stem()?.to_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let target = if executable {
+        Some(path.to_owned())
+    } else if extension(path).eq_ignore_ascii_case("lnk") {
+        shortcut_target(path)
+    } else {
+        None
+    };
+    if let Some(target) = target {
+        let target = target.to_str()?;
+        let id = tiles
+            .iter()
+            .find(|tile| {
+                tile.app
+                    .image_path
+                    .as_ref()
+                    .is_some_and(|image| image.eq_ignore_ascii_case(target))
+            })
+            .map_or(target, |tile| &tile.app.id);
+        Some(App {
+            id: id.into(),
+            name: name.into(),
+            launch_item: source.into(),
+            image_path: Some(target.into()),
+            background: false,
+        })
+    } else {
+        let id = format!("shortcut:{source}");
+        Some(App::new(&id, name, source))
+    }
+}
+
+fn shortcut_target(path: &Path) -> Option<PathBuf> {
+    let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        file.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
+        let mut arguments = [0u16; 2];
+        link.GetArguments(&mut arguments).ok()?;
+        if arguments[0] != 0 {
+            return None;
+        }
+        let mut target = vec![0u16; 32768];
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let length = target
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(target.len());
+        let target = PathBuf::from(OsString::from_wide(&target[..length]));
+        (target.is_absolute() && extension(&target).eq_ignore_ascii_case("exe")).then_some(target)
+    }
+}
+
+fn is_shortcut(path: &Path) -> bool {
+    let ext = extension(path);
+    ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url")
+}
+
+fn extension(path: &Path) -> &str {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use windows::Win32::System::Com::CoCreateGuid;
+
+    #[test]
+    fn reorders_pins_and_copies_dropped_shortcut_without_touching_source() -> io::Result<()> {
+        let id = unsafe { CoCreateGuid() }
+            .map_err(io::Error::other)?
+            .to_u128();
+        let parent = std::env::temp_dir().join(format!("pudding-pins-{id:032x}"));
+        fs::create_dir(&parent)?;
+        let source = parent.join("音乐.url");
+        let url = "[InternetShortcut]\r\nURL=https://example.com/\r\n";
+        fs::write(&source, url)?;
+        let configuration = parent.join("config");
+        let mut settings = Settings::new(configuration.clone(), parent.join("style.json"));
+        let first = App::new("app.one", "一", "first.exe");
+        let second = App::new("app.two", "二", "second.exe");
+        let mut background = App::new("background", "后台", "third.exe");
+        background.background = true;
+        settings.save_pins(vec![first, second, background])?;
+
+        reorder(&mut settings, "app.one", false, 2)?;
+        pin_files(&mut settings, &[], &[source.clone(), source.clone()], 1)?;
+        let stored = Settings::new(configuration.clone(), parent.join("style.json"));
+        let ids: Vec<_> = stored.pins.iter().map(|app| app.id.as_str()).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(ids[0], "app.two");
+        assert_eq!(ids[2], "app.one");
+        assert_eq!(ids[3], "background");
+        let owned = PathBuf::from(&stored.pins[1].launch_item);
+        assert_eq!(
+            owned.parent(),
+            Some(configuration.join("Shortcuts").as_path())
+        );
+        assert_eq!(fs::read_to_string(&owned)?, url);
+        assert_eq!(fs::read_to_string(&source)?, url);
+
+        fs::remove_file(owned)?;
+        fs::remove_file(source)?;
+        fs::remove_dir(configuration.join("Shortcuts"))?;
+        fs::remove_file(configuration.join("pins.json"))?;
+        fs::remove_dir(configuration)?;
+        fs::remove_dir(parent)?;
+        Ok(())
+    }
+}

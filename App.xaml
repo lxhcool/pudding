@@ -1,0 +1,426 @@
+<Application x:Class="Pudding.App"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             ShutdownMode="OnExplicitShutdown">
+    <Application.Resources>
+        <ResourceDictionary>
+        <ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary Source="ShellTheme.xaml" />
+        </ResourceDictionary.MergedDictionaries>
+        <SolidColorBrush x:Key="PanelBrush" Color="#E8191B1F" />
+        <SolidColorBrush x:Key="TextBrush" Color="#F4F5F7" />
+        <SolidColorBrush x:Key="MutedBrush" Color="#A8ACB5" />
+        <SolidColorBrush x:Key="DockMenuBrush" Color="#E61A1C20" />
+        <SolidColorBrush x:Key="DockControlAccent" Color="#E6E7EB" />
+        <SolidColorBrush x:Key="DockControlSelection" Color="#20FFFFFF" />
+        <SolidColorBrush x:Key="DockActiveIndicatorBrush" Color="#34D399" />
+        <SolidColorBrush x:Key="DockOpenIndicatorBrush" Color="#DCECEFF4" />
+        <SolidColorBrush x:Key="DockMinimizedIndicatorBrush" Color="#7CD0D6E0" />
+        <SolidColorBrush x:Key="DockBackgroundIndicatorBrush" Color="#8C9BA6B8" />
+        <SolidColorBrush x:Key="DockStatusPopupBrush" Color="#CC1A1C20" />
+        <SolidColorBrush x:Key="DockStatusHoverBrush" Color="#14FFFFFF" />
+        <SolidColorBrush x:Key="DockStatusSelectionBrush" Color="#1EFFFFFF" />
+        <SolidColorBrush x:Key="DockStatusRuleBrush" Color="#18FFFFFF" />
+        <SolidColorBrush x:Key="DockStatusIndicatorBrush" Color="#D6D9DF" />
+        <SolidColorBrush x:Key="DockStatusSwitchOnBrush" Color="#2E10B981" />
+        <SolidColorBrush x:Key="InputMenuBadgeBrush" Color="#12FFFFFF" />
+        <SolidColorBrush x:Key="InputMenuBadgeBorderBrush" Color="#14FFFFFF" />
+        <SolidColorBrush x:Key="InputMenuBadgeTextBrush" Color="#C6CAD2" />
+        <SolidColorBrush x:Key="InputMenuActiveBadgeBrush" Color="#2810B981" />
+        <SolidColorBrush x:Key="InputMenuActiveBadgeBorderBrush" Color="#4834D399" />
+        <SolidColorBrush x:Key="InputMenuActiveBadgeTextBrush" Color="#A7F3D0" />
+        <SolidColorBrush x:Key="InputMenuActiveTextBrush" Color="#F7FAF8" />
+        <SolidColorBrush x:Key="InputMenuSubtitleBrush" Color="#9DA2AC" />
+        <SolidColorBrush x:Key="DockHoverBrush" Color="#1AFFFFFF" />
+        <SolidColorBrush x:Key="DockPressedBrush" Color="#26FFFFFF" />
+        <SolidColorBrush x:Key="DockButtonPressBrush" Color="#16FFFFFF" />
+        <SolidColorBrush x:Key="DockMenuHighlightBrush" Color="#1CFFFFFF" />
+        <SolidColorBrush x:Key="DockMenuSeparatorBrush" Color="#1DFFFFFF" />
+        <SolidColorBrush x:Key="DockDangerHighlightBrush" Color="#26F87171" />
+        <SolidColorBrush x:Key="DockDangerTextBrush" Color="#FCA5A5" />
+        <SolidColorBrush x:Key="DockClockTimeBrush" Color="#E6E3E9" />
+        <SolidColorBrush x:Key="DockClockDateBrush" Color="#BDB8C4" />
+        <SolidColorBrush x:Key="DockModuleOffBg" Color="#0EFFFFFF" />
+        <SolidColorBrush x:Key="DockModuleOffBorder" Color="#12FFFFFF" />
+        <SolidColorBrush x:Key="DockModuleOnBg" Color="#1AFFFFFF" />
+        <SolidColorBrush x:Key="DockModuleOnBorder" Color="#28FFFFFF" />
+        <SolidColorBrush x:Key="DockSwitchTrackBg" Color="#18FFFFFF" />
+        <SolidColorBrush x:Key="DockSwitchTrackBorder" Color="#28FFFFFF" />
+        <LinearGradientBrush x:Key="DockGlassBorderBrush" StartPoint="0,0" EndPoint="0,1">
+            <GradientStop Color="#38FFFFFF" Offset="0" />
+            <GradientStop Color="#1CFFFFFF" Offset="0.45" />
+            <GradientStop Color="#12FFFFFF" Offset="1" />
+        </LinearGradientBrush>
+        <Thickness x:Key="DockStatusPopupPadding">9,8</Thickness>
+        <Style x:Key="DockStatusPopupTitle" TargetType="TextBlock">
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI" />
+            <Setter Property="FontSize" Value="13.5" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="DockButton" TargetType="Button">
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Highlight" Background="{TemplateBinding Background}" CornerRadius="8"
+                                RenderTransformOrigin="0.5,0.5">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Highlight" Property="Background" Value="{DynamicResource DockButtonPressBrush}" />
+                                <Setter TargetName="Highlight" Property="RenderTransform">
+                                    <Setter.Value>
+                                        <ScaleTransform ScaleX="0.92" ScaleY="0.92" />
+                                    </Setter.Value>
+                                </Setter>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Highlight" Property="Background" Value="#485775A6" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DockMenuSurface" TargetType="Border">
+            <Setter Property="Background" Value="{DynamicResource DockMenuBrush}" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DockGlassBorderBrush}" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="SnapsToDevicePixels" Value="True" />
+        </Style>
+        <Style x:Key="DockStatusPopupSurface" TargetType="Border" BasedOn="{StaticResource DockMenuSurface}">
+            <Setter Property="Background" Value="{DynamicResource DockStatusPopupBrush}" />
+            <Setter Property="CornerRadius" Value="14" />
+        </Style>
+        <Style x:Key="DockMenuStyle" TargetType="ContextMenu">
+            <Setter Property="Background" Value="{DynamicResource DockMenuBrush}" />
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="MinWidth" Value="173.333" />
+            <Setter Property="MaxWidth" Value="340" />
+            <Setter Property="Padding" Value="5,5" />
+            <Setter Property="MaxHeight" Value="420" />
+            <Setter Property="UseLayoutRounding" Value="True" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border x:Name="MenuSurface" Style="{StaticResource DockMenuSurface}"
+                                Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                            <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                <ItemsPresenter />
+                            </ScrollViewer>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DockStatusTextAction" TargetType="Button">
+            <Setter Property="Height" Value="24" />
+            <Setter Property="Padding" Value="8,0" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Center" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="5" Padding="{TemplateBinding Padding}" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DockStatusHoverBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DockStatusSelectionBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="InputMenuSettingsButton" TargetType="Button">
+            <Setter Property="Height" Value="32" />
+            <Setter Property="Padding" Value="10,0,9,0" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI" />
+            <Setter Property="FontSize" Value="12.5" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Surface" CornerRadius="7" Padding="{TemplateBinding Padding}" Background="Transparent">
+                            <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                              VerticalAlignment="{TemplateBinding VerticalContentAlignment}" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DockStatusHoverBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DockStatusSelectionBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsPressed" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DockStatusSelectionBrush}" />
+                                <Setter TargetName="Surface" Property="Opacity" Value="0.85" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="InputMenuStyle" TargetType="ContextMenu" BasedOn="{StaticResource DockMenuStyle}">
+            <Setter Property="Background" Value="{DynamicResource DockStatusPopupBrush}" />
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI" />
+            <Setter Property="MinWidth" Value="232" />
+            <Setter Property="MaxWidth" Value="300" />
+            <Setter Property="Padding" Value="7,8" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ContextMenu">
+                        <Border x:Name="MenuSurface" Style="{StaticResource DockStatusPopupSurface}"
+                                Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}">
+                            <DockPanel>
+                                <TextBlock DockPanel.Dock="Top" Text="输入法"
+                                           Style="{StaticResource DockStatusPopupTitle}"
+                                           Margin="10,2,8,7" />
+                                <StackPanel DockPanel.Dock="Bottom" Margin="0,6,0,0">
+                                    <Border Height="1" Margin="6,0,6,5" Background="{DynamicResource DockStatusRuleBrush}" />
+                                    <ContentPresenter Content="{TemplateBinding Tag}" />
+                                </StackPanel>
+                                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                              Focusable="False">
+                                    <ItemsPresenter />
+                                </ScrollViewer>
+                            </DockPanel>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DockMenuSeparator" TargetType="Separator">
+            <Setter Property="Height" Value="9" />
+            <Setter Property="Margin" Value="10,0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Separator">
+                        <Border Height="1" VerticalAlignment="Center" Background="{DynamicResource DockMenuSeparatorBrush}"
+                                SnapsToDevicePixels="True" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="JumpListHeading" TargetType="MenuItem">
+            <Setter Property="IsEnabled" Value="False" />
+            <Setter Property="Height" Value="25" />
+            <Setter Property="Foreground" Value="{DynamicResource MutedBrush}" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <ContentPresenter ContentSource="Header" Margin="10,2,10,0" VerticalAlignment="Center" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="StartMenuStyle" TargetType="ContextMenu" BasedOn="{StaticResource DockMenuStyle}">
+            <Setter Property="MinWidth" Value="148" />
+            <Setter Property="Padding" Value="5,5" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+        </Style>
+        <Style x:Key="StartMenuSeparator" TargetType="Separator" BasedOn="{StaticResource DockMenuSeparator}">
+            <Setter Property="Height" Value="9" />
+            <Setter Property="Margin" Value="8,0" />
+        </Style>
+        <Style x:Key="StartMenuItem" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Padding" Value="10,0" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Grid Background="Transparent">
+                            <Border x:Name="Row" CornerRadius="6" Background="Transparent"
+                                    Padding="{TemplateBinding Padding}">
+                                <Grid>
+                                    <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
+                                    <Path x:Name="Arrow" Data="M 0,0 L 3,3 L 0,6" Stroke="{TemplateBinding Foreground}"
+                                          HorizontalAlignment="Right" VerticalAlignment="Center" Visibility="Collapsed" />
+                                </Grid>
+                            </Border>
+                            <!-- Keep the space between panels inside the popup's mouse hit area. -->
+                            <Popup x:Name="PART_Popup" Placement="Right" PlacementTarget="{Binding ElementName=Row}"
+                                   AllowsTransparency="True" Focusable="False"
+                                   IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+                                <Grid Background="#01000000">
+                                    <Border x:Name="SubmenuSurface" Style="{StaticResource DockMenuSurface}"
+                                            Margin="9,0" MinWidth="124" Padding="5,5">
+                                        <ItemsPresenter />
+                                    </Border>
+                                </Grid>
+                            </Popup>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="HasItems" Value="True">
+                                <Setter TargetName="Arrow" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{DynamicResource DockMenuHighlightBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsSubmenuOpen" Value="True">
+                                <Setter TargetName="Row" Property="Background" Value="{DynamicResource DockMenuHighlightBrush}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Padding" Value="9,0" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Selection" Background="Transparent" CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="27" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid Width="18" Height="18" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                    <ContentPresenter ContentSource="Icon" Width="15" Height="15"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Selection" Property="Background" Value="{DynamicResource DockMenuHighlightBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Selection" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="DockDangerMenuItem" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="Height" Value="30" />
+            <Setter Property="Padding" Value="9,0" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Selection" Background="Transparent" CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="27" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid Width="18" Height="18" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                    <ContentPresenter ContentSource="Icon" Width="15" Height="15"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                </Grid>
+                                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center" />
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Selection" Property="Background" Value="{DynamicResource DockDangerHighlightBrush}" />
+                                <Setter Property="Foreground" Value="{DynamicResource DockDangerTextBrush}" />
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Selection" Property="Opacity" Value="0.45" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="InputMenuRow" TargetType="MenuItem">
+            <Setter Property="Foreground" Value="{DynamicResource TextBrush}" />
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="MinHeight" Value="42" />
+            <Setter Property="Margin" Value="0,1" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="FocusVisualStyle" Value="{x:Null}" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <Border x:Name="Selection" Background="Transparent" CornerRadius="7">
+                            <Grid>
+                                <Border x:Name="ActiveBar" Width="3" Height="16" CornerRadius="1.5"
+                                        Background="{DynamicResource DockActiveIndicatorBrush}"
+                                        HorizontalAlignment="Left" VerticalAlignment="Center" Margin="3,0,0,0"
+                                        Visibility="Collapsed" />
+                                <Grid Margin="10,6,9,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <ContentPresenter ContentSource="Header" VerticalAlignment="Center" />
+                                    <ContentPresenter Grid.Column="1" ContentSource="Icon" Width="14" Height="14"
+                                                      Margin="10,0,0,0" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                </Grid>
+                            </Grid>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Selection" Property="Background" Value="{DynamicResource DockStatusSelectionBrush}" />
+                                <Setter TargetName="ActiveBar" Property="Visibility" Value="Visible" />
+                            </Trigger>
+                            <Trigger Property="IsHighlighted" Value="True">
+                                <Setter TargetName="Selection" Property="Background" Value="{DynamicResource DockStatusHoverBrush}" />
+                            </Trigger>
+                            <MultiTrigger>
+                                <MultiTrigger.Conditions>
+                                    <Condition Property="IsChecked" Value="True" />
+                                    <Condition Property="IsHighlighted" Value="True" />
+                                </MultiTrigger.Conditions>
+                                <Setter TargetName="Selection" Property="Background" Value="#24FFFFFF" />
+                            </MultiTrigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter TargetName="Selection" Property="Opacity" Value="0.48" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="InputMenuEmptyRow" TargetType="MenuItem">
+            <Setter Property="IsEnabled" Value="False" />
+            <Setter Property="Foreground" Value="#A6A2AE" />
+            <Setter Property="FontFamily" Value="Segoe UI, Microsoft YaHei UI" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="MenuItem">
+                        <ContentPresenter ContentSource="Header" Margin="10,12" VerticalAlignment="Center" />
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

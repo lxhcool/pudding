@@ -1,0 +1,9 @@
+{
+  "height": 54,
+  "cornerRadius": 16,
+  "horizontalPadding": 20,
+  "background": "#C41A1C20",
+  "iconSize": 28,
+  "hoverScale": 1.10,
+  "bottomGap": 10
+}
