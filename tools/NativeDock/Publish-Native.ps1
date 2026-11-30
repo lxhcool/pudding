@@ -140,7 +140,7 @@ try {
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($staged).ProductVersion -ne $Version) {
         throw 'The packaged executable has incorrect version metadata.'
     }
-    [IO.File]::Move($staged, $exe, $true)
+    Move-Item -LiteralPath $staged -Destination $exe -Force
 } finally {
     if (Test-Path -LiteralPath $staged) { Remove-Item -LiteralPath $staged }
 }

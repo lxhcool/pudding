@@ -646,24 +646,22 @@ enum Press {
 struct TileMotion {
     index: usize,
     started: Instant,
-    distance: f64,
+    height: f64,
 }
 
 impl TileMotion {
-    const DURATION: Duration = Duration::from_millis(165);
+    const DURATION: Duration = Duration::from_millis(560);
 
     fn offset(&self, now: Instant) -> f64 {
         let ms = now.saturating_duration_since(self.started).as_secs_f64() * 1000.;
-        if ms < 75. {
-            self.distance * (1. - (1. - ms / 75.).powi(2))
+        if ms < 320. {
+            let t = (ms / 320.).clamp(0., 1.);
+            -self.height * (std::f64::consts::PI * t).sin().powf(0.85)
+        } else if ms < 560. {
+            let t = ((ms - 320.) / 240.).clamp(0., 1.);
+            -(self.height * 0.36) * (std::f64::consts::PI * t).sin().powf(0.9)
         } else {
-            let t = ((ms - 75.) / 90.).min(1.);
-            let remaining = if t < 0.5 {
-                1. - 2. * t * t
-            } else {
-                2. * (1. - t).powi(2)
-            };
-            self.distance * remaining
+            0.
         }
     }
 }
@@ -1261,18 +1259,20 @@ impl Dock {
         } else if hwnd == self.surface.0 {
             let slot = self.pointer(screen_point).0;
             if let Some(index) = slot
+                && index > 0
                 && Self::animations_enabled()
             {
-                let opening = if index == 0 {
-                    !self.start_mouse_down
-                } else {
-                    self.tiles[index - 1].indicator != Indicator::Active
-                };
-                self.tile_motion = Some(TileMotion {
-                    index,
-                    started: Instant::now(),
-                    distance: if opening { -4. } else { 2.5 },
-                });
+                let tile = &self.tiles[index - 1];
+                let launching = tile.windows.is_empty()
+                    && tile.indicator == Indicator::Closed
+                    && tile.app.id != shell::SETTINGS_ID;
+                if launching {
+                    self.tile_motion = Some(TileMotion {
+                        index,
+                        started: Instant::now(),
+                        height: 11.,
+                    });
+                }
             }
             match slot {
                 Some(0) => self.toggle_start(),
@@ -2410,12 +2410,6 @@ impl Dock {
         let right = left + self.layout.width;
         let radius = self.settings.appearance.corner_radius;
         let wave_x = self.strip_left() + 10.;
-        let press = self.pressed;
-        let pressed_brush = if self.light {
-            color(0, 0, 0, 18)
-        } else {
-            color(255, 255, 255, 22)
-        };
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
         let brush = if self.glass.is_some() {
@@ -2459,26 +2453,14 @@ impl Dock {
                 .map_or(0., |motion| motion.offset(now))
         };
         let face = |index, slot: &IconPlacement| {
-            let inset = if press == Some(Press::Tile(index)) {
-                slot.size * 0.04
-            } else {
-                0.
-            };
             (
-                left + slot.left + inset,
-                top + slot.top + offset(index) + inset,
-                slot.size - 2. * inset,
+                left + slot.left,
+                top + slot.top + offset(index),
+                slot.size,
             )
         };
         for (index, slot) in self.slots.iter().enumerate() {
             let (x, y, size) = face(index, slot);
-            if press == Some(Press::Tile(index)) {
-                canvas.tile(
-                    [p(x - 4.), p(y - 3.), p(x + size + 4.), p(y + size + 3.)],
-                    p(8.),
-                    pressed_brush,
-                );
-            }
             if index == 0 {
                 draw_start(canvas, p(x), p(y), p(size))?;
             } else {
@@ -2525,7 +2507,7 @@ impl Dock {
                     self.light,
                     tile.indicator,
                     p(x + size / 2.),
-                    p(bottom - 5.5),
+                    p(bottom - 8.),
                     p(1.),
                 );
             }

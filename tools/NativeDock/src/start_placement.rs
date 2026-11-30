@@ -162,12 +162,14 @@ impl Placement {
                     } else if settled.elapsed() >= Duration::from_millis(24) {
                         let (left, top) = target(dock, p)?;
                         let (dx, dy) = (left - p.left, top - p.top);
-                        self.start.shift(dx, dy)?;
+                        let dpi = unsafe { GetDpiForWindow(dock) } as f32 / 96.;
+                        let slide = (12. * dpi).round() as i32;
+                        self.start.shift(dx, dy + slide)?;
                         if let Some(search) = &mut self.search {
                             search.original = rect(search.hwnd)?;
                             search.shift(dx, dy)?;
                         }
-                        unsafe { DwmFlush() }.ok()?;
+                        self.animate_reveal(dx, dy, slide);
                         return Some(());
                     }
                 }
@@ -175,6 +177,50 @@ impl Placement {
             thread::sleep(Duration::from_millis(8));
         }
         None
+    }
+
+    fn animate_reveal(&mut self, dx: i32, dy: i32, slide: i32) {
+        let Some((target_x, target_y)) = self.start.applied.map(|(x, y)| (x, y - slide)) else {
+            return;
+        };
+        let duration = crate::popup::OPEN_DURATION;
+        let started = Instant::now();
+        loop {
+            let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+            let eased = crate::popup::ease_out_cubic(t);
+            let y = target_y + (slide as f32 * (1. - eased)).round() as i32;
+            let alpha = (crate::popup::ease_out_cubic((t / 0.72).min(1.)) * 255.)
+                .round()
+                .clamp(1., 255.) as u8;
+            let _ = unsafe {
+                SetWindowPos(
+                    self.start.hwnd,
+                    None,
+                    target_x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                )
+            };
+            let _ = unsafe {
+                SetLayeredWindowAttributes(
+                    self.start.hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    alpha,
+                    LWA_ALPHA,
+                )
+            };
+            if t >= 1. {
+                self.start.applied = Some((target_x, target_y));
+                let _ = unsafe { DwmFlush() };
+                break;
+            }
+            if unsafe { DwmFlush() }.is_err() {
+                thread::sleep(Duration::from_millis(8));
+            }
+        }
+        let _ = (dx, dy);
     }
 }
 
@@ -185,7 +231,7 @@ pub fn set_overhang(dock: HWND, pixels: i32) {
 }
 pub(super) fn menu_gap(dock: HWND) -> i32 {
     let extra = (unsafe { GetPropW(dock, OVERHANG) }.0 as usize).saturating_sub(1);
-    (10 * unsafe { GetDpiForWindow(dock) } as i32 + 48) / 96 + extra.min(256) as i32
+    (8 * unsafe { GetDpiForWindow(dock) } as i32 + 48) / 96 + extra.min(256) as i32
 }
 
 pub(super) fn target(dock: HWND, p: RECT) -> Option<(i32, i32)> {

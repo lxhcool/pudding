@@ -31,7 +31,8 @@ public static class PuddingDeploymentWindow {
     public static uint VisibleOwner(string cls, string title) {
         IntPtr window = FindWindowW(cls, title);
         if (window == IntPtr.Zero || !IsWindowVisible(window)) return 0;
-        GetWindowThreadProcessId(window, out uint process);
+        uint process;
+        GetWindowThreadProcessId(window, out process);
         return process;
     }
 }
