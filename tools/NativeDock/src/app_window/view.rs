@@ -1015,6 +1015,76 @@ impl Paint<'_> {
             self.focus(Hit::Slider(i), bounds);
             self.hit(Hit::Slider(i), bounds, true);
         }
+        let wave = top + 244.;
+        self.card([x, wave, r, wave + 204.]);
+        self.text(
+            "音乐频谱样式",
+            [x + 20., wave + 14., r - 20., wave + 38.],
+            2,
+            self.c.text,
+        );
+        self.text(
+            match model.settings.preferences.wave_style {
+                1 => "双层波浪：前景实时波浪叠加后景余韵光雾",
+                2 => "极光光晕：柔和呼吸氛围光，极度克制耐看",
+                3 => "点阵星光：32 列 Hi-Fi 点阵微光，轻盈通透",
+                4 => "声波光丝：三条交织流动的纤细半透明光丝",
+                5 => "悬浮音符：极细胶囊悬浮轻跳，兼具空气感与节奏",
+                6 => "光轨流萤：星尘萤火沿 Dock 上缘飘动，随鼓点起舞",
+                7 => "星环脉冲：以中心向外荡开的同心玻璃光纹涟漪",
+                _ => "频谱柱：32 根磨砂竖条随音乐节奏实时跳动",
+            },
+            [x + 20., wave + 39., r - 20., wave + 60.],
+            1,
+            self.c.quiet,
+        );
+        let styles = [
+            "频谱柱",
+            "双层波浪",
+            "极光光晕",
+            "点阵星光",
+            "声波光丝",
+            "悬浮音符",
+            "光轨流萤",
+            "星环脉冲",
+        ];
+        let active_wave = model.settings.preferences.wave_style.min(7);
+        let cols = 4usize;
+        let gap = 8.0f32;
+        let pill_w = ((r - x - 40. - gap * (cols - 1) as f32) / cols as f32).max(68.);
+        for (i, label) in styles.into_iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let l = x + 20. + col as f32 * (pill_w + gap);
+            let t = wave + 68. + row as f32 * 34.;
+            self.segment(
+                label,
+                [l, t, l + pill_w, t + 28.],
+                Hit::WaveStyle(i as u8),
+                active_wave == i as u8,
+            );
+        }
+        let color_row = wave + 142.;
+        self.tile([x + 19., color_row, r - 19., color_row + 1.], 0., self.c.divider);
+        self.text(
+            "跟随专辑封面取色",
+            [x + 20., color_row + 10., r - 80., color_row + 34.],
+            2,
+            self.c.text,
+        );
+        self.text(
+            "自动提取当前歌曲封面柔化主色，关闭时使用通用磨砂玻璃色",
+            [x + 20., color_row + 35., r - 80., color_row + 55.],
+            1,
+            self.c.quiet,
+        );
+        self.switch(
+            r - 62.,
+            color_row + 31.,
+            model.settings.preferences.wave_color_from_cover,
+            Hit::WaveColorFromCover,
+            true,
+        );
     }
 
     fn pins(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>, loading: bool) -> Placements {

@@ -165,28 +165,14 @@ impl Popup {
 
     pub fn place_above(&mut self, anchor: POINT, work: RECT, align_right: bool) {
         let (width, height) = pixels(self.width, self.height, self.scale);
-        let edge = (8. * self.scale).ceil() as i32;
-        let min_x = work.left + edge;
-        let max_x = (work.right - width - edge).max(min_x);
         let desired_x = if align_right {
             anchor.x - width
         } else {
             anchor.x
         };
         self.origin = POINT {
-            x: desired_x.clamp(min_x, max_x),
-            y: (anchor.y - height).clamp(work.top + edge, (work.bottom - height).max(work.top + edge)),
-        };
-    }
-
-    pub fn place_centered_above(&mut self, anchor: POINT, work: RECT) {
-        let (width, height) = pixels(self.width, self.height, self.scale);
-        let edge = (8. * self.scale).ceil() as i32;
-        let min_x = work.left + edge;
-        let max_x = (work.right - width - edge).max(min_x);
-        self.origin = POINT {
-            x: (anchor.x - width / 2).clamp(min_x, max_x),
-            y: (anchor.y - height).clamp(work.top + edge, (work.bottom - height).max(work.top + edge)),
+            x: desired_x.clamp(work.left, (work.right - width).max(work.left)),
+            y: (anchor.y - height).clamp(work.top, (work.bottom - height).max(work.top)),
         };
     }
 
@@ -510,24 +496,49 @@ impl Popup {
             self.pixel(radius),
             graphics::rgba_color(ink),
         );
-        let stops = if self.light {
+        let w = self.pixel(self.width);
+        let h = self.pixel(self.height);
+        let r = self.pixel(radius);
+        let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 176]),
-                (0.45, [0, 0, 0, 40]),
-                (1., [0, 0, 0, 32]),
+                (0., [255, 255, 255, 64]),
+                (0.35, [255, 255, 255, 16]),
+                (1., [140, 152, 172, 18]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 56]),
-                (0.45, [255, 255, 255, 28]),
-                (1., [255, 255, 255, 18]),
+                (0., [255, 255, 255, 20]),
+                (0.32, [255, 255, 255, 6]),
+                (1., [0, 0, 0, 18]),
             ]
         };
-        let border = self.canvas.gradient(0., self.pixel(self.height), &stops)?;
+        let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
+        self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
+        let outer_alpha = if self.light { 28 } else { 56 };
+        self.canvas.stroke(
+            [0.5, 0.5, w - 0.5, h - 0.5],
+            (r - 0.5).max(0.),
+            1.,
+            graphics::rgba_color([0, 0, 0, outer_alpha]),
+        );
+        let stops = if self.light {
+            [
+                (0., [255, 255, 255, 114]),
+                (0.38, [255, 255, 255, 44]),
+                (1., [255, 255, 255, 20]),
+            ]
+        } else {
+            [
+                (0., [255, 255, 255, 40]),
+                (0.38, [255, 255, 255, 16]),
+                (1., [255, 255, 255, 10]),
+            ]
+        };
+        let border = self.canvas.gradient(0., h, &stops)?;
         self.canvas.outline(
-            self.rect([0.5, 0.5, self.width - 0.5, self.height - 0.5]),
-            self.pixel(radius - 0.5),
-            self.pixel(1.),
+            [1.5, 1.5, w - 1.5, h - 1.5],
+            (r - 1.5).max(0.),
+            1.,
             &border,
         );
         Ok(())
@@ -584,9 +595,9 @@ impl Popup {
 
 fn menu_tint(light: bool) -> [u8; 4] {
     if light {
-        [248, 250, 253, 214]
+        [248, 250, 253, 176]
     } else {
-        [22, 24, 28, 186]
+        [22, 24, 28, 136]
     }
 }
 

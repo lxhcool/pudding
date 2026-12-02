@@ -25,7 +25,10 @@ use windows::{
             Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime},
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         },
-        UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        UI::{
+            Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
     },
     core::{Result, s, w},
 };
@@ -79,6 +82,8 @@ pub struct Panel {
     rows: Vec<([f32; 4], Hit)>,
     hovered: Option<Hit>,
     pressed: Option<Hit>,
+    scroll_drag: Option<f32>,
+    scroll_hover: bool,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -156,6 +161,8 @@ impl Panel {
             rows: Vec::new(),
             hovered: None,
             pressed: None,
+            scroll_drag: None,
+            scroll_hover: false,
         };
         if kind == Kind::Notices {
             panel.resize_notices()?;
@@ -322,6 +329,107 @@ impl Panel {
         Ok(())
     }
 
+    pub fn dragging(&self) -> bool {
+        self.scroll_drag.is_some()
+    }
+
+    fn scrollbar_geometry(&self) -> Option<(f32, f32, f32, f32)> {
+        if self.kind != Kind::Notices
+            || self.cards_height <= self.notice_view
+            || self.notice_view <= 0.
+        {
+            return None;
+        }
+        let track_top = NOTICE_LIST_TOP + 4.;
+        let track_height = (self.notice_view - 4.).max(1.);
+        let thumb_height = (track_height * self.notice_view / self.cards_height)
+            .max(24.)
+            .min(track_height);
+        let max_scroll = (self.cards_height - self.notice_view).max(1.);
+        let travel = (track_height - thumb_height).max(0.);
+        let thumb_top = track_top + travel * (self.scroll / max_scroll);
+        Some((track_top, track_height, thumb_top, thumb_height))
+    }
+
+    fn in_scrollbar(&self, point: POINT) -> Option<(f32, f32, f32, f32, f32)> {
+        let (track_top, track_height, thumb_top, thumb_height) = self.scrollbar_geometry()?;
+        let (x, y) = self.popup.local(point)?;
+        let right = self.popup.width;
+        if x >= right - 20.
+            && x <= right - 4.
+            && y >= NOTICE_LIST_TOP
+            && y <= NOTICE_LIST_TOP + self.notice_view
+        {
+            Some((y, track_top, track_height, thumb_top, thumb_height))
+        } else {
+            None
+        }
+    }
+
+    fn set_scroll_from_thumb(&mut self, thumb_top: f32, track_top: f32, track_height: f32, thumb_height: f32) -> bool {
+        let max_scroll = (self.cards_height - self.notice_view).max(0.);
+        let travel = (track_height - thumb_height).max(0.);
+        let next = if travel > 0. {
+            ((thumb_top - track_top) / travel).clamp(0., 1.) * max_scroll
+        } else {
+            0.
+        };
+        if (next - self.scroll).abs() > 0.05 {
+            self.scroll = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn down(&mut self, point: POINT) -> Result<()> {
+        if let Some((y, track_top, track_height, thumb_top, thumb_height)) =
+            self.in_scrollbar(point)
+        {
+            let grab = if y >= thumb_top && y <= thumb_top + thumb_height {
+                y - thumb_top
+            } else {
+                let target_top = (y - thumb_height / 2.)
+                    .clamp(track_top, track_top + (track_height - thumb_height).max(0.));
+                self.set_scroll_from_thumb(target_top, track_top, track_height, thumb_height);
+                thumb_height / 2.
+            };
+            self.scroll_drag = Some(grab);
+            self.scroll_hover = true;
+            self.hovered = None;
+            self.pressed = None;
+            unsafe {
+                SetCapture(self.popup.hwnd());
+            }
+            self.paint()?;
+            return Ok(());
+        }
+        self.feedback(point, true)
+    }
+
+    pub fn drag(&mut self, point: POINT) -> Result<()> {
+        let Some(grab) = self.scroll_drag else {
+            return Ok(());
+        };
+        let Some((track_top, track_height, _, thumb_height)) = self.scrollbar_geometry() else {
+            self.scroll_drag = None;
+            let _ = unsafe { ReleaseCapture() };
+            return Ok(());
+        };
+        let local_y = (point.y - self.popup.origin.y) as f32 / self.popup.scale;
+        if self.set_scroll_from_thumb(local_y - grab, track_top, track_height, thumb_height) {
+            self.paint()?;
+        }
+        Ok(())
+    }
+
+    pub fn cancel_drag(&mut self) -> Result<()> {
+        if self.scroll_drag.take().is_some() {
+            self.paint()?;
+        }
+        Ok(())
+    }
+
     fn hit(&self, point: POINT) -> Option<Hit> {
         let (x, y) = self.popup.local(point)?;
         self.rows
@@ -331,17 +439,35 @@ impl Panel {
     }
 
     pub fn feedback(&mut self, point: POINT, held: bool) -> Result<()> {
-        let hovered = self.hit(point);
+        if self.scroll_drag.is_some() {
+            if held {
+                return self.drag(point);
+            }
+            self.scroll_drag = None;
+            let _ = unsafe { ReleaseCapture() };
+            self.scroll_hover = self.in_scrollbar(point).is_some();
+            self.paint()?;
+            return Ok(());
+        }
+        let scroll_hover = self.in_scrollbar(point).is_some();
+        let hovered = if scroll_hover { None } else { self.hit(point) };
         let pressed = held.then_some(hovered).flatten();
-        if self.hovered != hovered || self.pressed != pressed {
+        if self.hovered != hovered || self.pressed != pressed || self.scroll_hover != scroll_hover {
             self.hovered = hovered;
             self.pressed = pressed;
+            self.scroll_hover = scroll_hover;
             self.paint()?;
         }
         Ok(())
     }
 
     pub fn click(&mut self, point: POINT) -> Result<Option<Change>> {
+        if self.scroll_drag.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+            self.scroll_hover = self.in_scrollbar(point).is_some();
+            self.paint()?;
+            return Ok(None);
+        }
         self.pressed = None;
         let Some(hit) = self.hit(point) else {
             self.paint()?;
@@ -589,18 +715,21 @@ impl Panel {
                     y = end + NOTICE_CARD_GAP;
                 }
                 p.canvas.unclip();
-                if self.cards_height > self.notice_view && self.notice_view > 0. {
-                    let width = p.width - 14.;
-                    let length = (self.notice_view * self.notice_view / self.cards_height)
-                        .max(24.)
-                        .min(self.notice_view);
-                    let y = NOTICE_LIST_TOP
-                        + (self.notice_view - length) * self.scroll
-                            / (self.cards_height - self.notice_view);
+                if let Some((_, _, thumb_top, thumb_height)) = self.scrollbar_geometry() {
+                    let active = self.scroll_drag.is_some();
+                    let bar_w = if active || self.scroll_hover { 4.5 } else { 3.5 };
+                    let left = p.width - 14. - (bar_w - 3.5) / 2.;
+                    let alpha = if active {
+                        96
+                    } else if self.scroll_hover {
+                        72
+                    } else {
+                        44
+                    };
                     p.tile(
-                        [width, y + 4., width + 3.5, y + length],
-                        2.,
-                        [shade, shade, shade, 40],
+                        [left, thumb_top, left + bar_w, thumb_top + thumb_height],
+                        bar_w / 2.,
+                        [shade, shade, shade, alpha],
                     );
                 }
             }

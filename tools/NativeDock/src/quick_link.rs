@@ -194,7 +194,7 @@ pub fn open(bar: HWND, dock: HWND) -> Option<OpenMenu> {
                     while Instant::now() < deadline {
                         let r = rect(window)?;
                         if r.left == destination.x && r.top == destination.y {
-                            let _ = unsafe { DwmFlush() };
+                            animate_fade_in(window);
                             return Some(menu);
                         }
                         thread::sleep(Duration::from_millis(4));
@@ -213,4 +213,30 @@ pub fn open(bar: HWND, dock: HWND) -> Option<OpenMenu> {
         let _ = shell_actions::windows_shortcut(b'X'.into());
     }
     result
+}
+
+fn animate_fade_in(window: HWND) {
+    let duration = crate::popup::OPEN_DURATION;
+    let started = Instant::now();
+    loop {
+        let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
+        let alpha = (crate::popup::ease_out_cubic((t / 0.72).min(1.)) * 255.)
+            .round()
+            .clamp(1., 255.) as u8;
+        let _ = unsafe {
+            SetLayeredWindowAttributes(
+                window,
+                windows::Win32::Foundation::COLORREF(0),
+                alpha,
+                LWA_ALPHA,
+            )
+        };
+        if t >= 1. {
+            let _ = unsafe { DwmFlush() };
+            break;
+        }
+        if unsafe { DwmFlush() }.is_err() {
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
 }

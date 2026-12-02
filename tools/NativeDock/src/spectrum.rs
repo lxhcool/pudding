@@ -1,8 +1,9 @@
 use std::f32::consts::TAU;
 
 pub const RATE: u32 = 44_100;
+pub const BANDS: usize = 16;
 const FRAME: usize = 2048;
-const HOP: usize = 882;
+const HOP: usize = 512;
 
 #[derive(Clone, Copy, Default)]
 struct Complex {
@@ -39,6 +40,7 @@ pub struct Spectrum {
     received: usize,
     pending: usize,
     silent_run: usize,
+    agc_peak: f32,
 }
 
 impl Spectrum {
@@ -55,6 +57,7 @@ impl Spectrum {
             received: 0,
             pending: 0,
             silent_run: 0,
+            agc_peak: 0.38,
         }
     }
 
@@ -63,9 +66,10 @@ impl Spectrum {
         self.received = 0;
         self.pending = 0;
         self.silent_run = 0;
+        self.agc_peak = 0.38;
     }
 
-    pub fn feed(&mut self, interleaved: Option<&[i16]>, count: usize) -> Option<[f32; 3]> {
+    pub fn feed(&mut self, interleaved: Option<&[i16]>, count: usize) -> Option<[f32; BANDS]> {
         let mut result = None;
         for i in 0..count {
             self.frames[self.write] = if let Some(samples) = interleaved {
@@ -83,7 +87,7 @@ impl Spectrum {
             self.pending += 1;
             if self.received == FRAME && self.pending >= HOP {
                 result = Some(if self.silent_run == FRAME {
-                    [0.; 3]
+                    [0.; BANDS]
                 } else {
                     self.bands()
                 });
@@ -93,7 +97,7 @@ impl Spectrum {
         result
     }
 
-    fn bands(&mut self) -> [f32; 3] {
+    fn bands(&mut self) -> [f32; BANDS] {
         for (index, weight) in self.hann.iter().enumerate() {
             let flipped = index.reverse_bits() >> (usize::BITS - FRAME.trailing_zeros());
             self.transform[flipped] =
@@ -120,17 +124,40 @@ impl Spectrum {
             span *= 2;
         }
 
-        const EDGES: [usize; 9] = [45, 115, 250, 480, 900, 1900, 4000, 8200, 15000];
-        let levels: [f32; 8] = std::array::from_fn(|i| {
-            let first = (EDGES[i] * FRAME).div_ceil(RATE as usize);
-            let end = (EDGES[i + 1] * FRAME).div_ceil(RATE as usize);
+        const EDGES: [usize; BANDS + 1] = [
+            40, 75, 115, 165, 230, 320, 440, 600, 820, 1120, 1550, 2150, 3000, 4200, 6000, 9000,
+            14500,
+        ];
+        let mut raw = [0.0f32; BANDS];
+        let mut frame_max = 0.0f32;
+        for i in 0..BANDS {
+            let first = (EDGES[i] * FRAME / RATE as usize).max(1);
+            let end = ((EDGES[i + 1] * FRAME).div_ceil(RATE as usize)).max(first + 1);
             let peak = (first..end)
                 .map(|bin| self.transform[bin].power() + self.transform[FRAME - bin].power())
                 .fold(0., f32::max);
             let amplitude = (peak * 0.5).sqrt() / (FRAME / 4) as f32;
-            ((20. * amplitude.max(1e-6).log10() + 58.) / 46.).clamp(0., 1.)
-        });
-        let groups = [&levels[0..2], &levels[2..4], &levels[4..8]];
-        groups.map(|range| (range.iter().map(|n| n * n).sum::<f32>() / range.len() as f32).sqrt())
+            let tilt_db = (i as f32 / (BANDS - 1) as f32) * 11.0;
+            let db = 20. * amplitude.max(1e-6).log10() + tilt_db;
+            let normalized = ((db + 66.) / 58.).clamp(0., 1.);
+            raw[i] = normalized;
+            if normalized > frame_max {
+                frame_max = normalized;
+            }
+        }
+        if frame_max > self.agc_peak {
+            self.agc_peak = self.agc_peak * 0.65 + frame_max * 0.35;
+        } else {
+            self.agc_peak = (self.agc_peak * 0.99).max(0.42);
+        }
+        let scale = 1.0 / self.agc_peak.max(0.42);
+        std::array::from_fn(|i| {
+            let v = (raw[i] * scale).clamp(0., 1.);
+            if v < 0.08 {
+                0.
+            } else {
+                ((v - 0.08) / 0.92).powf(1.55)
+            }
+        })
     }
 }

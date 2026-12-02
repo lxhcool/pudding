@@ -22,6 +22,8 @@ pub enum Action {
     Background,
     Theme(u8),
     TaskManager,
+    AutoHide,
+    FollowMonitor,
     Taskbar,
     CloseDock,
     ExitPudding,
@@ -42,6 +44,10 @@ pub enum Action {
     Jump(jump_list::Entry),
     Wallpaper(String, String),
     HideWallpaper,
+    TrayIcon(String),
+    OpenSystemTray,
+    WindowsShortcut(u8),
+    Sleep,
 }
 
 #[derive(Clone)]
@@ -109,7 +115,63 @@ fn submenu(label: &str, glyph: Option<&'static str>, children: Vec<Item>) -> Ite
     })
 }
 
-pub fn dock(theme: u8, hidden: bool) -> Vec<Item> {
+pub fn start_links() -> Vec<Item> {
+    let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let system = Path::new(&windows).join("System32");
+    let link = |label: &str, file: String, args: &str, verb: &str| {
+        plain(
+            label,
+            Action::Launch {
+                file,
+                args: args.into(),
+                verb: verb.into(),
+            },
+        )
+    };
+    let sys = |label: &str, file: &str, args: &str| {
+        link(label, system.join(file).to_string_lossy().into_owned(), args, "")
+    };
+    vec![
+        link("安装的应用", "ms-settings:appsfeatures".into(), "", ""),
+        link("电源选项", "ms-settings:powersleep".into(), "", ""),
+        sys("事件查看器", "eventvwr.msc", ""),
+        link("系统", "ms-settings:about".into(), "", ""),
+        sys("设备管理器", "devmgmt.msc", ""),
+        link("网络连接", "ms-settings:network-status".into(), "", ""),
+        sys("磁盘管理", "diskmgmt.msc", ""),
+        sys("计算机管理", "compmgmt.msc", ""),
+        link("终端", "wt.exe".into(), "", ""),
+        link("终端管理员", "wt.exe".into(), "", "runas"),
+        Item::Separator,
+        plain("任务管理器", Action::TaskManager),
+        link("设置", "ms-settings:".into(), "", ""),
+        link(
+            "文件资源管理器",
+            Path::new(&windows)
+                .join("explorer.exe")
+                .to_string_lossy()
+                .into_owned(),
+            "",
+            "",
+        ),
+        plain("搜索", Action::WindowsShortcut(b'S')),
+        plain("运行", Action::WindowsShortcut(b'R')),
+        Item::Separator,
+        submenu(
+            "关机或注销",
+            None,
+            vec![
+                sys("注销", "shutdown.exe", "/l"),
+                plain("睡眠", Action::Sleep),
+                sys("关机", "shutdown.exe", "/s /t 0"),
+                sys("重启", "shutdown.exe", "/r /t 0"),
+            ],
+        ),
+        plain("桌面", Action::WindowsShortcut(b'D')),
+    ]
+}
+
+pub fn dock(theme: u8, hidden: bool, auto_hide: bool, follow_monitor: bool) -> Vec<Item> {
     let themes = ["跟随系统", "黑夜", "白天"]
         .into_iter()
         .enumerate()
@@ -130,6 +192,24 @@ pub fn dock(theme: u8, hidden: bool) -> Vec<Item> {
         Item::Separator,
         icon("任务管理器", "TaskManager", Action::TaskManager),
         icon(
+            if auto_hide {
+                "取消自动隐藏 Dock"
+            } else {
+                "自动隐藏 Dock"
+            },
+            "Pin",
+            Action::AutoHide,
+        ),
+        icon(
+            if follow_monitor {
+                "固定在主显示器"
+            } else {
+                "跟随鼠标所在屏幕"
+            },
+            "Taskbar",
+            Action::FollowMonitor,
+        ),
+        icon(
             if hidden {
                 "恢复 Windows 任务栏"
             } else {
@@ -142,6 +222,20 @@ pub fn dock(theme: u8, hidden: bool) -> Vec<Item> {
         Item::Separator,
         danger("退出 Pudding", "Exit", Action::ExitPudding),
     ]
+}
+
+pub fn tray_overflow(icons: &[String]) -> Vec<Item> {
+    let mut rows = vec![Item::Heading("系统托盘".into())];
+    if icons.is_empty() {
+        rows.push(Item::Heading("暂无可读取的托盘图标".into()));
+    } else {
+        for name in icons {
+            rows.push(plain(name, Action::TrayIcon(name.clone())));
+        }
+    }
+    rows.push(Item::Separator);
+    rows.push(icon("打开系统托盘", "Taskbar", Action::OpenSystemTray));
+    rows
 }
 
 pub fn recycle() -> Vec<Item> {
@@ -387,9 +481,9 @@ impl Menu {
             light,
             None,
         )?;
+        popup.place_above(anchor, work, false);
         if let Some(parent_left) = parent_left {
             popup.set_direction(popup::RevealDirection::Right);
-            popup.place_above(anchor, work, false);
             let width = popup.pixel(width).round() as i32;
             if anchor.x + width > work.right && parent_left - width >= work.left {
                 popup.origin.x = parent_left - width;
@@ -398,8 +492,6 @@ impl Menu {
                 work.top,
                 (work.bottom - popup.pixel(height).round() as i32).max(work.top),
             );
-        } else {
-            popup.place_centered_above(anchor, work);
         }
         let mut view = Self {
             popup,

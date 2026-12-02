@@ -15,6 +15,7 @@ use crate::{
     },
     shell::{self, Icon, Indicator, Tile},
     shell_actions,
+    spectrum::BANDS,
     status_panels::{self, Kind as StatusKind},
     taskbar,
 };
@@ -29,12 +30,12 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, POINT, RECT, SYSTEMTIME},
         Graphics::{
-            Direct2D::{Common::*, ID2D1Bitmap},
+            Direct2D::{Common::*, ID2D1Bitmap, ID2D1PathGeometry},
             DirectWrite::*,
             Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE},
             Gdi::{
-                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-                MonitorFromPoint,
+                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
             },
         },
         Media::Audio::{
@@ -47,7 +48,7 @@ use windows::{
             SystemInformation::GetLocalTime,
         },
         UI::{
-            HiDpi::GetDpiForSystem,
+            HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN,
                 VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
@@ -63,7 +64,9 @@ use windows_numerics::Vector2;
 const HEIGHT: f64 = 132.;
 const BACKDROP_BOTTOM: f64 = 130.;
 const MUSIC_WIDTH: f64 = 227.;
-const BASE_STRIP_WIDTH: f64 = 192.;
+const TRAY_WIDTH: f64 = 26.;
+const SHOW_DESKTOP_WIDTH: f64 = 16.;
+const BASE_STRIP_WIDTH: f64 = 186. + TRAY_WIDTH + SHOW_DESKTOP_WIDTH;
 const BELL_WIDTH: f64 = 34.;
 
 struct Visuals {
@@ -104,7 +107,7 @@ impl Visuals {
                     w!("zh-CN"),
                 )?;
                 if trailing {
-                    font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+                    font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 }
                 font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 let ellipsis = fonts.CreateEllipsisTrimmingSign(&font)?;
@@ -246,18 +249,31 @@ fn display() -> (RECT, f64) {
 }
 
 fn display_info() -> (RECT, RECT, f64) {
+    monitor_info(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
+}
+
+fn monitor_info_at(point: POINT) -> (RECT, RECT, f64) {
+    monitor_info(point, MONITOR_DEFAULTTONEAREST)
+}
+
+fn monitor_info(point: POINT, flags: windows::Win32::Graphics::Gdi::MONITOR_FROM_FLAGS) -> (RECT, RECT, f64) {
     unsafe {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let monitor = MonitorFromPoint(point, flags);
         let _ = GetMonitorInfoW(monitor, &mut info);
-        (
-            info.rcWork,
-            info.rcMonitor,
-            f64::from(GetDpiForSystem().max(96)) / 96.,
-        )
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let dpi = if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x >= 96
+        {
+            f64::from(dpi_x)
+        } else {
+            f64::from(GetDpiForSystem().max(96))
+        };
+        (info.rcWork, info.rcMonitor, dpi / 96.)
     }
 }
 
@@ -541,14 +557,20 @@ struct Dock {
     settings: Settings,
     tiles: Vec<Tile>,
     window_scan: Option<Receiver<WindowScan>>,
+    pin_prune: Option<Receiver<Vec<String>>>,
     start_mouse_down: bool,
+    suppress_left_click: bool,
+    menu_slot: Option<usize>,
     launches: shell::Launches,
     icons: HashMap<String, TileIcon>,
     layout: Layout,
     position: Position,
     scale: f64,
     work: RECT,
+    screen: RECT,
     light: bool,
+    auto_hide_offset: f64,
+    auto_hide_revealed: bool,
     status: Status,
     hover: Vec<Hover>,
     slots: Vec<IconPlacement>,
@@ -564,13 +586,16 @@ struct Dock {
     tile_motion: Option<TileMotion>,
     preview_slot: Option<usize>,
     preview_leave: Option<Instant>,
-    wave: [f32; 3],
-    wave_smoothed: [f32; 3],
+    wave: [f32; BANDS],
+    wave_smoothed: [f32; BANDS],
+    wave_peaks: [f32; BANDS],
+    wave_phase: f32,
     has_music: bool,
     media_controller: Option<media_control::Controller>,
     music_track: Option<media_control::Track>,
     music_intent: Option<(bool, Instant)>,
     music_cover: Option<ID2D1Bitmap>,
+    music_accent: Option<[u8; 3]>,
     next_music_read: Instant,
     music_failures: u32,
     music_commands: u32,
@@ -632,9 +657,11 @@ struct WindowScan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
     Music(MusicCommand),
+    Tray,
     Quick,
     Notices,
     Calendar,
+    ShowDesktop,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -688,7 +715,7 @@ impl Dock {
                 .with_file_name("dock-style.json")
         });
         let settings = Settings::new(local, style);
-        let (work, scale) = display();
+        let (work, screen, scale) = display_info();
         let light = light_theme(settings.preferences.theme);
         let enabled = !options.native_app || settings.preferences.dock_enabled;
         let tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
@@ -746,6 +773,10 @@ impl Dock {
         }
         let count = tiles.len() + 1;
         let prefetch_notices = enabled && settings.preferences.show_notification_bell;
+        let editable =
+            (options.data_dir.is_some() || options.native_app) && options.duration.is_none();
+        let pin_prune = (editable && !settings.pins.is_empty())
+            .then(|| shell::missing_pins(settings.pins.clone()));
         let mut dock = Self {
             instance,
             preview,
@@ -756,14 +787,20 @@ impl Dock {
             settings,
             tiles,
             window_scan: None,
+            pin_prune,
             start_mouse_down: false,
+            suppress_left_click: false,
+            menu_slot: None,
             launches: shell::Launches::default(),
             icons: HashMap::new(),
             layout,
             position,
             scale,
             work,
+            screen,
             light,
+            auto_hide_offset: 0.,
+            auto_hide_revealed: true,
             status: Status::read(unsafe { GetLocalTime() }),
             hover: vec![Hover::default(); count],
             slots: Vec::with_capacity(count),
@@ -779,19 +816,21 @@ impl Dock {
             tile_motion: None,
             preview_slot: None,
             preview_leave: None,
-            wave: [0.; 3],
-            wave_smoothed: [0.; 3],
+            wave: [0.; BANDS],
+            wave_smoothed: [0.; BANDS],
+            wave_peaks: [0.; BANDS],
+            wave_phase: 0.,
             has_music,
             media_controller: has_music.then(media_control::Controller::start),
             music_track: None,
             music_intent: None,
             music_cover: None,
+            music_accent: None,
             next_music_read: Instant::now(),
             music_failures: 0,
             music_commands: 0,
             music_tracks_followed: 0,
-            editable: (options.data_dir.is_some() || options.native_app)
-                && options.duration.is_none(),
+            editable,
             drag: None,
             running_order: HashMap::new(),
             menu: None,
@@ -871,24 +910,59 @@ impl Dock {
     }
 
     fn reflow(&mut self) -> Result<()> {
-        if let Some(appbar) = &mut self.appbar {
-            let (mut work, screen, _) = display_info();
-            let mut appearance = self.settings.appearance.clone();
-            if let Some(controls) = self.reservation_controls {
-                appearance.controls = controls;
-            }
-            let reserved = (appearance.controls.bottom_gap * self.scale).round() as i32
-                + (appearance.height() * self.scale).ceil() as i32;
-            if let Some(bounds) = appbar.reserve(screen, reserved) {
-                // The AppBar rectangle is the bottom reservation, not the popup viewport.
-                work.left = bounds.left;
-                work.right = bounds.right;
-                work.bottom = bounds.bottom;
-            }
+        let (work, screen, scale) = if self.settings.preferences.follow_cursor_monitor {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            monitor_info_at(cursor)
+        } else {
+            display_info()
+        };
+        self.reflow_on(work, screen, scale)
+    }
+
+    fn reflow_on(&mut self, mut work: RECT, screen: RECT, new_scale: f64) -> Result<()> {
+        let scale_changed = (new_scale - self.scale).abs() > 0.001;
+        if scale_changed {
+            self.scale = new_scale;
+            self.caption = None;
+            self.dismiss_all_popups();
+        }
+        self.screen = screen;
+        if self.settings.preferences.auto_hide_dock
+            || self.settings.preferences.follow_cursor_monitor
+        {
+            self.appbar = None;
             if self.taskbar_guard.is_some() {
                 work.bottom = screen.bottom;
             }
             self.work = work;
+        } else {
+            if self.native && self.enabled && self.appbar.is_none() {
+                self.appbar = Some(app_runtime::AppBar::new(self.surface.0));
+            }
+            if let Some(appbar) = &mut self.appbar {
+                let mut appearance = self.settings.appearance.clone();
+                if let Some(controls) = self.reservation_controls {
+                    appearance.controls = controls;
+                }
+                let reserved = (appearance.controls.bottom_gap * self.scale).round() as i32
+                    + (appearance.height() * self.scale).ceil() as i32;
+                if let Some(bounds) = appbar.reserve(screen, reserved) {
+                    // The AppBar rectangle is the bottom reservation, not the popup viewport.
+                    work.left = bounds.left;
+                    work.right = bounds.right;
+                    work.bottom = bounds.bottom;
+                }
+                if self.taskbar_guard.is_some() {
+                    work.bottom = screen.bottom;
+                }
+                self.work = work;
+            } else {
+                if self.taskbar_guard.is_some() {
+                    work.bottom = screen.bottom;
+                }
+                self.work = work;
+            }
         }
         self.layout = Layout::new(
             &self.settings.appearance,
@@ -906,15 +980,17 @@ impl Dock {
             self.settings.appearance.controls.bottom_gap,
             !self.native,
         );
-        if position.size != self.position.size {
+        if scale_changed || position.size != self.position.size {
             self.visuals = Visuals::new(position.size, self.scale)?;
             for entry in self.icons.values_mut() {
                 entry.bitmap = self.visuals.drawing.bitmap_from_icon(entry.icon.0).ok();
             }
-            self.music_cover = self
+            let cover = self
                 .music_track
                 .as_ref()
-                .and_then(|track| self.visuals.drawing.bitmap_from_bytes(&track.cover).ok());
+                .and_then(|track| self.visuals.drawing.bitmap_and_accent(&track.cover).ok());
+            self.music_cover = cover.as_ref().map(|(bmp, _)| bmp.clone());
+            self.music_accent = cover.and_then(|(_, accent)| accent);
         }
         self.position = position;
         self.hover.resize(self.tiles.len() + 1, Hover::default());
@@ -929,8 +1005,69 @@ impl Dock {
     fn animated_origin(&self) -> POINT {
         POINT {
             x: self.position.origin.x,
-            y: self.position.origin.y + self.entrance_offset,
+            y: self.position.origin.y + self.entrance_offset + self.auto_hide_offset.round() as i32,
         }
+    }
+
+    fn update_auto_hide(&mut self, elapsed: f64) -> Result<bool> {
+        let hide_distance =
+            (self.layout.height + self.settings.appearance.controls.bottom_gap + 6.) * self.scale;
+        let target = if !self.settings.preferences.auto_hide_dock {
+            self.auto_hide_revealed = true;
+            0.
+        } else {
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let near_bottom = cursor.y >= self.screen.bottom - 4
+                && (self.screen.left..self.screen.right).contains(&cursor.x);
+            let over_dock = self.auto_hide_revealed && {
+                let (x, y) = self.position.point(cursor, self.scale);
+                (-16. ..self.layout.width + 16.).contains(&x)
+                    && (-18. ..self.layout.height + self.settings.appearance.controls.bottom_gap + 12.)
+                        .contains(&y)
+            };
+            let keep_open = near_bottom
+                || over_dock
+                || self.popup_open()
+                || self.drag.is_some()
+                || self.tile_motion.is_some();
+            self.auto_hide_revealed = keep_open;
+            if keep_open { 0. } else { hide_distance }
+        };
+        if (self.auto_hide_offset - target).abs() < 0.5 {
+            if self.auto_hide_offset != target {
+                self.auto_hide_offset = target;
+                self.place()?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let rate = if target < self.auto_hide_offset { 18. } else { 12. };
+        let alpha = 1. - (-rate * elapsed).exp();
+        self.auto_hide_offset += (target - self.auto_hide_offset) * alpha;
+        self.place()?;
+        Ok(true)
+    }
+
+    fn sync_display(&mut self) -> Result<bool> {
+        let (work, screen, scale) = if self.settings.preferences.follow_cursor_monitor {
+            if self.popup_open() || self.drag.is_some() {
+                return Ok(false);
+            }
+            let mut cursor = POINT::default();
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            monitor_info_at(cursor)
+        } else {
+            display_info()
+        };
+        if (scale - self.scale).abs() > 0.001
+            || screen != self.screen
+            || (self.appbar.is_none() && work != self.work)
+        {
+            self.reflow_on(work, screen, scale)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn start_entrance(&mut self) {
@@ -1221,9 +1358,31 @@ impl Dock {
         changed
     }
 
+    fn settle_popup_hover(&mut self, elapsed: f64) -> bool {
+        let target_x = self
+            .menu
+            .as_ref()
+            .and_then(|_| self.menu_slot)
+            .and_then(|slot| self.resting_slots.get(slot))
+            .map_or(f64::INFINITY, |slot| slot.left + slot.size / 2.);
+        let mut changed = if target_x.is_finite() {
+            false
+        } else {
+            self.hovered.take().is_some()
+        };
+        for (index, state) in self.hover.iter_mut().enumerate() {
+            changed |= state.advance(self.layout.target(index, target_x), elapsed);
+        }
+        if changed {
+            self.layout.arrange(&self.hover, &mut self.slots);
+        }
+        changed
+    }
+
     fn open_preview(&mut self, index: usize) {
         self.hide_caption();
         self.close_preview = None;
+        let position = self.slots[index];
         let windows: Vec<_> = self.tiles[index - 1]
             .windows
             .iter()
@@ -1231,7 +1390,8 @@ impl Dock {
             .map(|window| window.handle)
             .collect();
         self.preview.set_light(self.light);
-        let anchor = self.tile_anchor(index);
+        let mut anchor = self.tile_anchor(index);
+        anchor.x += (position.size * self.scale / 2.).round() as i32;
         self.preview_slot = (self
             .preview
             .show_in(&windows, anchor, self.work, self.scale)
@@ -1244,15 +1404,30 @@ impl Dock {
             return Ok(());
         }
         if hwnd == self.preview.window.0 {
-            if let Some(target) = self.preview.click_at(screen_point)? {
-                if let Some(close) = self.close_preview.take() {
-                    if let Some(window) = close.iter().find(|window| window.handle == target) {
-                        let _ = shell_actions::close(window);
+            if let Some(action) = self.preview.click_at(screen_point)? {
+                match action {
+                    desktop::PreviewClick::Close(target) => {
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(target),
+                                WM_CLOSE,
+                                windows::Win32::Foundation::WPARAM(0),
+                                windows::Win32::Foundation::LPARAM(0),
+                            )
+                        };
+                        self.queue_window_scan();
                     }
-                } else {
-                    desktop::activate(target);
+                    desktop::PreviewClick::Activate(target) => {
+                        if let Some(close) = self.close_preview.take() {
+                            if let Some(window) = close.iter().find(|window| window.handle == target) {
+                                let _ = shell_actions::close(window);
+                            }
+                        } else {
+                            desktop::activate(target);
+                        }
+                    }
                 }
-                self.preview.hide();
+                self.preview.begin_hide();
                 self.preview_slot = None;
                 self.hovered = None;
             }
@@ -1396,6 +1571,22 @@ impl Dock {
                 self.light = light_theme(self.settings.preferences.theme);
                 self.reflow()?;
             }
+            Action::WaveStyle(style) => {
+                let style = style.min(7);
+                let saved = self
+                    .settings
+                    .set_preference("WaveStyle", style.into())
+                    .is_ok();
+                self.settings_message = (!saved).then_some(("未能保存频谱样式设置。", true));
+            }
+            Action::WaveColorFromCover => {
+                let next = !self.settings.preferences.wave_color_from_cover;
+                let saved = self
+                    .settings
+                    .set_preference("WaveColorFromCover", next.into())
+                    .is_ok();
+                self.settings_message = (!saved).then_some(("未能保存频谱取色设置。", true));
+            }
             Action::Appearance(controls, commit) => {
                 self.pending_controls =
                     Some((controls, Instant::now() + Duration::from_millis(350)));
@@ -1477,6 +1668,7 @@ impl Dock {
             self.media_controller = None;
             self.music_track = None;
             self.music_cover = None;
+            self.music_accent = None;
             unsafe {
                 let _ = ShowWindow(self.surface.0, SW_HIDE);
                 let _ = ShowWindow(self.backdrop.0, SW_HIDE);
@@ -1561,8 +1753,32 @@ impl Dock {
         let slot = self.slots[index];
         POINT {
             x: self.position.origin.x
-                + ((self.position.left + slot.left + slot.size / 2.) * self.scale).round() as i32,
-            y: self.position.origin.y + (self.position.top * self.scale).round() as i32,
+                + ((self.position.left + slot.left) * self.scale).round() as i32,
+            y: self.position.origin.y
+                + ((self.position.top + (slot.top - slot.hit_padding).min(0.)) * self.scale)
+                    .round() as i32,
+        }
+    }
+
+    fn menu_tile_anchor(&self, index: usize) -> POINT {
+        let mut slot = self.slots[index];
+        if let Some(resting) = self.resting_slots.get(index) {
+            let center = resting.left + resting.size / 2.;
+            let target_states: Vec<Hover> = (0..self.hover.len())
+                .map(|i| Hover::at(self.layout.target(i, center)))
+                .collect();
+            let mut target_slots = Vec::with_capacity(self.slots.len());
+            self.layout.arrange(&target_states, &mut target_slots);
+            if let Some(target) = target_slots.get(index) {
+                slot = *target;
+            }
+        }
+        POINT {
+            x: self.position.origin.x
+                + ((self.position.left + slot.left) * self.scale).round() as i32,
+            y: self.position.origin.y
+                + ((self.position.top + (slot.top - slot.hit_padding).min(0.)) * self.scale)
+                    .round() as i32,
         }
     }
 
@@ -1581,6 +1797,7 @@ impl Dock {
     }
 
     fn dismiss_menu(&mut self) {
+        self.menu_slot = None;
         if let Some(mut menu) = self.submenu.take() {
             menu.begin_close();
             self.closing_overlays.push(ClosingOverlay::Menu(menu));
@@ -1636,21 +1853,10 @@ impl Dock {
         self.preview.begin_hide();
         self.preview_slot = None;
         self.hovered = slot.map(|index| (index, Instant::now()));
-        if slot == Some(0) {
-            self.begin_native_popup();
-            let opened = if let Some(guard) = &self.taskbar_guard {
-                guard.open_quick_link()
-            } else {
-                shell_actions::windows_shortcut(b'X'.into())
-            };
-            if !opened {
-                self.tip("无法打开 Windows 系统快捷菜单");
-            }
-            return Ok(());
-        }
+        self.menu_slot = slot;
         let mut work = self.work;
         let anchor = if let Some(index) = slot {
-            let mut anchor = self.tile_anchor(index);
+            let mut anchor = self.menu_tile_anchor(index);
             anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
             anchor
         } else {
@@ -1662,11 +1868,18 @@ impl Dock {
                 y: self.dock_anchor().y,
             }
         };
+        let simple = slot == Some(0);
         let rows = match slot {
+            Some(0) => menus::start_links(),
             Some(index) => {
                 let tile = &self.tiles[index - 1];
                 if tile.app.id == shell::SETTINGS_ID {
-                    menus::dock(self.settings.preferences.theme, !taskbar::visible())
+                    menus::dock(
+                        self.settings.preferences.theme,
+                        !taskbar::visible(),
+                        self.settings.preferences.auto_hide_dock,
+                        self.settings.preferences.follow_cursor_monitor,
+                    )
                 } else if tile.app.id == shell::RECYCLE_ID {
                     menus::recycle()
                 } else {
@@ -1678,7 +1891,12 @@ impl Dock {
                     menus::app(tile, pinned, self.exiting.contains_key(&tile.app.id))
                 }
             }
-            None => menus::dock(self.settings.preferences.theme, !taskbar::visible()),
+            None => menus::dock(
+                self.settings.preferences.theme,
+                !taskbar::visible(),
+                self.settings.preferences.auto_hide_dock,
+                self.settings.preferences.follow_cursor_monitor,
+            ),
         };
         let mut menu = Menu::open(
             self.instance,
@@ -1687,7 +1905,7 @@ impl Dock {
             self.light,
             work,
             anchor,
-            false,
+            simple,
             None,
         )?;
         let icon = |id: &str| self.icons.get(id).map(|entry| entry.icon.0);
@@ -1744,6 +1962,36 @@ impl Dock {
                 }
             }
             MenuAction::TaskManager => shell_actions::task_manager(),
+            MenuAction::AutoHide => {
+                let next = !self.settings.preferences.auto_hide_dock;
+                self.settings.preferences.auto_hide_dock = next;
+                let saved = if self.editable {
+                    self.settings
+                        .set_preference("AutoHideDock", next.into())
+                        .is_ok()
+                } else {
+                    true
+                };
+                if !next {
+                    self.auto_hide_offset = 0.;
+                    self.auto_hide_revealed = true;
+                }
+                self.reflow()?;
+                saved
+            }
+            MenuAction::FollowMonitor => {
+                let next = !self.settings.preferences.follow_cursor_monitor;
+                self.settings.preferences.follow_cursor_monitor = next;
+                let saved = if self.editable {
+                    self.settings
+                        .set_preference("FollowCursorMonitor", next.into())
+                        .is_ok()
+                } else {
+                    true
+                };
+                self.reflow()?;
+                saved
+            }
             MenuAction::Taskbar => self.taskbar(taskbar::visible())?,
             MenuAction::CloseDock => {
                 if self.native {
@@ -1853,6 +2101,18 @@ impl Dock {
                         .set_preference("ShowWallpaperEngine", false.into())
                         .is_ok()
             }
+            MenuAction::TrayIcon(name) => {
+                self.launches
+                    .submit(format!("tray:{name}"), move || {
+                        crate::tray_overflow::invoke_icon(&name)
+                    })
+            }
+            MenuAction::OpenSystemTray => {
+                self.launches
+                    .submit("tray:native".into(), crate::tray_overflow::open_native_overflow)
+            }
+            MenuAction::WindowsShortcut(key) => shell_actions::windows_shortcut(key.into()),
+            MenuAction::Sleep => shell_actions::sleep(),
         };
         if !ok {
             self.tip("操作未完成");
@@ -2023,10 +2283,11 @@ impl Dock {
             || self
                 .status_popup
                 .as_ref()
-                .is_some_and(|panel| panel.contains(cursor));
+                .is_some_and(|panel| panel.contains(cursor) || panel.dragging());
         let (x, y) = self.position.point(cursor, self.scale);
-        let in_dock =
-            (0. ..self.layout.width).contains(&x) && (0. ..self.layout.height).contains(&y);
+        let in_dock = ((0. ..self.layout.width).contains(&x)
+            && (0. ..self.layout.height).contains(&y))
+            || self.pointer(cursor).0.is_some();
         if changed[0] && !self.quick.as_ref().is_some_and(|panel| panel.typing())
             || (changed[4] || changed[5]) && !(in_popup || in_dock)
         {
@@ -2066,25 +2327,72 @@ impl Dock {
             }
         }
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
-        if hit(offset + 38., offset + 93., 15.) {
+        if hit(offset + 5., offset + 29., 15.) {
+            return Some(Control::Tray);
+        }
+        let status = offset + TRAY_WIDTH;
+        if hit(status + 38., status + 93., 15.) {
             return Some(Control::Quick);
         }
         let bell = self.settings.preferences.show_notification_bell;
-        if bell && hit(offset + 97., offset + 127., 15.) {
+        if bell && hit(status + 97., status + 127., 15.) {
             return Some(Control::Notices);
         }
-        let clock = offset + if bell { 134. } else { 100. };
-        hit(clock, clock + 82., 18.).then_some(Control::Calendar)
+        let clock = status + if bell { 134. } else { 100. };
+        if hit(clock, clock + 76., 18.) {
+            return Some(Control::Calendar);
+        }
+        hit(clock + 78., clock + 92., 16.).then_some(Control::ShowDesktop)
     }
 
     fn status_click(&mut self, point: POINT) -> Result<bool> {
         match self.control_at(point) {
+            Some(Control::Tray) => self.open_tray_overflow()?,
             Some(Control::Quick) => self.open_quick(QuickPage::Overview)?,
             Some(Control::Notices) => self.open_status(StatusKind::Notices)?,
             Some(Control::Calendar) => self.open_status(StatusKind::Calendar)?,
+            Some(Control::ShowDesktop) => {
+                self.hide_caption();
+                self.dismiss_all_popups();
+                let _ = shell_actions::windows_shortcut(b'D'.into());
+            }
             _ => return Ok(false),
         }
         Ok(true)
+    }
+
+    fn open_tray_overflow(&mut self) -> Result<()> {
+        self.hide_caption();
+        self.dismiss_quick();
+        self.dismiss_status();
+        self.preview.begin_hide();
+        self.preview_slot = None;
+        if self.menu.is_some() {
+            self.dismiss_menu();
+            return Ok(());
+        }
+        let icons = crate::tray_overflow::list_icons();
+        let rows = menus::tray_overflow(&icons);
+        let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
+        let left_x = self.position.origin.x
+            + ((self.strip_left() + offset + 5.) * self.scale).round() as i32;
+        let anchor = POINT {
+            x: left_x,
+            y: self.dock_anchor().y,
+        };
+        let mut menu = Menu::open(
+            self.instance,
+            rows,
+            self.scale as f32,
+            self.light,
+            self.work,
+            anchor,
+            false,
+            None,
+        )?;
+        menu.paint(|_| None)?;
+        self.menu = Some(menu);
+        Ok(())
     }
 
     fn open_status(&mut self, kind: StatusKind) -> Result<()> {
@@ -2146,6 +2454,7 @@ impl Dock {
         if media.pid == 0 {
             self.media_controller = None;
             self.music_cover = None;
+            self.music_accent = None;
             self.music_intent = None;
             return self.music_track.take().is_some();
         }
@@ -2174,9 +2483,11 @@ impl Dock {
                         if self.music_track.as_ref().map(|track| &track.cover)
                             != track.as_ref().map(|track| &track.cover)
                         {
-                            self.music_cover = track.as_ref().and_then(|track| {
-                                self.visuals.drawing.bitmap_from_bytes(&track.cover).ok()
+                            let cover = track.as_ref().and_then(|track| {
+                                self.visuals.drawing.bitmap_and_accent(&track.cover).ok()
                             });
+                            self.music_cover = cover.as_ref().map(|(bmp, _)| bmp.clone());
+                            self.music_accent = cover.and_then(|(_, accent)| accent);
                         }
                         self.music_track = track;
                         changed = true;
@@ -2370,25 +2681,38 @@ impl Dock {
         let target = media
             .audio
             .as_ref()
-            .map_or([0.; 3], crate::audio::Audio::bands);
-        for i in 0..self.wave.len() {
+            .map_or([0.; BANDS], crate::audio::Audio::spectrum);
+        for i in 0..BANDS {
             let speed = if target[i] > self.wave_smoothed[i] {
-                0.34
+                0.58
             } else {
-                0.16
+                0.18
             };
             let mut next = self.wave_smoothed[i] + (target[i] - self.wave_smoothed[i]) * speed;
-            if (next - target[i]).abs() < 0.005 {
+            if (next - target[i]).abs() < 0.004 {
                 next = target[i];
             }
             self.wave_smoothed[i] = next;
-            let rendered = if next > 0.022 {
-                (next.powf(1.42) * 64.).round() / 64.
+            let rendered = if next > 0.015 {
+                (next * 96.).round() / 96.
             } else {
                 0.
             };
-            changed |= rendered != self.wave[i];
+            let next_peak = if rendered >= self.wave_peaks[i] {
+                rendered
+            } else {
+                (self.wave_peaks[i] - 0.015).max(rendered)
+            };
+            let next_peak = if next_peak > 0.015 { next_peak } else { 0. };
+            changed |= rendered != self.wave[i] || (next_peak - self.wave_peaks[i]).abs() > 0.001;
             self.wave[i] = rendered;
+            self.wave_peaks[i] = next_peak;
+        }
+        if self.wave.iter().any(|&v| v > 0.) || self.wave_peaks.iter().any(|&v| v > 0.) {
+            self.wave_phase = (self.wave_phase + 0.055) % std::f32::consts::TAU;
+            if matches!(self.settings.preferences.wave_style, 2 | 4 | 6 | 7) {
+                changed = true;
+            }
         }
         changed
     }
@@ -2396,6 +2720,13 @@ impl Dock {
     fn strip_left(&self) -> f64 {
         self.position.left + self.layout.row_width
             - self.settings.appearance.horizontal_padding.min(4.)
+    }
+
+    fn wave_span(&self) -> (f64, f64) {
+        let wave_x = self.strip_left() + 8.;
+        let wave_right = self.position.left + self.layout.width
+            - self.settings.appearance.corner_radius.max(12.);
+        (wave_x, (wave_right - wave_x).max(120.))
     }
 
     fn paint(&mut self, media: &Media) -> Result<()> {
@@ -2409,7 +2740,7 @@ impl Dock {
         let bottom = BACKDROP_BOTTOM;
         let right = left + self.layout.width;
         let radius = self.settings.appearance.corner_radius;
-        let wave_x = self.strip_left() + 10.;
+        let (wave_x, wave_w) = self.wave_span();
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
         let brush = if self.glass.is_some() {
@@ -2422,28 +2753,75 @@ impl Dock {
             p(radius),
             rgba_color(brush),
         );
-        let border = if self.light {
+        // Subtle vertical glass sheen: gentle overhead skylight at top + grounded depth at bottom.
+        let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 176]),
-                (0.45, [0, 0, 0, 40]),
-                (1., [0, 0, 0, 32]),
+                (0., [255, 255, 255, 76]),
+                (0.42, [255, 255, 255, 22]),
+                (1., [140, 152, 172, 26]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 56]),
-                (0.45, [255, 255, 255, 28]),
-                (1., [255, 255, 255, 18]),
+                (0., [255, 255, 255, 28]),
+                (0.38, [255, 255, 255, 10]),
+                (1., [0, 0, 0, 26]),
             ]
         };
-        let border = canvas.gradient(p(top), p(bottom), &border)?;
+        let sheen = canvas.gradient(p(top), p(bottom), &sheen_stops)?;
+        canvas.fill_gradient(
+            [p(left), p(top), p(right), p(bottom)],
+            p(radius),
+            &sheen,
+        );
+        // macOS-style soft glass edge: a whisper-thin 1px outer depth hairline +
+        // a subtle 1px inner specular highlight instead of a harsh white top bar.
+        let outer_alpha = if self.light { 30 } else { 58 };
+        canvas.stroke(
+            [p(left) + 0.5, p(top) + 0.5, p(right) - 0.5, p(bottom) - 0.5],
+            (p(radius) - 0.5).max(0.),
+            1.,
+            rgba_color([0, 0, 0, outer_alpha]),
+        );
+        let inner = if self.light {
+            [
+                (0., [255, 255, 255, 118]),
+                (0.38, [255, 255, 255, 48]),
+                (1., [255, 255, 255, 22]),
+            ]
+        } else {
+            [
+                (0., [255, 255, 255, 42]),
+                (0.38, [255, 255, 255, 18]),
+                (1., [255, 255, 255, 10]),
+            ]
+        };
+        let inner = canvas.gradient(p(top), p(bottom), &inner)?;
         canvas.outline(
-            [p(left + 0.5), p(top + 0.5), p(right - 0.5), p(bottom - 0.5)],
-            p((radius - 0.5).max(0.)),
-            p(1.),
-            &border,
+            [p(left) + 1.5, p(top) + 1.5, p(right) - 1.5, p(bottom) - 1.5],
+            (p(radius) - 1.5).max(0.),
+            1.,
+            &inner,
         );
         if self.has_music {
-            draw_wave(canvas, p(wave_x), p(top - 15.), p(208.), p(15.), self.wave)?;
+            let accent = self
+                .settings
+                .preferences
+                .wave_color_from_cover
+                .then_some(self.music_accent)
+                .flatten();
+            draw_wave(
+                canvas,
+                p(wave_x),
+                p(top - 24.),
+                p(wave_w),
+                p(24.),
+                self.wave,
+                self.wave_peaks,
+                self.wave_phase,
+                self.settings.preferences.wave_style,
+                self.light,
+                accent,
+            )?;
         }
         let now = Instant::now();
         let offset = |index| {
@@ -2715,17 +3093,23 @@ impl Dock {
         .into_iter()
         .flatten()
         {
-            let status = if self.has_music { MUSIC_WIDTH } else { 0. };
+            let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
+            let status = offset + TRAY_WIDTH;
             let bell = self.settings.preferences.show_notification_bell;
             let (left, right, height) = match control {
                 Control::Music(MusicCommand::Previous) => (142., 166., 15.),
                 Control::Music(MusicCommand::Toggle) => (166., 194., 15.),
                 Control::Music(MusicCommand::Next) => (194., 218., 15.),
+                Control::Tray => (offset + 5., offset + 29., 15.),
                 Control::Quick => (status + 38., status + 93., 15.),
                 Control::Notices => (status + 97., status + 127., 15.),
                 Control::Calendar => {
                     let start = status + if bell { 134. } else { 100. };
-                    (start, start + 82., 18.)
+                    (start, start + 76., 18.)
+                }
+                Control::ShowDesktop => {
+                    let start = status + if bell { 134. } else { 100. } + 78.;
+                    (start, start + 14., 16.)
                 }
             };
             canvas.tile(
@@ -2747,7 +3131,11 @@ impl Dock {
         } else {
             [230, 231, 235, 255]
         });
-        let divider = color(255, 255, 255, 24);
+        let divider = if self.light {
+            color(0, 0, 0, 28)
+        } else {
+            color(255, 255, 255, 24)
+        };
         let divide = |x| {
             canvas.tile(
                 [p(x), p(center_y - 6.), p(x + 1.), p(center_y + 6.)],
@@ -2835,7 +3223,11 @@ impl Dock {
             x += MUSIC_WIDTH;
         }
         divide(x);
-        x += 8.;
+        let cx = p(x + 17.);
+        let cy = p(center_y);
+        canvas.line([cx - p(4.), cy + p(2.)], [cx, cy - p(2.)], p(1.4), ink);
+        canvas.line([cx, cy - p(2.)], [cx + p(4.), cy + p(2.)], p(1.4), ink);
+        x += TRAY_WIDTH + 8.;
         if self.status.input.is_empty() {
             glyph(&visuals.input, x + 15., 14.75, 0.);
         } else {
@@ -2885,34 +3277,76 @@ impl Dock {
         };
         canvas.formatted_text(
             &utf16(&self.status.time),
-            [p(x), p(center_y - 14.), p(x + 78.), p(center_y + 2.)],
+            [p(x), p(center_y - 14.), p(x + 76.), p(center_y + 2.)],
             rgba_color(time_ink),
             &visuals.clock_font,
         );
         canvas.formatted_text(
             &utf16(&self.status.date),
-            [p(x), p(center_y + 1.), p(x + 78.), p(center_y + 15.)],
+            [p(x), p(center_y + 1.), p(x + 76.), p(center_y + 15.)],
             rgba_color(date_ink),
             &visuals.date_font,
+        );
+        // Far-right "Show Desktop" sliver bar (Win+D), matching the native Windows taskbar edge button.
+        let desktop_cx = x + 85.;
+        let sliver_hovered = self.control_hover == Some(Control::ShowDesktop);
+        let sliver_ink = if self.light {
+            [35, 39, 48, if sliver_hovered { 165 } else { 68 }]
+        } else {
+            [255, 255, 255, if sliver_hovered { 185 } else { 72 }]
+        };
+        canvas.tile(
+            [
+                p(desktop_cx - 1.25),
+                p(center_y - 10.),
+                p(desktop_cx + 1.25),
+                p(center_y + 10.),
+            ],
+            p(1.25),
+            rgba_color(sliver_ink),
         );
         Ok(())
     }
 
     fn paint_wave(&mut self) -> Result<()> {
         let origin = self.animated_origin();
-        let x = ((self.strip_left() + 10.) * self.scale).round() as i32;
+        let (wave_x, wave_w) = self.wave_span();
+        let x = (wave_x * self.scale).round() as i32;
         let edge = (self.position.top * self.scale).round() as i32;
-        let height = (15. * self.scale).round() as i32;
-        let width = (208. * self.scale).round() as i32;
+        let height = (24. * self.scale).round() as i32;
+        let width = (wave_w * self.scale).round() as i32;
         let region = RECT {
             left: x,
             top: edge - height,
             right: x + width,
             bottom: edge,
         };
+        let style = self.settings.preferences.wave_style;
+        let light = self.light;
+        let wave = self.wave;
+        let peaks = self.wave_peaks;
+        let phase = self.wave_phase;
+        let accent = self
+            .settings
+            .preferences
+            .wave_color_from_cover
+            .then_some(self.music_accent)
+            .flatten();
         let canvas = &mut self.visuals.drawing;
         canvas.begin(Some(region), color(0, 0, 0, 0))?;
-        draw_wave(canvas, 0., 0., width as f32, height as f32, self.wave)?;
+        draw_wave(
+            canvas,
+            0.,
+            0.,
+            width as f32,
+            height as f32,
+            wave,
+            peaks,
+            phase,
+            style,
+            light,
+            accent,
+        )?;
         canvas.finish()?;
         canvas.show(self.surface.0, origin, Some(&region))
     }
@@ -2973,59 +3407,499 @@ fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y
     );
 }
 
+fn expand_symmetric(bands: [f32; BANDS]) -> [f32; 32] {
+    // Arrange bands symmetrically from center outward with a smooth sine bell
+    // envelope so both ends melt seamlessly into 0 at the Dock rim (no steep cliffs).
+    let mut out = [0.0f32; 32];
+    for i in 0..32 {
+        let t = (i as f32 + 0.5) / 32.0; // 0..1 left to right
+        let dist = (t - 0.5).abs() * 2.0; // 0 at center, 1 at edges
+        let band_pos = (dist * (BANDS - 1) as f32).clamp(0., (BANDS - 1) as f32);
+        let lo = band_pos.floor() as usize;
+        let hi = (lo + 1).min(BANDS - 1);
+        let frac = band_pos - lo as f32;
+        let value = bands[lo] * (1. - frac) + bands[hi] * frac;
+        let s = (std::f32::consts::PI * t).sin();
+        let envelope = s * s; // Hann window: zero slope at both ends for seamless tangential fusion.
+        out[i] = (value * envelope).clamp(0., 1.);
+    }
+    out
+}
+
+fn wave_palette(light: bool, accent: Option<[u8; 3]>) -> [u8; 3] {
+    // The visualizer floats over the desktop wallpaper (outside the Dock), so it
+    // should always read as luminous frosted light rather than dark ink—even in Light Mode.
+    let Some([r, g, b]) = accent else {
+        return if light { [248, 251, 255] } else { [255, 255, 255] };
+    };
+    let (rf, gf, bf) = (r as f32, g as f32, b as f32);
+    let max = rf.max(gf).max(bf).max(1.);
+    let boost = (232. / max).max(1.);
+    let white_mix = if light { 0.25 } else { 0.35 };
+    let mix = |c: f32| {
+        ((c * boost).min(255.) * (1. - white_mix) + 255. * white_mix).clamp(0., 255.) as u8
+    };
+    [mix(rf), mix(gf), mix(bf)]
+}
+
 fn draw_wave(
     canvas: &Drawing,
     x: f32,
     y: f32,
     width: f32,
     height: f32,
-    levels: [f32; 3],
+    levels: [f32; BANDS],
+    peaks: [f32; BANDS],
+    phase: f32,
+    style: u8,
+    light: bool,
+    accent: Option<[u8; 3]>,
 ) -> Result<()> {
-    if levels == [0.; 3] {
+    let active = levels.iter().any(|&v| v > 0.) || peaks.iter().any(|&v| v > 0.);
+    if !active {
         return Ok(());
     }
-    let [bass, middle, treble] = [levels[0] * 0.94, levels[1] * 0.84, levels[2] * 0.74];
-    let point = |a: f32, b: f32| Vector2 {
-        X: x + a * width,
-        Y: y + height * (1. - b),
-    };
-    let points = [
-        point(0., 0.),
-        point(0.20, bass),
-        point(0.38, bass.min(middle) * 0.25),
-        point(0.52, middle),
-        point(0.68, middle.min(treble) * 0.25),
-        point(0.82, treble),
-        point(1., 0.),
-    ];
-    let shape = canvas.geometry()?;
-    unsafe {
-        let sink = shape.Open()?;
-        sink.BeginFigure(points[0], D2D1_FIGURE_BEGIN_FILLED);
-        for pair in points.windows(2) {
-            let [from, to] = [pair[0], pair[1]];
-            let tangent = (to.X - from.X) * 0.42;
-            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                point1: Vector2 {
-                    X: from.X + tangent,
-                    Y: from.Y,
-                },
-                point2: Vector2 {
-                    X: to.X - tangent,
-                    Y: to.Y,
-                },
-                point3: to,
-            });
+    let scale = (height / 24.).max(0.5);
+    let bars = expand_symmetric(levels);
+    let peak_bars = expand_symmetric(peaks);
+    let bottom = y + height;
+    let rgb = wave_palette(light, accent);
+    let tint = |alpha: u8| [rgb[0], rgb[1], rgb[2], alpha];
+    match style {
+        // Style 0: 频谱柱 — 32 slender frosted-glass bars rising cleanly above the Dock rim
+        0 => {
+            let pad = 6. * scale;
+            let inner_w = (width - 2. * pad).max(32.);
+            let count = bars.len() as f32;
+            let slot = inner_w / count;
+            let gap = (slot * 0.44).max(2. * scale);
+            let bar_w = (slot - gap).clamp(2.2 * scale, 5.2 * scale);
+            let radius = bar_w * 0.5;
+            let stops = if light {
+                [
+                    (0., tint(168)),
+                    (0.55, tint(96)),
+                    (0.88, tint(22)),
+                    (1., tint(0)),
+                ]
+            } else {
+                [
+                    (0., tint(205)),
+                    (0.55, tint(118)),
+                    (0.88, tint(26)),
+                    (1., tint(0)),
+                ]
+            };
+            let brush = canvas.gradient(y, bottom, &stops)?;
+            let max_h = (height - 2. * scale).max(2.);
+            canvas.clip([x, y, x + width, bottom]);
+            for (i, &level) in bars.iter().enumerate() {
+                if level <= 0.01 {
+                    continue;
+                }
+                let bar_h = (level * max_h).max(2. * scale);
+                let left = x + pad + i as f32 * slot + (slot - bar_w) * 0.5;
+                let top = bottom - bar_h;
+                canvas.fill_gradient([left, top, left + bar_w, bottom + radius], radius, &brush);
+            }
+            canvas.unclip();
         }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close()?;
+        // Style 1: 双层波浪 — Live frosted wave + lagging echo mist wave
+        1 => {
+            let max_h = (bottom - y - 2.5 * scale).max(2.);
+            let smooth = |src: &[f32; 32]| -> [f32; 32] {
+                let mut dst = [0.0f32; 32];
+                for i in 0..32usize {
+                    let prev = src[i.saturating_sub(1)];
+                    let curr = src[i];
+                    let next = src[(i + 1).min(31)];
+                    dst[i] = (prev * 0.25 + curr * 0.5 + next * 0.25).clamp(0., 1.);
+                }
+                dst
+            };
+            let build_wave = |samples: &[f32; 32]| -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+                let mut pts = Vec::with_capacity(samples.len() + 2);
+                pts.push(Vector2 { X: x, Y: bottom });
+                for (i, &level) in samples.iter().enumerate() {
+                    let t = (i as f32 + 0.5) / samples.len() as f32;
+                    pts.push(Vector2 {
+                        X: x + t * width,
+                        Y: bottom - level * max_h,
+                    });
+                }
+                pts.push(Vector2 {
+                    X: x + width,
+                    Y: bottom,
+                });
+                let fill_shape = canvas.geometry()?;
+                let stroke_shape = canvas.geometry()?;
+                unsafe {
+                    let fill_sink = fill_shape.Open()?;
+                    let stroke_sink = stroke_shape.Open()?;
+                    fill_sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
+                    stroke_sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    for pair in pts.windows(2) {
+                        let [from, to] = [pair[0], pair[1]];
+                        let tangent = (to.X - from.X) * 0.48;
+                        let seg = D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 {
+                                X: from.X + tangent,
+                                Y: from.Y,
+                            },
+                            point2: Vector2 {
+                                X: to.X - tangent,
+                                Y: to.Y,
+                            },
+                            point3: to,
+                        };
+                        fill_sink.AddBezier(&seg);
+                        stroke_sink.AddBezier(&seg);
+                    }
+                    fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                    stroke_sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    fill_sink.Close()?;
+                    stroke_sink.Close()?;
+                }
+                Ok((fill_shape, stroke_shape))
+            };
+            canvas.clip([x, y, x + width, bottom]);
+            let live = smooth(&bars);
+            let echo = smooth(&smooth(&peak_bars));
+            let (back_fill, back_stroke) = build_wave(&echo)?;
+            let back_stops = [
+                (0., tint(84)),
+                (0.55, tint(36)),
+                (0.85, tint(10)),
+                (1., tint(0)),
+            ];
+            let back_brush = canvas.gradient(y, bottom, &back_stops)?;
+            canvas.fill_geometry(&back_fill, &back_brush);
+            let back_stroke_brush = canvas.gradient_between(
+                [x, 0.],
+                [x + width, 0.],
+                &[
+                    (0., tint(0)),
+                    (0.24, tint(42)),
+                    (0.76, tint(42)),
+                    (1., tint(0)),
+                ],
+            )?;
+            canvas.stroke_geometry(&back_stroke, &back_stroke_brush, 1.0);
+            let (fill_shape, stroke_shape) = build_wave(&live)?;
+            let stops = [
+                (0., tint(152)),
+                (0.5, tint(72)),
+                (0.84, tint(18)),
+                (1., tint(0)),
+            ];
+            let brush = canvas.gradient(y, bottom, &stops)?;
+            canvas.fill_geometry(&fill_shape, &brush);
+            let stroke_brush = canvas.gradient_between(
+                [x, 0.],
+                [x + width, 0.],
+                &[
+                    (0., tint(0)),
+                    (0.24, tint(76)),
+                    (0.76, tint(76)),
+                    (1., tint(0)),
+                ],
+            )?;
+            canvas.stroke_geometry(&stroke_shape, &stroke_brush, 1.0);
+            canvas.unclip();
+        }
+        // Style 2: 极光光晕 — 5 soft breathing radial ambient glows clipped strictly above the Dock rim
+        2 => {
+            canvas.clip([x, y, x + width, bottom]);
+            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
+            let bass = avg(&levels[0..4]);
+            let mid_lo = avg(&levels[4..8]);
+            let mid_hi = avg(&levels[8..12]);
+            let treble = avg(&levels[12..BANDS]);
+            let orbs = [
+                (0.18 + 0.03 * (phase * 0.7).sin(), treble * 0.85 + mid_hi * 0.35, 0.20),
+                (0.35 + 0.035 * (phase * 0.9 + 1.2).cos(), mid_lo * 0.8 + bass * 0.3, 0.24),
+                (0.50 + 0.025 * (phase * 0.6 + 2.4).sin(), bass * 0.95 + mid_lo * 0.2, 0.28),
+                (0.66 + 0.035 * (phase * 0.85 + 3.6).cos(), mid_hi * 0.8 + bass * 0.3, 0.24),
+                (0.82 + 0.03 * (phase * 0.75 + 4.8).sin(), treble * 0.85 + mid_hi * 0.35, 0.20),
+            ];
+            let max_alpha = 152.0f32;
+            for (pos, energy, rx_ratio) in orbs {
+                let e = energy.clamp(0., 1.);
+                if e <= 0.015 {
+                    continue;
+                }
+                let cx = x + pos * width;
+                let rx = width * rx_ratio * (0.78 + 0.38 * e);
+                let ry = height * (0.42 + 0.68 * e);
+                let a0 = (max_alpha * e).round().clamp(0., 255.) as u8;
+                let a1 = (a0 as f32 * 0.42).round() as u8;
+                canvas.radial_glow(
+                    [cx, bottom],
+                    rx,
+                    ry,
+                    &[(0., tint(a0)), (0.52, tint(a1)), (1., tint(0))],
+                )?;
+            }
+            canvas.unclip();
+        }
+        // Style 3: 点阵星光 — 32-column Hi-Fi dot matrix with gentle peak dot
+        3 => {
+            canvas.clip([x, y, x + width, bottom]);
+            let pad = 6. * scale;
+            let inner_w = (width - 2. * pad).max(32.);
+            let count = bars.len() as f32;
+            let slot = inner_w / count;
+            let rows = 5usize;
+            let row_step = (height - 3. * scale) / rows as f32;
+            let dot_r = (slot * 0.24).clamp(1.2 * scale, 2.0 * scale);
+            let max_alpha = 215.0f32;
+            for (i, (&level, &peak)) in bars.iter().zip(peak_bars.iter()).enumerate() {
+                let cx = x + pad + (i as f32 + 0.5) * slot;
+                let lit = level * rows as f32;
+                for row in 0..rows {
+                    let frac = (lit - row as f32).clamp(0., 1.);
+                    if frac <= 0.04 {
+                        continue;
+                    }
+                    let cy = bottom - (row as f32 + 0.55) * row_step;
+                    let height_fade = 0.45 + 0.55 * ((row + 1) as f32 / rows as f32);
+                    let alpha = (max_alpha * frac * height_fade).round().clamp(0., 255.) as u8;
+                    canvas.tile(
+                        [cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
+                        dot_r,
+                        rgba_color(tint(alpha)),
+                    );
+                }
+                let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
+                if peak > 0.08 && (peak_row as f32) >= lit {
+                    let cy = bottom - (peak_row as f32 + 0.55) * row_step;
+                    let r = dot_r * 0.82;
+                    canvas.tile(
+                        [cx - r, cy - r, cx + r, cy + r],
+                        r,
+                        rgba_color(tint(155)),
+                    );
+                }
+            }
+            canvas.unclip();
+        }
+        // Style 4: 声波光丝 — 3 interlaced silk harmonic threads
+        4 => {
+            canvas.clip([x, y, x + width, bottom]);
+            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
+            let bass = avg(&levels[0..4]);
+            let mid = avg(&levels[4..10]);
+            let treble = avg(&levels[10..BANDS]);
+            let threads = [
+                (bass, 2.2f32, 0.0f32, 205u8, 1.45 * scale),
+                (mid, 3.6f32, 1.9f32, 158u8, 1.15 * scale),
+                (treble, 5.2f32, 3.8f32, 120u8, 0.95 * scale),
+            ];
+            let max_h = (height - 3. * scale).max(2.);
+            let steps = 40usize;
+            for (energy, freq, offset, alpha, stroke_w) in threads {
+                if energy <= 0.01 {
+                    continue;
+                }
+                let shape = canvas.geometry()?;
+                unsafe {
+                    let sink = shape.Open()?;
+                    let mut pts = Vec::with_capacity(steps + 1);
+                    for s in 0..=steps {
+                        let t = s as f32 / steps as f32;
+                        let env = (std::f32::consts::PI * t).sin();
+                        let env = env * env;
+                        let carrier = (t * freq * std::f32::consts::TAU + phase * 1.4 + offset)
+                            .sin()
+                            * 0.5
+                            + 0.5;
+                        let h = env * energy * (0.35 + 0.65 * carrier) * max_h;
+                        pts.push(Vector2 {
+                            X: x + t * width,
+                            Y: bottom - h - 0.5,
+                        });
+                    }
+                    sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    for pair in pts.windows(2) {
+                        let [from, to] = [pair[0], pair[1]];
+                        let tangent = (to.X - from.X) * 0.45;
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                            point1: Vector2 {
+                                X: from.X + tangent,
+                                Y: from.Y,
+                            },
+                            point2: Vector2 {
+                                X: to.X - tangent,
+                                Y: to.Y,
+                            },
+                            point3: to,
+                        });
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                }
+                let brush = canvas.gradient_between(
+                    [x, 0.],
+                    [x + width, 0.],
+                    &[
+                        (0., tint(0)),
+                        (0.18, tint(alpha)),
+                        (0.82, tint(alpha)),
+                        (1., tint(0)),
+                    ],
+                )?;
+                canvas.stroke_geometry(&shape, &brush, stroke_w);
+            }
+            canvas.unclip();
+        }
+        // Style 5: 悬浮音符 — 32 slender floating capsules levitating above the Dock rim
+        5 => {
+            canvas.clip([x, y, x + width, bottom]);
+            let pad = 6. * scale;
+            let inner_w = (width - 2. * pad).max(32.);
+            let count = bars.len() as f32;
+            let slot = inner_w / count;
+            let gap = (slot * 0.46).max(2. * scale);
+            let bar_w = (slot - gap).clamp(2.0 * scale, 4.6 * scale);
+            let radius = bar_w * 0.5;
+            let lift_base = 2.5 * scale;
+            let travel = (height - lift_base - bar_w - 2. * scale).max(2.);
+            for (i, &level) in bars.iter().enumerate() {
+                if level <= 0.015 {
+                    continue;
+                }
+                let cap_h = (bar_w + level * 6.5 * scale).min(height - lift_base - 1. * scale);
+                let cy = bottom - lift_base - cap_h * 0.5 - level * travel * 0.62;
+                let left = x + pad + i as f32 * slot + (slot - bar_w) * 0.5;
+                let top = (cy - cap_h * 0.5).max(y + 1. * scale);
+                let bot = (top + cap_h).min(bottom - 1.5 * scale);
+                if bot <= top {
+                    continue;
+                }
+                let alpha = (210. * (0.35 + 0.65 * level)).round().clamp(0., 255.) as u8;
+                canvas.tile([left, top, left + bar_w, bot], radius, rgba_color(tint(alpha)));
+            }
+            canvas.unclip();
+        }
+        // Style 6: 光轨流萤 — 14 luminous drifting firefly particles dancing with music energy
+        6 => {
+            canvas.clip([x, y, x + width, bottom]);
+            let count = 14usize;
+            for i in 0..count {
+                let seed = i as f32;
+                // Smooth continuous horizontal drift with edge fade-in/out.
+                let speed = 0.08 + (i % 4) as f32 * 0.025;
+                let dir = if i % 2 == 0 { 1. } else { -1. };
+                let u = ((seed / count as f32) + dir * phase * speed / std::f32::consts::TAU)
+                    .rem_euclid(1.);
+                let edge = (std::f32::consts::PI * u).sin();
+                let band = levels[(i * 3) % BANDS];
+                let peak = peaks[(i * 3) % BANDS];
+                let energy = (band * 0.7 + peak * 0.3).clamp(0., 1.);
+                if energy <= 0.02 || edge <= 0.05 {
+                    continue;
+                }
+                let bob = ((phase * (1.2 + (i % 3) as f32 * 0.35) + seed * 1.7).sin() * 0.5 + 0.5)
+                    * 0.35;
+                let lift = (0.18 + energy * 0.68 + bob * energy).min(0.92);
+                let cx = x + u * width;
+                let cy = bottom - lift * (height - 3. * scale) - 1.5 * scale;
+                let halo_r = (4.5 + 6.5 * energy) * scale;
+                let core_r = (1.1 + 1.1 * energy) * scale;
+                let halo_a = (125. * energy * edge).round().clamp(0., 255.) as u8;
+                let core_a = (235. * (0.35 + 0.65 * energy) * edge)
+                    .round()
+                    .clamp(0., 255.) as u8;
+                canvas.radial_glow(
+                    [cx, cy],
+                    halo_r * 1.35,
+                    halo_r,
+                    &[(0., tint(halo_a)), (0.5, tint(halo_a / 3)), (1., tint(0))],
+                )?;
+                canvas.tile(
+                    [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
+                    core_r,
+                    rgba_color(tint(core_a)),
+                );
+            }
+            canvas.unclip();
+        }
+        // Style 7: 星环脉冲 — Concentric luminous ripple arcs radiating from center on the beat
+        _ => {
+            canvas.clip([x, y, x + width, bottom]);
+            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
+            let bass = avg(&levels[0..4]);
+            let mid = avg(&levels[4..10]);
+            let treble = avg(&levels[10..BANDS]);
+            let total = (bass * 0.5 + mid * 0.35 + treble * 0.15).clamp(0., 1.);
+            let cx = x + width * 0.5;
+            if total > 0.02 {
+                // Soft core glow at the center of the ripple.
+                let core_a = (135. * total).round().clamp(0., 255.) as u8;
+                canvas.radial_glow(
+                    [cx, bottom],
+                    width * (0.12 + 0.14 * bass),
+                    height * (0.45 + 0.55 * total),
+                    &[(0., tint(core_a)), (0.55, tint(core_a / 3)), (1., tint(0))],
+                )?;
+            }
+            let rings = 4usize;
+            let segments = 32usize;
+            for r in 0..rings {
+                let progress = ((phase / std::f32::consts::TAU) * 1.15 + r as f32 / rings as f32)
+                    .rem_euclid(1.);
+                let band_e = match r {
+                    0 => bass,
+                    1 => mid,
+                    2 => treble,
+                    _ => total,
+                };
+                let energy = (band_e * 0.65 + total * 0.35).clamp(0., 1.);
+                if energy <= 0.02 {
+                    continue;
+                }
+                let rx = width * (0.08 + 0.42 * progress);
+                let ry = height * (0.28 + 0.78 * progress) * (0.55 + 0.55 * energy);
+                let fade = (1. - progress).powf(0.85) * (progress * 5.).min(1.);
+                let alpha = (210. * fade * (0.35 + 0.65 * energy))
+                    .round()
+                    .clamp(0., 255.) as u8;
+                if alpha < 4 {
+                    continue;
+                }
+                let shape = canvas.geometry()?;
+                unsafe {
+                    let sink = shape.Open()?;
+                    for s in 0..=segments {
+                        let angle = std::f32::consts::PI * (s as f32 / segments as f32);
+                        let px = cx - rx * angle.cos();
+                        let py = bottom - ry * angle.sin();
+                        let pt = Vector2 { X: px, Y: py };
+                        if s == 0 {
+                            sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
+                        } else {
+                            sink.AddLine(pt);
+                        }
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    sink.Close()?;
+                }
+                let brush = canvas.gradient_between(
+                    [cx - rx, 0.],
+                    [cx + rx, 0.],
+                    &[
+                        (0., tint(0)),
+                        (0.2, tint(alpha)),
+                        (0.8, tint(alpha)),
+                        (1., tint(0)),
+                    ],
+                )?;
+                let stroke_w = (1.6 - 0.7 * progress).max(0.8) * scale;
+                canvas.stroke_geometry(&shape, &brush, stroke_w);
+            }
+            canvas.unclip();
+        }
     }
-    let brush = canvas.gradient(
-        y,
-        y + height,
-        &[(0., [219, 191, 242, 152]), (1., [174, 149, 206, 36])],
-    )?;
-    canvas.fill_geometry(&shape, &brush);
     Ok(())
 }
 
@@ -3131,6 +4005,12 @@ pub fn run(options: &Options) -> Result<String> {
             break;
         }
         if message.hwnd == dock.surface.0 && message.message == WM_TIMER {
+            if _instance
+                .as_ref()
+                .is_some_and(app_runtime::Instance::quit_requested)
+            {
+                break;
+            }
             let now = Instant::now();
             if options
                 .duration
@@ -3183,6 +4063,10 @@ pub fn run(options: &Options) -> Result<String> {
             }
             let dragging = dock.drag.as_ref().is_some_and(|drag| drag.active);
             let mut dirty = dock.animate_entrance(now)?;
+            dirty |= dock.update_auto_hide(elapsed)?;
+            if dock.enabled && now.duration_since(start).as_millis() % 500 < 20 {
+                dirty |= dock.sync_display()?;
+            }
             if dock.launches.take_failure() {
                 dock.tip("无法打开应用");
                 dirty = true;
@@ -3197,16 +4081,23 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.pressed = None;
                 dirty = true;
             }
-            dirty |= options.duration.is_none()
-                && dock.entrance.is_none()
-                && !dragging
-                && dock.context_press.is_none()
-                && dock.menu.is_none()
-                && dock.quick.is_none()
-                && dock.status_popup.is_none()
-                && dock.native_popup_pending.is_none()
-                && !dock.native_popup_visible
-                && dock.hover(now, elapsed);
+            if options.duration.is_none() && dock.entrance.is_none() && !dragging {
+                if dock.context_press.is_none()
+                    && dock.menu.is_none()
+                    && dock.quick.is_none()
+                    && dock.status_popup.is_none()
+                    && dock.native_popup_pending.is_none()
+                    && !dock.native_popup_visible
+                {
+                    dirty |= dock.hover(now, elapsed);
+                } else if dock.menu.is_some()
+                    || dock.quick.is_some()
+                    || dock.status_popup.is_some()
+                    || dock.native_popup_visible
+                {
+                    dirty |= dock.settle_popup_hover(elapsed);
+                }
+            }
             dirty |= dock.poll_popups(now, options.duration.is_some())?;
             if dock.popup_open() {
                 dock.hide_caption();
@@ -3223,6 +4114,37 @@ pub fn run(options: &Options) -> Result<String> {
             };
             dirty |= caption_changed;
             dirty |= dock.poll_music(now, &media, caption_changed);
+            if let Some(receiver) = &dock.pin_prune {
+                match receiver.try_recv() {
+                    Ok(missing) => {
+                        dock.pin_prune = None;
+                        if !missing.is_empty() && dock.editable {
+                            dock.settings.refresh();
+                            let before = dock.settings.pins.len();
+                            let kept: Vec<_> = dock
+                                .settings
+                                .pins
+                                .iter()
+                                .filter(|pin| {
+                                    !missing
+                                        .iter()
+                                        .any(|id| id.eq_ignore_ascii_case(&pin.id))
+                                })
+                                .cloned()
+                                .collect();
+                            if kept.len() != before && dock.settings.save_pins(kept).is_ok() {
+                                dock.refresh(&media, None)?;
+                                dock.sync_main();
+                                dirty = true;
+                            }
+                        }
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        dock.pin_prune = None;
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+            }
             if dock.drag.is_none() && dock.menu.is_none() {
                 let changed = dock.poll_window_scan(&media)?;
                 if changed {
@@ -3234,7 +4156,7 @@ pub fn run(options: &Options) -> Result<String> {
                     next_model = now + Duration::from_secs(1);
                 }
             }
-            let wave_changed = if now.duration_since(last_wave) >= Duration::from_millis(33) {
+            let wave_changed = if now.duration_since(last_wave) >= Duration::from_millis(16) {
                 last_wave = now;
                 dock.update_wave(&media)
             } else {
@@ -3418,13 +4340,17 @@ pub fn run(options: &Options) -> Result<String> {
             .filter(|panel| message.hwnd == panel.hwnd())
         {
             if message.message == WM_LBUTTONDOWN {
-                panel.feedback(mouse_point(&message), true)?;
+                panel.down(mouse_point(&message))?;
+            } else if message.message == WM_MOUSEMOVE {
+                panel.drag(mouse_point(&message))?;
             } else if message.message == WM_LBUTTONUP {
                 if panel.click(mouse_point(&message))?.is_some() {
                     dock.open_status(StatusKind::Notices)?;
                 }
             } else if message.message == WM_MOUSEWHEEL {
                 panel.scroll(((message.wParam.0 >> 16) as i16 / 120) as i32)?;
+            } else if message.message == WM_CAPTURECHANGED {
+                panel.cancel_drag()?;
             }
         } else if message.hwnd == dock.preview.window.0 && message.message == WM_PAINT {
             dock.preview.redraw();
@@ -3437,14 +4363,27 @@ pub fn run(options: &Options) -> Result<String> {
             continue;
         } else if message.hwnd == dock.surface.0 && message.message == WM_LBUTTONDOWN {
             let point = mouse_point(&message);
-            let slot = dock.pointer(point).0;
-            dock.control_hover = dock.control_at(point);
-            dock.start_mouse_down = slot == Some(0) && shell::start_foreground();
-            dock.pressed = slot
-                .map(Press::Tile)
-                .or_else(|| dock.control_hover.map(Press::Control));
-            dock.drag_begin(point);
-            dock.paint(&media)?;
+            if dock.menu.is_some() || dock.submenu.is_some() {
+                dock.dismiss_menu();
+                dock.suppress_left_click = true;
+                dock.paint(&media)?;
+            } else if (dock.quick.is_some() || dock.status_popup.is_some())
+                && dock.control_at(point).is_none()
+            {
+                dock.dismiss_quick();
+                dock.dismiss_status();
+                dock.suppress_left_click = true;
+                dock.paint(&media)?;
+            } else {
+                let slot = dock.pointer(point).0;
+                dock.control_hover = dock.control_at(point);
+                dock.start_mouse_down = slot == Some(0) && shell::start_foreground();
+                dock.pressed = slot
+                    .map(Press::Tile)
+                    .or_else(|| dock.control_hover.map(Press::Control));
+                dock.drag_begin(point);
+                dock.paint(&media)?;
+            }
         } else if message.hwnd == dock.surface.0
             && message.message == WM_MOUSEMOVE
             && dock.drag_move(mouse_point(&message))
@@ -3456,17 +4395,18 @@ pub fn run(options: &Options) -> Result<String> {
             dock.paint(&media)?;
         } else if message.message == WM_LBUTTONUP {
             dock.pressed = None;
-            if dock.drag_end() {
+            if std::mem::take(&mut dock.suppress_left_click) {
+                dock.paint(&media)?;
+            } else if dock.drag_end() {
                 dock.refresh(&media, None)?;
                 dock.paint(&media)?;
             } else {
                 let point = mouse_point(&message);
                 let handled = message.hwnd == dock.surface.0 && dock.status_click(point)?;
                 if !handled {
-                    dock.menu = None;
-                    dock.submenu = None;
-                    dock.quick = None;
-                    dock.status_popup = None;
+                    dock.dismiss_menu();
+                    dock.dismiss_quick();
+                    dock.dismiss_status();
                     dock.click(message.hwnd, point, &media)?;
                 }
                 dock.paint(&media)?;
@@ -3476,11 +4416,10 @@ pub fn run(options: &Options) -> Result<String> {
                 let _ = unsafe { ReleaseCapture() };
                 dock.paint(&media)?;
             }
-            dock.preview.hide();
-            dock.menu = None;
-            dock.submenu = None;
-            dock.quick = None;
-            dock.status_popup = None;
+            dock.preview.begin_hide();
+            dock.dismiss_menu();
+            dock.dismiss_quick();
+            dock.dismiss_status();
         } else if message.hwnd == dock.surface.0
             && message.message == WM_CAPTURECHANGED
             && dock.drag.take().is_some()

@@ -1,4 +1,4 @@
-use crate::spectrum::{RATE, Spectrum};
+use crate::spectrum::{BANDS, RATE, Spectrum};
 use std::{
     sync::{
         Arc, Mutex,
@@ -13,7 +13,7 @@ struct CaptureState {
     stop: AtomicBool,
     packets: AtomicU64,
     voiced_frames: AtomicU64,
-    bands: Mutex<[f32; 3]>,
+    bands: Mutex<[f32; BANDS]>,
     error: Mutex<Option<i32>>,
 }
 
@@ -41,8 +41,14 @@ impl Audio {
         }
     }
 
-    pub fn bands(&self) -> [f32; 3] {
+    pub fn spectrum(&self) -> [f32; BANDS] {
         *self.state.bands.lock().unwrap()
+    }
+
+    pub fn bands(&self) -> [f32; 3] {
+        let s = self.spectrum();
+        let rms = |slice: &[f32]| (slice.iter().map(|n| n * n).sum::<f32>() / slice.len() as f32).sqrt();
+        [rms(&s[0..4]), rms(&s[4..10]), rms(&s[10..BANDS])]
     }
 
     pub fn status(&self) -> (u64, u64, Option<i32>) {
@@ -95,7 +101,7 @@ fn capture(player: u32, state: &CaptureState) -> Result<(), WasapiError> {
             match ready.wait_for_event(250) {
                 Ok(()) => (),
                 Err(WasapiError::EventTimeout) => {
-                    *state.bands.lock().unwrap() = [0.; 3];
+                    *state.bands.lock().unwrap() = [0.; BANDS];
                     continue;
                 }
                 Err(error) => return Err(error),

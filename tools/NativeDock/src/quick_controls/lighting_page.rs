@@ -54,6 +54,7 @@ pub enum Hit {
     Adjust(Control),
     Preset(u32),
     Temperature(u32),
+    Brightness(u32),
     Scene(u32),
     Hex,
     Refresh,
@@ -70,6 +71,9 @@ pub enum Hit {
     Field(usize),
     Effect(u8),
     White(bool),
+    PickEditorColor(u32),
+    PickEditorTemp(u32),
+    CaptureCurrent,
     SaveRecipe,
     TryRecipe,
     CloseEditor,
@@ -161,6 +165,50 @@ impl Editor {
     }
     pub fn white(&mut self, white: bool) {
         self.recipe.white = white && self.recipe.effect < 2;
+    }
+
+    pub fn pick_color(&mut self, color: u32) {
+        self.recipe.white = false;
+        let hex = format!("#{:06X}", color & 0xFFFFFF);
+        let text = if matches!(self.recipe.effect, 2 | 3) {
+            let current = String::from_utf16_lossy(&self.values[1]);
+            let mut list: Vec<String> = current
+                .split([',', '，'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            if list.len() >= 5 {
+                list.remove(0);
+            }
+            if !list.last().is_some_and(|last| last.eq_ignore_ascii_case(&hex)) {
+                list.push(hex);
+            }
+            list.join(", ")
+        } else {
+            hex
+        };
+        self.values[1] = text.encode_utf16().collect();
+    }
+
+    pub fn pick_temp(&mut self, temp: u32) {
+        self.recipe.white = true;
+        self.values[2] = temp.to_string().encode_utf16().collect();
+    }
+
+    pub fn capture_from(&mut self, snapshot: &Snapshot) {
+        if let Some(bri) = snapshot.number("brightness") {
+            self.values[3] = bri.clamp(1, 100).to_string().encode_utf16().collect();
+        }
+        let is_white = snapshot.number("current-color-mode") == Some(2) && self.recipe.effect < 2;
+        if is_white {
+            self.recipe.white = true;
+            if let Some(temp) = snapshot.number("color-temperature") {
+                self.values[2] = temp.to_string().encode_utf16().collect();
+            }
+        } else if let Some(color) = snapshot.number("color") {
+            self.pick_color(color);
+        }
     }
 
     pub fn enter(&mut self, code: u16) {
@@ -357,7 +405,7 @@ impl State {
         if self.snapshot.is_none() {
             return 169.;
         }
-        self.brightness_y() + 89.
+        self.brightness_y() + 62.
     }
 
     fn choice_count(&self) -> usize {
@@ -382,7 +430,7 @@ impl State {
                 .as_ref()
                 .map_or(0, |store| store.entries().len());
             let next =
-                (self.offset as i32 - clicks * 2).clamp(0, count.saturating_sub(6) as i32) as usize;
+                (self.offset as i32 - clicks * 2).clamp(0, count.saturating_sub(8) as i32) as usize;
             let changed = next != self.offset;
             self.offset = next;
             return changed;
@@ -391,20 +439,15 @@ impl State {
             return false;
         }
         let next = (self.offset as i32 - clicks * 2)
-            .clamp(0, self.choice_count().saturating_sub(10) as i32) as usize;
+            .clamp(0, self.choice_count().saturating_sub(12) as i32) as usize;
         let changed = next != self.offset;
         self.offset = next;
         changed
     }
 
     fn brightness_y(&self) -> f32 {
-        match self.tab {
-            Tab::Color => 400.,
-            Tab::White => 266.,
-            Tab::Scene => 163. + self.choice_count().min(10).div_ceil(2) as f32 * 32.,
-            Tab::Recipes if self.editor.is_some() => 453.,
-            Tab::Recipes => 379.,
-        }
+        // Keep identical panel height across all 4 tabs and the recipe editor so nothing jumps!
+        398.
     }
 
     fn number(&self, name: &str) -> Option<u32> {
@@ -467,11 +510,13 @@ impl State {
         &self,
         p: &Popup,
         fonts: &[IDWriteTextFormat; 3],
+        center: &IDWriteTextFormat,
         areas: &mut Vec<ClickArea>,
         hover: Option<PanelHit>,
         busy: bool,
         requested_power: Option<bool>,
         input: Option<&[u8]>,
+        message: Option<&str>,
     ) -> Result<()> {
         let [primary, secondary, body] = fonts;
         let text = p.ink();
@@ -536,18 +581,19 @@ impl State {
             return Ok(());
         };
         let name = &snapshot.device.name;
-        let estimate = name
-            .chars()
-            .map(|ch| if ch.is_ascii() { 7. } else { 13. })
-            .sum::<f32>();
-        let name_left = (143. - estimate / 2.).max(L);
-        p.text(name, [name_left, 54., R - 55., 80.], text, primary);
+        p.text(name, [L, 54., R - 102., 80.], text, primary);
         if self.devices.len() > 1 {
-            p.text("⌄", [R - 72., 54., R - 55., 80.], muted, body);
-            light_area(areas, [L, 50., R - 50., 81.], Hit::Picker);
+            let pick = [R - 102., 56., R - 48., 78.];
+            let card_bg = if p.light { [0, 0, 0, 12] } else { [255, 255, 255, 16] };
+            p.tile(pick, 7., card_bg);
+            button(p, pick, hover == Some(PanelHit::Light(Hit::Picker)));
+            p.text("切换 ⌄", pick, muted, center);
+            light_area(areas, pick, Hit::Picker);
         }
         let power = requested_power.or_else(|| self.summary().1);
-        let status = if requested_power.is_some() {
+        let status = if let Some(msg) = message {
+            msg.to_string()
+        } else if requested_power.is_some() {
             "正在切换…".into()
         } else if self.online {
             format!(
@@ -583,8 +629,9 @@ impl State {
             light_area(areas, [R - 98., 82., R - 24., 107.], Hit::Login);
         }
         let active = self.online && !busy;
-        let tab_width = (R - L - 8.) / 4.;
         let tabs = [L, 110., R, 146.];
+        let tab_gap = 3.0f32;
+        let tab_width = (R - L - 6. - tab_gap * 3.) / 4.;
         p.tile(
             tabs,
             9.,
@@ -612,8 +659,8 @@ impl State {
         .into_iter()
         .enumerate()
         {
-            let x = L + 4. + tab_width * index as f32;
-            let bounds = [x, 113., x + tab_width - 2., 142.];
+            let x = L + 3. + (tab_width + tab_gap) * index as f32;
+            let bounds = [x, 113., x + tab_width, 143.];
             let action = Hit::Tab(tab);
             button(
                 p,
@@ -622,9 +669,9 @@ impl State {
             );
             p.text(
                 label,
-                [x + 22., 113., bounds[2], 142.],
+                bounds,
                 if self.tab == tab { text } else { muted },
-                body,
+                center,
             );
             light_area(areas, bounds, action);
         }
@@ -683,7 +730,7 @@ impl State {
                         light_area(areas, COLOR_BOUNDS, Hit::Adjust(Control::Color));
                         light_area(
                             areas,
-                            [TRACK_LEFT, 293., TRACK_RIGHT, 319.],
+                            [L, 293., R, 319.],
                             Hit::Adjust(Control::Hue),
                         );
                         light_area(areas, hex_bounds, Hit::Hex);
@@ -693,16 +740,26 @@ impl State {
             Tab::White => {
                 if let Some(prop) = snapshot.writable("color-temperature") {
                     let value = self.number("color-temperature").unwrap_or(prop.minimum);
-                    p.text("色温", [L, 157., R, 180.], text, body);
+                    let card_bg = if p.light {
+                        [0, 0, 0, 10]
+                    } else {
+                        [255, 255, 255, 13]
+                    };
+                    let selected_bg = if p.light {
+                        [0, 0, 0, 24]
+                    } else {
+                        [255, 255, 255, 30]
+                    };
+                    p.text("色温", [L, 158., R, 180.], text, body);
                     p.text(
                         &format!("{value} K"),
-                        [R - 52., 157., R, 180.],
+                        [R - 52., 158., R, 180.],
                         muted,
                         secondary,
                     );
                     gradient(
                         p,
-                        [TRACK_LEFT, 188., TRACK_RIGHT, 194.],
+                        [TRACK_LEFT, 189., TRACK_RIGHT, 195.],
                         &[
                             (0., [255, 178, 88, 255]),
                             (0.5, [255, 240, 213, 255]),
@@ -711,27 +768,57 @@ impl State {
                         false,
                         3.,
                     )?;
-                    knob(p, 191., progress(value, prop.minimum, prop.maximum));
-                    p.text("暖", [L, 198., L + 20., 216.], muted, secondary);
-                    p.text("冷", [R - 15., 198., R, 216.], muted, secondary);
+                    knob(p, 192., progress(value, prop.minimum, prop.maximum));
+                    p.text("暖", [L, 200., L + 20., 216.], muted, secondary);
+                    p.text("冷", [R - 15., 200., R, 216.], muted, secondary);
                     if active {
                         light_area(
                             areas,
-                            [TRACK_LEFT, 179., TRACK_RIGHT, 200.],
+                            [L, 180., R, 202.],
                             Hit::Adjust(Control::Temperature),
                         );
                     }
-                    let width = (R - L) / 3.;
-                    for (i, (label, value)) in [("暖光", 2700), ("自然", 4000), ("冷白", 6500)]
-                        .into_iter()
-                        .enumerate()
-                    {
-                        let x = L + width * i as f32;
-                        let bounds = [x, 220., x + width - 3., 248.];
-                        let action = Hit::Temperature(value);
+                    let presets = [
+                        ("烛光", 2000u32, [255, 166, 78, 255]),
+                        ("暖黄", 2700, [255, 201, 128, 255]),
+                        ("柔和", 3300, [255, 224, 174, 255]),
+                        ("自然", 4000, [255, 242, 219, 255]),
+                        ("专注", 5000, [236, 244, 255, 255]),
+                        ("冷白", 6500, [198, 224, 255, 255]),
+                    ];
+                    let col_w = (R - L - 12.) / 3.;
+                    for (i, (label, temp, dot)) in presets.into_iter().enumerate() {
+                        let x = L + (col_w + 6.) * (i % 3) as f32;
+                        let y = 226. + (i / 3) as f32 * 48.;
+                        let bounds = [x, y, x + col_w, y + 42.];
+                        let action = Hit::Temperature(temp);
+                        let is_selected = value.abs_diff(temp) <= 200;
+                        p.tile(bounds, 8., if is_selected { selected_bg } else { card_bg });
                         button(p, bounds, hover == Some(PanelHit::Light(action)));
-                        p.text(label, [x + 22., 220., bounds[2], 248.], text, body);
-                        if active && (prop.minimum..=prop.maximum).contains(&value) {
+                        p.tile([x + 10., y + 10., x + 18., y + 18.], 4., dot);
+                        p.text(label, [x + 23., y + 4., bounds[2] - 4., y + 23.], text, body);
+                        p.text(
+                            &format!("{temp}K"),
+                            [x + 10., y + 22., bounds[2] - 4., y + 38.],
+                            muted,
+                            secondary,
+                        );
+                        if active && (prop.minimum..=prop.maximum).contains(&temp) {
+                            light_area(areas, bounds, action);
+                        }
+                    }
+                    p.text("快捷亮度", [L, 326., R, 344.], muted, secondary);
+                    let cur_bri = self.number("brightness").unwrap_or(0);
+                    let b_w = (R - L - 18.) / 4.;
+                    for (i, bri) in [20u32, 45, 75, 100].into_iter().enumerate() {
+                        let x = L + (b_w + 6.) * i as f32;
+                        let bounds = [x, 348., x + b_w, 378.];
+                        let action = Hit::Brightness(bri);
+                        let is_selected = cur_bri.abs_diff(bri) <= 4;
+                        p.tile(bounds, 8., if is_selected { selected_bg } else { card_bg });
+                        button(p, bounds, hover == Some(PanelHit::Light(action)));
+                        p.text(&format!("{bri}%"), bounds, text, center);
+                        if active && snapshot.writable("brightness").is_some() {
                             light_area(areas, bounds, action);
                         }
                     }
@@ -739,30 +826,61 @@ impl State {
             }
             Tab::Scene => {
                 if let Some(prop) = snapshot.writable("mode") {
-                    for (i, scene) in prop.choices.iter().skip(self.offset).take(10).enumerate() {
-                        let width = (R - L) / 2.;
+                    let card_bg = if p.light {
+                        [0, 0, 0, 10]
+                    } else {
+                        [255, 255, 255, 13]
+                    };
+                    let selected_bg = if p.light {
+                        [0, 0, 0, 24]
+                    } else {
+                        [255, 255, 255, 30]
+                    };
+                    let total = prop.choices.len();
+                    let visible = 12usize;
+                    let width = (R - L - 6.) / 2.;
+                    for (i, scene) in prop
+                        .choices
+                        .iter()
+                        .skip(self.offset)
+                        .take(visible)
+                        .enumerate()
+                    {
                         let x = L + width * (i % 2) as f32;
-                        let y = 158. + (i / 2) as f32 * 32.;
-                        let bounds = [x, y, x + width - 4., y + 28.];
+                        let y = 158. + (i / 2) as f32 * 36.;
+                        let bounds = [x, y, x + width - 4., y + 31.];
                         let action = Hit::Scene(scene.value);
-                        button(
-                            p,
-                            bounds,
-                            hover == Some(PanelHit::Light(action))
-                                || snapshot.number("mode") == Some(scene.value),
-                        );
-                        p.text(&scene.name, [x + 10., y, bounds[2], bounds[3]], text, body);
+                        let is_selected = snapshot.number("mode") == Some(scene.value);
+                        p.tile(bounds, 8., if is_selected { selected_bg } else { card_bg });
+                        button(p, bounds, hover == Some(PanelHit::Light(action)));
+                        p.text(&scene.name, [x + 11., y, bounds[2], bounds[3]], text, body);
                         if active {
                             light_area(areas, bounds, action);
                         }
                     }
+                    if total > visible {
+                        let track_top = 160.;
+                        let track_h = 208.;
+                        let thumb_h = (track_h * visible as f32 / total as f32).max(24.);
+                        let max_off = (total - visible).max(1) as f32;
+                        let thumb_y =
+                            track_top + (track_h - thumb_h) * (self.offset as f32 / max_off);
+                        let shade = if p.light { 0 } else { 255 };
+                        p.tile(
+                            [R - 2.5, thumb_y, R + 0.5, thumb_y + thumb_h],
+                            1.5,
+                            [shade, shade, shade, 58],
+                        );
+                    }
                 }
             }
             Tab::Recipes => {
-                self.paint_recipes(p, fonts, areas, hover, active);
+                self.paint_recipes(p, fonts, center, areas, hover, active);
             }
         }
-        if let Some(prop) = snapshot.writable("brightness") {
+        if !(self.tab == Tab::Recipes && self.editor.is_some())
+            && let Some(prop) = snapshot.writable("brightness")
+        {
             let value = self.number("brightness").unwrap_or(prop.minimum);
             let y = self.brightness_y();
             p.text("亮度", [L, y, R, y + 20.], text, body);
@@ -782,18 +900,10 @@ impl State {
             if active {
                 light_area(
                     areas,
-                    [TRACK_LEFT, y + 24., TRACK_RIGHT, y + 48.],
+                    [L, y + 24., R, y + 48.],
                     Hit::Adjust(Control::Brightness),
                 );
             }
-        }
-        if self.online && !busy {
-            p.text(
-                "已连接 · 实时同步",
-                [L, p.height - 32., R, p.height - 13.],
-                muted,
-                secondary,
-            );
         }
         Ok(())
     }
@@ -802,6 +912,7 @@ impl State {
         &self,
         p: &Popup,
         fonts: &[IDWriteTextFormat; 3],
+        center: &IDWriteTextFormat,
         areas: &mut Vec<ClickArea>,
         hover: Option<PanelHit>,
         active: bool,
@@ -812,137 +923,320 @@ impl State {
         let draw_button =
             |areas: &mut Vec<ClickArea>, rect: [f32; 4], label: &str, hit: Hit, enabled: bool| {
                 button(p, rect, hover == Some(PanelHit::Light(hit)));
-                p.text(
-                    label,
-                    [rect[0] + 7., rect[1], rect[2], rect[3]],
-                    if enabled { text } else { muted },
-                    body,
-                );
+                p.text(label, rect, if enabled { text } else { muted }, center);
                 if enabled {
                     light_area(areas, rect, hit);
                 }
             };
         if let Some(editor) = &self.editor {
+            let card_bg = if p.light {
+                [0, 0, 0, 10]
+            } else {
+                [255, 255, 255, 14]
+            };
+            let active_bg = if p.light {
+                [0, 0, 0, 26]
+            } else {
+                [255, 255, 255, 34]
+            };
+            let border_idle = if p.light {
+                [0, 0, 0, 22]
+            } else {
+                [255, 255, 255, 24]
+            };
+            let border_focus = [74, 158, 255, 175];
+            let pill_btn = |areas: &mut Vec<ClickArea>,
+                            rect: [f32; 4],
+                            label: &str,
+                            hit: Hit,
+                            selected: bool,
+                            enabled: bool| {
+                p.tile(rect, 7., if selected { active_bg } else { card_bg });
+                if selected {
+                    p.stroke(rect, 7., border_idle);
+                }
+                button(p, rect, enabled && hover == Some(PanelHit::Light(hit)));
+                p.text(label, rect, if enabled { text } else { muted }, center);
+                if enabled {
+                    light_area(areas, rect, hit);
+                }
+            };
+            let input_box = |areas: &mut Vec<ClickArea>,
+                             id: usize,
+                             rect: [f32; 4],
+                             placeholder: &str| {
+                let focused = editor.field == Some(id);
+                p.tile(
+                    rect,
+                    7.,
+                    if focused {
+                        [74, 158, 255, 24]
+                    } else {
+                        card_bg
+                    },
+                );
+                p.stroke(rect, 7., if focused { border_focus } else { border_idle });
+                let val = String::from_utf16_lossy(&editor.values[id]);
+                let empty = val.trim().is_empty();
+                p.text(
+                    if empty { placeholder } else { &val },
+                    [rect[0] + 10., rect[1], rect[2] - 8., rect[3]],
+                    if empty { muted } else { text },
+                    body,
+                );
+                light_area(areas, rect, Hit::Field(id));
+            };
+
+            // Header + one-click capture from live lamp
             p.text(
                 if editor.row.is_some() {
                     "编辑灯光预设"
                 } else {
                     "新建灯光预设"
                 },
-                [L, 117., R, 140.],
+                [L, 154., R - 96., 180.],
                 text,
                 primary,
             );
-            for (i, name) in ["静态", "呼吸", "渐变", "循环"].into_iter().enumerate() {
-                let x = L + i as f32 * 61.;
-                let rect = [x, 181., x + 58., 203.];
-                if editor.recipe.effect == i as u8 {
-                    p.tile(rect, 6., p.hover());
-                }
-                draw_button(areas, rect, name, Hit::Effect(i as u8), true);
-            }
-            for (i, name) in ["彩光", "白光"].into_iter().enumerate() {
-                let x = L + i as f32 * 67.;
-                let white = i != 0;
-                let rect = [x, 208., x + 64., 230.];
-                if editor.recipe.white == white {
-                    p.tile(rect, 6., p.hover());
-                }
-                draw_button(
+            pill_btn(
+                areas,
+                [R - 92., 154., R, 180.],
+                "采自当前灯",
+                Hit::CaptureCurrent,
+                false,
+                active,
+            );
+
+            // Preset name
+            p.text("预设名称", [L, 183., R, 196.], muted, small);
+            input_box(areas, 0, [L, 198., R, 222.], "输入名称，如：深夜专注");
+
+            // 6 lighting effects in a uniform 3x2 grid (height = 24, gap = 6)
+            let effects = ["静态", "呼吸", "渐变", "循环", "烛火", "雷雨"];
+            let eff_w = (R - L - 12.) / 3.;
+            for (i, name) in effects.into_iter().enumerate() {
+                let ex = L + (eff_w + 6.) * (i % 3) as f32;
+                let ey = 230. + (i / 3) as f32 * 28.;
+                pill_btn(
                     areas,
-                    rect,
+                    [ex, ey, ex + eff_w, ey + 24.],
+                    name,
+                    Hit::Effect(i as u8),
+                    editor.recipe.effect == i as u8,
+                    true,
+                );
+            }
+
+            // Color / White mode toggle (uniform 62x24 pills) + live color preview dots flush right
+            for (i, name) in ["彩光", "白光"].into_iter().enumerate() {
+                let mx = L + i as f32 * 68.;
+                let white = i != 0;
+                pill_btn(
+                    areas,
+                    [mx, 290., mx + 62., 314.],
                     name,
                     Hit::White(white),
+                    editor.recipe.white == white,
                     !white || editor.recipe.effect < 2,
                 );
             }
-            let fields = [
-                (0, "预设名称", [L, 141., R, 176.]),
-                (
-                    if editor.recipe.white { 2 } else { 1 },
-                    if editor.recipe.white {
-                        "色温（K）"
+            if !editor.recipe.white {
+                let hex_str = String::from_utf16_lossy(&editor.values[1]);
+                let preview_colors: Vec<u32> = hex_str
+                    .split([',', '，'])
+                    .filter_map(|s| u32::from_str_radix(s.trim().trim_start_matches('#'), 16).ok())
+                    .take(5)
+                    .collect();
+                for (i, hex) in preview_colors.into_iter().enumerate() {
+                    let cx = R - 6. - i as f32 * 16.;
+                    p.tile([cx - 6., 296., cx + 6., 308.], 6., rgba(hex));
+                }
+            }
+
+            // Visual quick-pick palette aligned flush to [L, R]
+            if editor.recipe.white {
+                let temps = [2200u32, 2700, 4000, 6500];
+                let tw = (R - L - 18.) / 4.;
+                let cur_t: u32 = String::from_utf16_lossy(&editor.values[2])
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+                for (i, temp) in temps.into_iter().enumerate() {
+                    let tx = L + (tw + 6.) * i as f32;
+                    pill_btn(
+                        areas,
+                        [tx, 320., tx + tw, 344.],
+                        &format!("{temp}K"),
+                        Hit::PickEditorTemp(temp),
+                        cur_t.abs_diff(temp) <= 150,
+                        true,
+                    );
+                }
+                input_box(areas, 2, [L, 350., R, 374.], "色温（K），如 2700");
+            } else {
+                const QUICK_COLORS: [u32; 8] = [
+                    0xFF726F, 0xFFB566, 0xFFE8A3, 0x9CE4BB, 0x7BA5FF, 0xB196EE, 0xF2A3D6, 0xFFFFFF,
+                ];
+                let dot_r = 7.5f32;
+                let step = (R - L - dot_r * 2.) / 7.;
+                for (i, col) in QUICK_COLORS.into_iter().enumerate() {
+                    let cx = L + dot_r + step * i as f32;
+                    let cy = 332.;
+                    let hit = Hit::PickEditorColor(col);
+                    let bounds = [cx - 11., cy - 11., cx + 11., cy + 11.];
+                    button(p, bounds, hover == Some(PanelHit::Light(hit)));
+                    p.tile(
+                        [cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
+                        dot_r,
+                        rgba(col),
+                    );
+                    light_area(areas, bounds, hit);
+                }
+                input_box(
+                    areas,
+                    1,
+                    [L, 350., R, 374.],
+                    if matches!(editor.recipe.effect, 2 | 3) {
+                        "点上方圆点追加多色，或输入 HEX"
                     } else {
-                        "颜色（HEX，用逗号分隔）"
+                        "点上方圆点选色，或输入 #FFB566"
                     },
-                    [L, 234., R, 269.],
-                ),
-                (3, "亮度（%）", [L, 276., 151., 311.]),
-                (4, "一轮时长（秒）", [168., 276., R, 311.]),
-                (5, "呼吸最低亮度（%）", [L, 317., 151., 352.]),
-            ];
-            for (id, name, rect) in fields {
-                if id == 4 && editor.recipe.effect == 0 || id == 5 && editor.recipe.effect != 1 {
+                );
+            }
+
+            // Parameter row: Brightness | Period (if dynamic) | Min brightness (if breathing)
+            let show_period = editor.recipe.effect != 0;
+            let show_min = editor.recipe.effect == 1;
+            let cols = 1 + usize::from(show_period) + usize::from(show_min);
+            let fw = (R - L - (cols - 1) as f32 * 8.) / cols as f32;
+            let mut slot = 0usize;
+            for (id, label, show) in [
+                (3, "亮度 (%)", true),
+                (4, "周期 (秒)", show_period),
+                (5, "最低亮 (%)", show_min),
+            ] {
+                if !show {
                     continue;
                 }
-                p.text(
-                    name,
-                    [rect[0], rect[1], rect[2], rect[1] + 14.],
-                    muted,
-                    small,
-                );
-                let field = [rect[0], rect[1] + 15., rect[2], rect[3]];
-                p.tile(
-                    field,
-                    5.,
-                    if editor.field == Some(id) {
-                        [112, 154, 214, 54]
-                    } else {
-                        [127, 127, 137, 30]
-                    },
-                );
-                p.text(
-                    &String::from_utf16_lossy(&editor.values[id]),
-                    [field[0] + 6., field[1], field[2] - 4., field[3]],
-                    text,
-                    body,
-                );
-                light_area(areas, field, Hit::Field(id));
+                let fx = L + (fw + 8.) * slot as f32;
+                p.text(label, [fx, 379., fx + fw, 391.], muted, small);
+                input_box(areas, id, [fx, 393., fx + fw, 416.], "");
+                slot += 1;
             }
-            draw_button(
+
+            // Bottom action bar: uniform 72x28 centered buttons (返回 | 试用 | 保存)
+            let btn_w = 72.0f32;
+            let btn_y1 = 423.0f32;
+            let btn_y2 = 450.0f32;
+            pill_btn(
                 areas,
-                [L, 370., L + 67., 399.],
+                [L, btn_y1, L + btn_w, btn_y2],
                 "返回",
                 Hit::CloseEditor,
+                false,
                 true,
             );
-            draw_button(
+            pill_btn(
                 areas,
-                [R - 117., 370., R - 60., 399.],
+                [R - btn_w * 2. - 8., btn_y1, R - btn_w - 8., btn_y2],
                 "试用",
                 Hit::TryRecipe,
+                false,
                 active,
             );
-            draw_button(
-                areas,
-                [R - 54., 370., R, 399.],
-                "保存",
-                Hit::SaveRecipe,
-                true,
+            let save_rect = [R - btn_w, btn_y1, R, btn_y2];
+            let save_hover = hover == Some(PanelHit::Light(Hit::SaveRecipe));
+            p.tile(
+                save_rect,
+                7.,
+                if save_hover {
+                    [16, 185, 129, 225]
+                } else {
+                    [16, 185, 129, 185]
+                },
             );
+            p.text("保存", save_rect, [255, 255, 255, 255], center);
+            light_area(areas, save_rect, Hit::SaveRecipe);
         } else if let Some(store) = &self.recipes {
-            p.text("我的灯光", [L, 120., R, 150.], muted, small);
+            let total = store.entries().len();
+            p.text("我的灯光", [L, 155., L + 64., 181.], muted, small);
             draw_button(
                 areas,
-                [R - 47., 122., R, 149.],
+                [R - 47., 155., R, 181.],
                 "新建",
                 Hit::NewRecipe,
                 true,
             );
-            for (index, recipe) in store.entries().iter().enumerate().skip(self.offset).take(6) {
+            let mut action_right = R - 53.;
+            if recipes::active().is_some() {
+                draw_button(
+                    areas,
+                    [action_right - 72., 155., action_right, 181.],
+                    "停止灯效",
+                    Hit::StopRecipe,
+                    true,
+                );
+                action_right -= 78.;
+            }
+            if store.can_undo() {
+                draw_button(
+                    areas,
+                    [action_right - 72., 155., action_right, 181.],
+                    "撤销移除",
+                    Hit::UndoRecipe,
+                    true,
+                );
+            }
+            let visible = 8usize;
+            let card_bg = if p.light {
+                [0, 0, 0, 10]
+            } else {
+                [255, 255, 255, 13]
+            };
+            let selected_bg = if p.light {
+                [0, 0, 0, 24]
+            } else {
+                [255, 255, 255, 30]
+            };
+            let active_recipe = recipes::active();
+            for (index, recipe) in store
+                .entries()
+                .iter()
+                .enumerate()
+                .skip(self.offset)
+                .take(visible)
+            {
                 let visible_index = index - self.offset;
-                let width = (R - L) / 2.;
+                let width = (R - L - 6.) / 2.;
                 let x = L + width * (visible_index % 2) as f32;
-                let y = 153. + (visible_index / 2) as f32 * 48.;
-                let rect = [x, y, x + width - 4., y + 45.];
+                let y = 188. + (visible_index / 2) as f32 * 48.;
+                let rect = [x, y, x + width - 4., y + 43.];
                 let action = Hit::RunRecipe(index);
+                let is_running = active_recipe.as_deref() == Some(recipe.name.as_str());
+                p.tile(rect, 8., if is_running { selected_bg } else { card_bg });
                 button(p, rect, hover == Some(PanelHit::Light(action)));
+                let dot_color = if recipe.white {
+                    if recipe.temperature <= 2800 {
+                        [255, 198, 122, 255]
+                    } else if recipe.temperature <= 4200 {
+                        [255, 240, 212, 255]
+                    } else {
+                        [204, 228, 255, 255]
+                    }
+                } else {
+                    recipe
+                        .colors
+                        .first()
+                        .and_then(|hex| u32::from_str_radix(hex.trim().trim_start_matches('#'), 16).ok())
+                        .map_or([255, 181, 102, 255], rgba)
+                };
+                p.tile([x + 9., y + 8., x + 16., y + 15.], 3.5, dot_color);
                 let custom = recipes::Store::custom(index);
                 let right = if custom { rect[2] - 20. } else { rect[2] };
-                p.text(&recipe.name, [x + 7., y + 1., right, y + 21.], text, body);
+                p.text(&recipe.name, [x + 21., y + 2., right, y + 21.], text, body);
                 p.text(
                     &recipe.summary(),
-                    [x + 7., y + 20., right, y + 40.],
+                    [x + 9., y + 21., right, y + 40.],
                     muted,
                     small,
                 );
@@ -966,23 +1260,14 @@ impl State {
                     );
                 }
             }
-            if store.can_undo() {
-                draw_button(
-                    areas,
-                    [L, 305., L + 82., 333.],
-                    "撤销移除",
-                    Hit::UndoRecipe,
-                    true,
-                );
-            }
-            if recipes::active().is_some() {
-                draw_button(
-                    areas,
-                    [R - 82., 305., R, 333.],
-                    "停止灯效",
-                    Hit::StopRecipe,
-                    true,
-                );
+            if total > visible {
+                let track_top = 188.;
+                let track_h = 178.;
+                let thumb_h = (track_h * visible as f32 / total as f32).max(24.);
+                let max_off = (total - visible).max(1) as f32;
+                let thumb_y = track_top + (track_h - thumb_h) * (self.offset as f32 / max_off);
+                let shade = if p.light { 0 } else { 255 };
+                p.tile([R - 2.5, thumb_y, R + 0.5, thumb_y + thumb_h], 1.5, [shade, shade, shade, 58]);
             }
         }
     }

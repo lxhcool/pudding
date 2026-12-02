@@ -5,7 +5,8 @@ Windows 桌面 Dock 和快速设置工具。
 ## 使用
 
 - 在主界面的 Dock 页面启用或关闭 Dock，调整外观和固定应用。
-- 右键 Dock 空白处可隐藏或恢复 Windows 任务栏。也可在 Dock 页面切换，或按 `Ctrl + Alt + Shift + F10` 恢复。Dock 页面还可启用登录启动。
+- 右键 Dock 空白处可切换「自动隐藏 Dock」、隐藏或恢复 Windows 任务栏。也可在 Dock 页面切换，或按 `Ctrl + Alt + Shift + F10` 恢复。Dock 页面还可启用登录启动。
+- 悬停多窗口应用图标弹出预览时，卡片标题栏右侧提供快捷关闭按钮（`×`）；音乐条除网易云音乐外，也支持 Windows SMTC 通用媒体控制回退。
 - 在 Dock 右侧打开输入法和快速设置。用快速设置中的「编辑」选择显示的模块。
 - 点击时钟打开日历。点击铃铛或日历中的「通知」查看 Pudding 通知面板。可单条清除，也可从面板打开 Windows 通知中心处理回复等操作。铃铛可在 Dock 设置里隐藏。
 - Wallpaper Engine 运行时会出现在 Dock 中。右键可以更换壁纸、暂停或继续播放。其他后台应用可从「常驻应用」固定。
@@ -39,7 +40,17 @@ Dock 启用状态和快速设置模块选择保存在 `%LOCALAPPDATA%\Pudding\pr
 
 ## 构建与验证
 
-项目：.NET 10 / WPF / Windows x64。
+### Rust 原生版（当前桌面主线：`tools/NativeDock`）
+
+一键完成编译、版本号自增打包、替换桌面快捷方式并平滑重启：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\NativeDock\Deploy-Native.ps1
+```
+
+若仅打包安装已有编译产物，可追加 `-SkipBuild`。
+
+### 旧版 .NET 10 / WPF（根目录保留）
 
 ```powershell
 dotnet build .\Pudding.csproj -c Release -o .\bin\hub-dev

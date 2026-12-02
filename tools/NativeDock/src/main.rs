@@ -24,6 +24,7 @@ mod spectrum;
 mod start_placement;
 mod status_panels;
 mod taskbar;
+mod tray_overflow;
 
 use audio::Audio;
 use desktop::{AppTile, Preview, Window};

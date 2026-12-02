@@ -18,6 +18,7 @@ use windows::{
             DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
             Diagnostics::ToolHelp::*,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Power::SetSuspendState,
             RemoteDesktop::ProcessIdToSessionId,
             RestartManager::*,
             Threading::*,
@@ -105,6 +106,10 @@ pub fn windows_shortcut(key: u16) -> bool {
 
 pub fn toggle_start() -> bool {
     keystroke(&[VK_LWIN.0])
+}
+
+pub fn sleep() -> bool {
+    unsafe { SetSuspendState(false, false, false) }
 }
 
 pub fn task_manager() -> bool {

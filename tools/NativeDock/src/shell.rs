@@ -250,7 +250,7 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
     unsafe extern "system" fn visit(hwnd: HWND, arg: LPARAM) -> BOOL {
         let search = unsafe { &mut *(arg.0 as *mut Search) };
         let minimized = unsafe { IsIconic(hwnd).as_bool() };
-        if !search.include_hidden && !minimized && !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        if !search.include_hidden && !unsafe { IsWindowVisible(hwnd).as_bool() } {
             return true.into();
         }
         let mut class = [0u16; 64];
@@ -259,8 +259,14 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
         if matches!(
             class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Dwm"
+                | "Windows.UI.Core.CoreWindow"
         ) || style & WS_EX_TOOLWINDOW.0 != 0
+            || (style & WS_EX_NOACTIVATE.0 != 0 && style & WS_EX_APPWINDOW.0 == 0)
             || (style & WS_EX_APPWINDOW.0 == 0 && unsafe { GetWindow(hwnd, GW_OWNER).is_ok() })
         {
             return true.into();
@@ -280,7 +286,7 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
             return true.into();
         }
         let title = String::from_utf16_lossy(&desktop::window_title(hwnd));
-        if title.is_empty() {
+        if title.is_empty() || title == "DWM Notification Window" {
             return true.into();
         }
         let explicit = app_id(hwnd);
@@ -357,6 +363,70 @@ impl Tile {
             indicator: Indicator::Closed,
         }
     }
+}
+
+pub fn missing_pins(pins: Vec<App>) -> Receiver<Vec<String>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let com = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.is_ok();
+        let missing = pins
+            .into_iter()
+            .filter(|app| !pin_exists(app))
+            .map(|app| app.id)
+            .collect();
+        if com {
+            unsafe { RoUninitialize() };
+        }
+        let _ = send.send(missing);
+    });
+    receive
+}
+
+fn drive_ready(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let root = format!("{}:\\", bytes[0] as char);
+        return Path::new(&root).exists();
+    }
+    true
+}
+
+fn is_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn pin_exists(app: &App) -> bool {
+    let launch = app.launch_item.trim();
+    if launch.is_empty() {
+        return true;
+    }
+    if let Some(aumid) = launch
+        .strip_prefix("shell:AppsFolder\\")
+        .or_else(|| launch.strip_prefix("shell:appsfolder\\"))
+    {
+        if is_drive_path(aumid) {
+            return !drive_ready(aumid) || Path::new(aumid).exists();
+        }
+        if let Some(image) = app.image_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            if !drive_ready(image) || Path::new(image).exists() {
+                return true;
+            }
+        }
+        let wide: Vec<u16> = launch.encode_utf16().chain([0]).collect();
+        return unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+        }
+        .is_ok();
+    }
+    if is_drive_path(launch) {
+        return !drive_ready(launch) || Path::new(launch).exists();
+    }
+    // Bare system command names (e.g. explorer.exe, notepad.exe, calc.exe) or URI schemes.
+    true
 }
 
 pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {

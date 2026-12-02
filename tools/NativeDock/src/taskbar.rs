@@ -57,10 +57,25 @@ impl Guard {
         let id = unsafe { CoCreateGuid() }?.to_u128();
         let name = format!("{READY}{id:032x}");
         let ready_name: Vec<_> = name.encode_utf16().chain([0]).collect();
-        let restore = Handle(unsafe { CreateEventW(None, true, false, RESTORE)? });
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            return Err(Error::from_thread());
-        }
+        let restore = {
+            let mut created = None;
+            for _ in 0..10 {
+                let handle = Handle(unsafe { CreateEventW(None, true, false, RESTORE)? });
+                if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+                    created = Some(handle);
+                    break;
+                }
+                let _ = unsafe { SetEvent(handle.0) };
+                drop(handle);
+                thread::sleep(Duration::from_millis(60));
+            }
+            created.ok_or_else(|| {
+                Error::new(
+                    windows::Win32::Foundation::E_FAIL,
+                    "旧的任务栏守护进程仍在退出，请稍后再试",
+                )
+            })?
+        };
         let ready =
             Handle(unsafe { CreateEventW(None, true, false, PCWSTR(ready_name.as_ptr()))? });
         let start_menu = Handle(unsafe { CreateEventW(None, false, false, START_MENU)? });
@@ -114,6 +129,7 @@ impl Guard {
         }
     }
 
+    #[allow(dead_code)]
     pub fn open_quick_link(&self) -> bool {
         unsafe { SetEvent(self.quick_link.0) }.is_ok()
     }
@@ -222,28 +238,31 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
         let quick_link = Handle(quick_link);
         let mut message = MSG::default();
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-        if RegisterHotKey(
+        let hotkey_registered = RegisterHotKey(
             None,
             1,
             MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
             u32::from(VK_F10.0),
         )
-        .is_err()
-        {
-            return 8;
-        }
+        .is_ok();
         let _hook = TaskbarHook::new();
         let mut bars = Hidden::default();
         if WaitForSingleObject(restore.0, 0) != WAIT_TIMEOUT {
-            let _ = UnregisterHotKey(None, 1);
+            if hotkey_registered {
+                let _ = UnregisterHotKey(None, 1);
+            }
             return 12;
         }
         if WaitForSingleObject(parent.0, 0) != WAIT_TIMEOUT {
-            let _ = UnregisterHotKey(None, 1);
+            if hotkey_registered {
+                let _ = UnregisterHotKey(None, 1);
+            }
             return 13;
         }
         if let Err(code) = bars.hide() {
-            let _ = UnregisterHotKey(None, 1);
+            if hotkey_registered {
+                let _ = UnregisterHotKey(None, 1);
+            }
             return code;
         }
         for _ in 0..12 {
@@ -253,7 +272,9 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
             thread::sleep(Duration::from_millis(15));
         }
         if visible() {
-            let _ = UnregisterHotKey(None, 1);
+            if hotkey_registered {
+                let _ = UnregisterHotKey(None, 1);
+            }
             return 10;
         }
         let _ = SetEvent(ready.0);
@@ -555,7 +576,15 @@ fn set_visibility(window: HWND, show: bool) -> bool {
 }
 
 fn taskbars() -> Vec<(HWND, u32)> {
-    let explorer = shell::window_owner(unsafe { GetShellWindow() });
+    let explorer = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+        .ok()
+        .map(shell::window_owner)
+        .filter(|&pid| pid != 0)
+        .or_else(|| {
+            let pid = shell::window_owner(unsafe { GetShellWindow() });
+            (pid != 0).then_some(pid)
+        })
+        .unwrap_or(0);
     if explorer == 0 {
         return Vec::new();
     }

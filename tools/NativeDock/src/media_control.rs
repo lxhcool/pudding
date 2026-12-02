@@ -179,27 +179,25 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
         let pid = match request {
             Request::Read { pid } | Request::Control { pid, .. } => pid,
         };
-        let Some(image) = shell::process_image(pid).filter(|image| is_netease(image)) else {
-            let reply = match request {
-                Request::Control { .. } => Reply::Completed(pid, false),
-                Request::Read { .. } => Reply::Track(pid, None),
-            };
-            if output.send(reply).is_err() {
-                break;
-            }
-            continue;
-        };
+        let image = shell::process_image(pid);
+        let netease_app = image.as_deref().is_some_and(is_netease);
         if manager.is_none() {
             manager = Manager::RequestAsync()
                 .and_then(|operation| operation.join())
                 .ok();
         }
-        let session = manager
-            .as_ref()
-            .and_then(|manager| find_session(manager, &image));
+        let session = manager.as_ref().and_then(|manager| {
+            image
+                .as_deref()
+                .and_then(|img| find_session(manager, img))
+                .or_else(|| manager.GetCurrentSession().ok())
+        });
         let reply = match request {
             Request::Read { .. } => {
-                let track = if let Some(mut native) = netease.track(pid, &image) {
+                let track = if netease_app
+                    && let Some(img) = image.as_deref()
+                    && let Some(mut native) = netease.track(pid, img)
+                {
                     native.playing = native
                         .playing
                         .or_else(|| session.as_ref().and_then(playback));
@@ -222,17 +220,20 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
                     .is_some_and(|session| command_session(session, command, playing));
                 let hwnd = HWND(window as *mut _);
                 let sent = sent
-                    || unsafe { GetForegroundWindow() == hwnd }
-                        && accessible::invoke(hwnd, command)
-                    || fallback(
-                        hwnd,
-                        pid,
-                        &image,
-                        command,
-                        playing,
-                        &mut netease,
-                        &mut presentation,
-                    );
+                    || (netease_app
+                        && (unsafe { GetForegroundWindow() == hwnd }
+                            && accessible::invoke(hwnd, command)
+                            || image.as_deref().is_some_and(|img| {
+                                fallback(
+                                    hwnd,
+                                    pid,
+                                    img,
+                                    command,
+                                    playing,
+                                    &mut netease,
+                                    &mut presentation,
+                                )
+                            })));
                 Reply::Completed(pid, sent)
             }
         };

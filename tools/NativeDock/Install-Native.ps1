@@ -76,9 +76,15 @@ if ($priorTarget) {
 }
 if ($oldProcesses.Count) {
     $quit = Start-PuddingCommand $priorTarget '--quit'
-    if (!$quit.WaitForExit(5000)) { throw 'The previous Pudding did not accept the exit request.' }
-    foreach ($process in $oldProcesses) {
-        if (!$process.WaitForExit(9000)) { throw 'The previous Pudding is still running.' }
+    [void]$quit.WaitForExit(5000)
+    $remaining = @($oldProcesses | Where-Object { !$_.WaitForExit(5000) })
+    if ($remaining.Count) {
+        $restore = Start-PuddingCommand $source '--restore-taskbar'
+        [void]$restore.WaitForExit(3000)
+        foreach ($process in $remaining) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 300
     }
 }
 

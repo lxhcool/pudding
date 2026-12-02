@@ -40,10 +40,16 @@ impl Appearance {
 
     pub fn tint(&self, light: bool) -> [u8; 4] {
         if light {
-            return [245, 247, 251, 145];
+            return [245, 248, 252, 138];
         }
-        let [r, g, b, a] = self.color().unwrap_or([26, 28, 32, 196]);
-        [r, g, b, (f64::from(a) * 0.28).round() as u8]
+        let [r, g, b, _] = self.color().unwrap_or([26, 28, 32, 196]);
+        // Slightly lifted frosted glass base so the Dock retains tactile presence even on dark wallpapers.
+        [
+            r.saturating_add(16),
+            g.saturating_add(18),
+            b.saturating_add(22),
+            74,
+        ]
     }
 
     pub fn fallback(&self, light: bool) -> [u8; 4] {
@@ -56,10 +62,10 @@ impl Appearance {
 
     pub fn status_tint(&self, light: bool) -> [u8; 4] {
         if light {
-            return [246, 248, 252, 232];
+            return [246, 248, 252, 184];
         }
-        let [r, g, b, a] = self.color().unwrap_or([26, 28, 32, 204]);
-        [r, g, b, a.max(176)]
+        let [r, g, b, _] = self.color().unwrap_or([26, 28, 32, 204]);
+        [r, g, b, 144]
     }
 
     fn color(&self) -> Option<[u8; 4]> {
@@ -111,8 +117,16 @@ pub struct Preferences {
     pub theme: u8,
     #[serde(alias = "hideWindowsTaskbar")]
     pub hide_windows_taskbar: bool,
+    #[serde(alias = "autoHideDock")]
+    pub auto_hide_dock: bool,
+    #[serde(alias = "followCursorMonitor")]
+    pub follow_cursor_monitor: bool,
     #[serde(alias = "quickControls")]
     pub quick_controls: u32,
+    #[serde(alias = "waveStyle")]
+    pub wave_style: u8,
+    #[serde(alias = "waveColorFromCover")]
+    pub wave_color_from_cover: bool,
 }
 
 impl Default for Preferences {
@@ -123,7 +137,11 @@ impl Default for Preferences {
             show_notification_bell: true,
             theme: 0,
             hide_windows_taskbar: false,
+            auto_hide_dock: false,
+            follow_cursor_monitor: false,
             quick_controls: 203,
+            wave_style: 0,
+            wave_color_from_cover: false,
         }
     }
 }

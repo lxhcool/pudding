@@ -20,7 +20,8 @@ use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, POINT, RECT},
         Graphics::DirectWrite::{
-            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, IDWriteTextFormat,
+            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+            IDWriteTextFormat,
         },
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         UI::{
@@ -264,6 +265,7 @@ pub struct Panel {
     work: RECT,
     page: Page,
     fonts: [IDWriteTextFormat; 3],
+    center_font: IDWriteTextFormat,
     device_font: IDWriteTextFormat,
     icons: HashMap<&'static str, Glyph>,
     state: Snapshot,
@@ -356,12 +358,17 @@ impl Panel {
     ) -> Result<Self> {
         let modules = settings.preferences.quick_controls & 203;
         let scale = window.scale;
+        let center_font = popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        unsafe {
+            center_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        }
         let mut panel = Self {
             fonts: [
                 popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?,
                 popup::font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
                 popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
             ],
+            center_font,
             device_font: popup::font(13., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
             icons: HashMap::new(),
             window,
@@ -858,6 +865,7 @@ impl Panel {
             Light::Temperature(value) => {
                 self.write_light("color-temperature", serde_json::json!(value))
             }
+            Light::Brightness(value) => self.write_light("brightness", serde_json::json!(value)),
             Light::Preset(value) => {
                 self.light.preview_preset(value);
                 self.write_light("color", serde_json::json!(value));
@@ -929,6 +937,23 @@ impl Panel {
                     editor.white(white);
                 }
             }
+            Light::PickEditorColor(color) => {
+                if let Some(editor) = &mut self.light.editor {
+                    editor.pick_color(color);
+                }
+            }
+            Light::PickEditorTemp(temp) => {
+                if let Some(editor) = &mut self.light.editor {
+                    editor.pick_temp(temp);
+                }
+            }
+            Light::CaptureCurrent => {
+                if let (Some(editor), Some(snapshot)) =
+                    (&mut self.light.editor, &self.light.snapshot)
+                {
+                    editor.capture_from(snapshot);
+                }
+            }
             Light::CloseEditor => {
                 self.light.editor = None;
                 self.resize()?;
@@ -973,7 +998,7 @@ impl Panel {
                     self.light.offset = self
                         .light
                         .offset
-                        .min(store.entries().len().saturating_sub(6));
+                        .min(store.entries().len().saturating_sub(8));
                 }
             }
             Light::UndoRecipe => {
@@ -1410,20 +1435,14 @@ impl Panel {
             self.light.paint(
                 p,
                 &self.fonts,
+                &self.center_font,
                 &mut self.areas,
                 self.hover,
                 self.task.is_some(),
                 self.requested_power,
                 input,
+                self.message,
             )?;
-            if let Some(message) = self.message {
-                p.text(
-                    message,
-                    [19., p.height - 23., RIGHT, p.height - 5.],
-                    p.muted(),
-                    &self.fonts[1],
-                );
-            }
             feedback(p, &self.areas, self.hover, self.pressed);
             p.canvas.finish()?;
             return self.window.show();
@@ -1654,7 +1673,7 @@ impl Panel {
                     slider(p, 19., 305., y + 27., progress as f32);
                     area(
                         &mut self.areas,
-                        [19., y + 16., 305., y + 39.],
+                        [12., y + 16., 312., y + 39.],
                         Hit::Appearance(index),
                     );
                 }
@@ -1671,11 +1690,13 @@ impl Panel {
                 self.light.paint(
                     p,
                     &self.fonts,
+                    &self.center_font,
                     &mut self.areas,
                     self.hover,
                     self.task.is_some(),
                     self.requested_power,
                     input,
+                    self.message,
                 )?;
             }
             _ => {
@@ -1799,7 +1820,9 @@ impl Panel {
                 }
             }
         }
-        if let Some(message) = self.message {
+        if self.page != Page::Lighting
+            && let Some(message) = self.message
+        {
             p.text(
                 message,
                 [19., p.height - 23., RIGHT, p.height - 5.],

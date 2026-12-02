@@ -372,7 +372,14 @@ const PREVIEW_GAP: f64 = 6.;
 #[derive(Clone, Copy, PartialEq)]
 enum PreviewHit {
     Card(usize),
+    Close(usize),
     Page(i32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PreviewClick {
+    Activate(HWND),
+    Close(HWND),
 }
 
 struct PreviewCard {
@@ -727,8 +734,9 @@ impl Preview {
         for (index, card) in self.cards.iter().enumerate() {
             let left = PREVIEW_PADDING + index as f64 * (frame.card_width + PREVIEW_GAP);
             let right = left + frame.card_width;
-            let hover = self.hovered == Some(PreviewHit::Card(index));
-            let down = hover && self.pressed == self.hovered;
+            let hover = matches!(self.hovered, Some(PreviewHit::Card(i) | PreviewHit::Close(i)) if i == index);
+            let close_hover = self.hovered == Some(PreviewHit::Close(index));
+            let down = self.hovered == Some(PreviewHit::Card(index)) && self.pressed == self.hovered;
             let (fill, edge) = match (light, down, hover) {
                 (true, true, _) => ([221, 226, 236, 255], [16, 185, 129, 200]),
                 (true, false, true) => ([232, 236, 243, 255], [16, 185, 129, 180]),
@@ -766,12 +774,44 @@ impl Preview {
             } else {
                 color(244, 245, 249, 255)
             };
+            let title_right = if hover { right - 26. } else { right - 8. };
             canvas.formatted_text(
                 &card.title,
-                [p(left + 8.), p(top + 103.), p(right - 8.), p(top + 123.)],
+                [p(left + 8.), p(top + 103.), p(title_right), p(top + 123.)],
                 title_color,
                 &frame.font,
             );
+            if hover {
+                let close_bounds = [p(right - 24.), p(top + 103.), p(right - 4.), p(top + 123.)];
+                let close_bg = if close_hover {
+                    if light {
+                        color(220, 38, 38, 34)
+                    } else {
+                        color(248, 113, 113, 52)
+                    }
+                } else {
+                    color(0, 0, 0, 0)
+                };
+                if close_hover {
+                    canvas.tile(close_bounds, p(5.), close_bg);
+                }
+                let close_ink = if close_hover {
+                    if light {
+                        color(220, 38, 38, 255)
+                    } else {
+                        color(252, 165, 165, 255)
+                    }
+                } else if light {
+                    color(90, 97, 112, 230)
+                } else {
+                    color(178, 183, 194, 230)
+                };
+                let cx = p(right - 14.);
+                let cy = p(top + 113.);
+                let r = p(3.5);
+                canvas.line([cx - r, cy - r], [cx + r, cy + r], p(1.4), close_ink);
+                canvas.line([cx + r, cy - r], [cx - r, cy + r], p(1.4), close_ink);
+            }
         }
         if pages > 1 {
             let y = height - p(30.);
@@ -838,7 +878,18 @@ impl Preview {
         let x = f64::from(point.x - frame.origin.x) / frame.dpi;
         let y = f64::from(point.y - frame.origin.y) / frame.dpi;
         if (PREVIEW_PADDING..PREVIEW_PADDING + PREVIEW_CARD_HEIGHT).contains(&y) {
-            self.card_at(point.x - frame.origin.x).map(PreviewHit::Card)
+            if let Some(index) = self.card_at(point.x - frame.origin.x) {
+                let right = PREVIEW_PADDING
+                    + index as f64 * (frame.card_width + PREVIEW_GAP)
+                    + frame.card_width;
+                if (right - 24. ..right - 4.).contains(&x)
+                    && (PREVIEW_PADDING + 103. ..PREVIEW_PADDING + 123.).contains(&y)
+                {
+                    return Some(PreviewHit::Close(index));
+                }
+                return Some(PreviewHit::Card(index));
+            }
+            None
         } else if self.page_count() > 1
             && (PREVIEW_PADDING + PREVIEW_CARD_HEIGHT + 6.
                 ..PREVIEW_PADDING + PREVIEW_CARD_HEIGHT + 28.)
@@ -885,9 +936,10 @@ impl Preview {
         Ok(())
     }
 
-    pub fn click_at(&mut self, point: POINT) -> Result<Option<HWND>> {
+    pub fn click_at(&mut self, point: POINT) -> Result<Option<PreviewClick>> {
         match self.hit(point) {
-            Some(PreviewHit::Card(index)) => Ok(Some(self.cards[index].source)),
+            Some(PreviewHit::Card(index)) => Ok(Some(PreviewClick::Activate(self.cards[index].source))),
+            Some(PreviewHit::Close(index)) => Ok(Some(PreviewClick::Close(self.cards[index].source))),
             Some(PreviewHit::Page(step)) => {
                 self.turn_page(step)?;
                 Ok(None)

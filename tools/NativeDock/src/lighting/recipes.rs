@@ -49,7 +49,7 @@ impl Recipe {
     pub fn normalize(mut self) -> Result<Self> {
         self.name = self.name.trim().to_string();
         let valid = (1..=24).contains(&self.name.chars().count())
-            && self.effect < 4
+            && self.effect < 6
             && (1..=100).contains(&self.brightness)
             && (self.effect != 1 || (1..=self.brightness).contains(&self.minimum_brightness))
             && (self.effect == 0 || (6. ..=600.).contains(&self.period_seconds))
@@ -60,7 +60,7 @@ impl Recipe {
         if self.white {
             self.colors = vec!["#FFFFFF".into()];
         }
-        if !(if self.effect >= 2 { 2 } else { 1 }..=8).contains(&self.colors.len()) {
+        if !(if matches!(self.effect, 2 | 3) { 2 } else { 1 }..=8).contains(&self.colors.len()) {
             return Err(BAD);
         }
         for color in &mut self.colors {
@@ -81,6 +81,8 @@ impl Recipe {
             1 => format!("呼吸 · {:.0}秒", self.period_seconds),
             2 => format!("渐变 · {:.0}秒", self.period_seconds),
             3 => format!("循环 · {:.0}秒", self.period_seconds),
+            4 => "烛火 · 摇曳".into(),
+            5 => "雷雨 · 脉冲".into(),
             _ if self.white => format!("{}K", self.temperature),
             _ => self.colors.first().cloned().unwrap_or_default(),
         };
@@ -100,12 +102,46 @@ impl Recipe {
         if self.effect == 1 {
             brightness = f64::from(self.minimum_brightness)
                 + f64::from(self.brightness - self.minimum_brightness) * oscillation;
+        } else if self.effect == 4 {
+            // Organic warm candle flicker combining incommensurate sine waves.
+            let flicker = (time * 3.7).sin() * 0.45
+                + (time * 6.3 + 1.1).sin() * 0.35
+                + (time * 11.1 + 2.4).sin() * 0.20;
+            let factor = (0.78 + flicker * 0.22).clamp(0.45, 1.0);
+            brightness = (f64::from(self.brightness) * factor).max(5.);
+        } else if self.effect == 5 {
+            // Deep storm blue with brief lightning flashes every period.
+            let flash = periodic > 0.86 && periodic < 0.90 || periodic > 0.92 && periodic < 0.945;
+            brightness = if flash {
+                (f64::from(self.brightness) * 2.4).clamp(75., 100.)
+            } else {
+                f64::from(self.minimum_brightness.max(8))
+            };
         }
         if power && snapshot.writable("on").is_some() {
             frame.push(("on", json!(true)));
         }
         let (name, value) = if self.white {
             ("color-temperature", f64::from(self.temperature))
+        } else if self.effect == 4 {
+            let count = self.colors.len();
+            let a = rgb(&self.colors[0]).ok_or(BAD)?;
+            let b = rgb(&self.colors[1 % count]).ok_or(BAD)?;
+            let blend = ((time * 2.9).sin() * 0.5 + 0.5).clamp(0., 1.);
+            let lerp = |shift: u32| {
+                let a = f64::from((a >> shift) & 255);
+                let b = f64::from((b >> shift) & 255);
+                ((a + (b - a) * blend).round() as u32) << shift
+            };
+            ("color", f64::from((lerp(16) | lerp(8) | lerp(0)).max(1)))
+        } else if self.effect == 5 {
+            let flash = periodic > 0.86 && periodic < 0.90 || periodic > 0.92 && periodic < 0.945;
+            let hex = if flash {
+                0xE6F2FF
+            } else {
+                rgb(&self.colors[0]).unwrap_or(0x1E3A8A)
+            };
+            ("color", f64::from(hex))
         } else {
             let count = self.colors.len();
             let position = match self.effect {
@@ -152,7 +188,7 @@ pub struct Store {
     removed: Option<Recipe>,
 }
 
-const DEFAULTS: [(&str, &str, bool, u32, u32, u8, &str, u32, u32); 9] = [
+const DEFAULTS: [(&str, &str, bool, u32, u32, u8, &str, u32, u32); 16] = [
     ("reading", "专注阅读", true, 4000, 70, 0, "", 10, 16),
     ("evening", "晚间暖光", true, 2700, 25, 0, "", 10, 16),
     ("night", "柔和夜灯", true, 2200, 5, 0, "", 1, 16),
@@ -181,6 +217,83 @@ const DEFAULTS: [(&str, &str, bool, u32, u32, u8, &str, u32, u32); 9] = [
         "#9CE4BB,#7BA5FF,#B196EE",
         10,
         30,
+    ),
+    (
+        "candle",
+        "壁炉烛火",
+        false,
+        2700,
+        38,
+        4,
+        "#FF7B29,#FFD080",
+        12,
+        12,
+    ),
+    (
+        "ocean",
+        "海浪潮汐",
+        false,
+        2700,
+        42,
+        2,
+        "#1D4ED8,#38BDF8,#0EA5E9",
+        15,
+        24,
+    ),
+    (
+        "cyber",
+        "赛博霓虹",
+        false,
+        2700,
+        55,
+        3,
+        "#00F5D4,#FF2E93,#7B61FF",
+        20,
+        12,
+    ),
+    (
+        "sakura",
+        "樱花微风",
+        false,
+        2700,
+        45,
+        2,
+        "#FFB7D5,#FFD6A5,#FFF1E6",
+        18,
+        18,
+    ),
+    (
+        "storm",
+        "雷雨闪电",
+        false,
+        2700,
+        40,
+        5,
+        "#1E3A8A",
+        12,
+        14,
+    ),
+    (
+        "party",
+        "派对律动",
+        false,
+        2700,
+        65,
+        3,
+        "#FF4D6D,#FFBE0B,#00F5D4,#3A86FF,#9B5DE5",
+        25,
+        8,
+    ),
+    (
+        "sunrise",
+        "日出唤醒",
+        false,
+        2700,
+        60,
+        2,
+        "#FF5E3A,#FF9E44,#FFD27D,#FFF4D6",
+        10,
+        45,
     ),
 ];
 

@@ -19,6 +19,13 @@ pub struct Hover {
 }
 
 impl Hover {
+    pub fn at(growth: f64) -> Self {
+        Self {
+            growth,
+            velocity: 0.,
+        }
+    }
+
     pub fn advance(&mut self, target: f64, elapsed: f64) -> bool {
         let offset = self.growth - target;
         let decay = (-22. * elapsed).exp();

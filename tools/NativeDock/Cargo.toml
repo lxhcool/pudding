@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "pudding-native-dock"
-version = "0.1.139"
+version = "0.1.166"
 edition = "2024"
 publish = false
 

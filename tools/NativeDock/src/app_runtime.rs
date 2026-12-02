@@ -4,9 +4,15 @@ use windows::{
     Win32::{
         Foundation::{
             CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError,
-            HANDLE, HINSTANCE, HWND, LPARAM, POINT, WPARAM,
+            HANDLE, HINSTANCE, HWND, LPARAM, POINT, WAIT_OBJECT_0, WPARAM,
         },
-        System::{Registry::*, Threading::CreateMutexW},
+        System::{
+            Registry::*,
+            Threading::{
+                CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, ResetEvent, SetEvent,
+                WaitForSingleObject,
+            },
+        },
         UI::{
             Shell::{
                 ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, NIF_ICON,
@@ -21,6 +27,7 @@ use windows::{
 
 const WINDOW: PCWSTR = w!("Pudding Rust Runtime");
 const INSTANCE: PCWSTR = w!("Local\\PuddingRust.App");
+const QUIT_EVENT: PCWSTR = w!("Local\\PuddingRust.Quit");
 pub const TRAY: u32 = WM_APP + 201;
 const STARTUP_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const STARTUP_VALUE: PCWSTR = w!("PuddingDock");
@@ -53,12 +60,23 @@ impl Feature {
 
 pub struct Instance {
     handle: HANDLE,
+    quit_event: Option<HANDLE>,
     legacy: Vec<HANDLE>,
+}
+
+impl Instance {
+    pub fn quit_requested(&self) -> bool {
+        self.quit_event
+            .is_some_and(|event| unsafe { WaitForSingleObject(event, 0) } == WAIT_OBJECT_0)
+    }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.handle) };
+        if let Some(event) = self.quit_event.take() {
+            let _ = unsafe { CloseHandle(event) };
+        }
         for handle in self.legacy.drain(..) {
             let _ = unsafe { CloseHandle(handle) };
         }
@@ -79,9 +97,16 @@ pub fn instance(
     let existing = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let mut instance = Instance {
         handle,
+        quit_event: None,
         legacy: Vec::new(),
     };
     if !existing {
+        if !quit {
+            if let Ok(event) = unsafe { CreateEventW(None, true, false, QUIT_EVENT) } {
+                let _ = unsafe { ResetEvent(event) };
+                instance.quit_event = Some(event);
+            }
+        }
         if !quit && !fixture {
             for name in [w!("Local\\Pudding.App"), w!("Local\\Pudding.Dock")] {
                 let handle = unsafe { CreateMutexW(None, false, name)? };
@@ -100,17 +125,26 @@ pub fn instance(
     if background && !quit {
         return Ok(None);
     }
+    if quit {
+        if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT) } {
+            let _ = unsafe { SetEvent(event) };
+            let _ = unsafe { CloseHandle(event) };
+        }
+    }
     for _ in 0..40 {
         if let Ok(window) = unsafe { FindWindowW(PCWSTR::null(), WINDOW) } {
             unsafe {
                 let _ = AllowSetForegroundWindow(shell::window_owner(window));
-                PostMessageW(
+                let _ = PostMessageW(
                     Some(window),
                     activate_message(),
                     WPARAM(if quit { usize::MAX } else { feature.code() }),
                     LPARAM(0),
-                )?;
+                );
             }
+            return Ok(None);
+        }
+        if quit {
             return Ok(None);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -218,6 +252,9 @@ impl Tray {
             registered: false,
             taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
             next_retry: std::time::Instant::now(),
+        };
+        let _ = unsafe {
+            ChangeWindowMessageFilterEx(tray.window.0, activate_message(), MSGFLT_ALLOW, None)
         };
         tray.register();
         Ok(tray)

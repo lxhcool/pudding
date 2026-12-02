@@ -345,6 +345,19 @@ impl Drawing {
         }
     }
 
+    pub fn line(&self, a: [f32; 2], b: [f32; 2], width: f32, stroke: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&stroke);
+            self.target.DrawLine(
+                Vector2 { X: a[0], Y: a[1] },
+                Vector2 { X: b[0], Y: b[1] },
+                &self.brush,
+                width,
+                Some(&self.round_stroke),
+            );
+        }
+    }
+
     pub fn gradient(
         &self,
         top: f32,
@@ -473,6 +486,66 @@ impl Drawing {
         unsafe { self.target.FillGeometry(shape, brush, None) };
     }
 
+    pub fn stroke_geometry(
+        &self,
+        shape: &ID2D1PathGeometry,
+        brush: &ID2D1LinearGradientBrush,
+        width: f32,
+    ) {
+        unsafe {
+            self.target
+                .DrawGeometry(shape, brush, width, &self.round_stroke);
+        }
+    }
+
+    pub fn radial_glow(
+        &self,
+        center: [f32; 2],
+        rx: f32,
+        ry: f32,
+        stops: &[(f32, [u8; 4])],
+    ) -> Result<()> {
+        let stops: Vec<_> = stops
+            .iter()
+            .map(|&(position, rgba)| D2D1_GRADIENT_STOP {
+                position,
+                color: rgba_color(rgba),
+            })
+            .collect();
+        unsafe {
+            let set = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let brush = self.target.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center: Vector2 {
+                        X: center[0],
+                        Y: center[1],
+                    },
+                    gradientOriginOffset: Vector2 { X: 0., Y: 0. },
+                    radiusX: rx,
+                    radiusY: ry,
+                },
+                None,
+                &set,
+            )?;
+            self.target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: Vector2 {
+                        X: center[0],
+                        Y: center[1],
+                    },
+                    radiusX: rx,
+                    radiusY: ry,
+                },
+                &brush,
+            );
+        }
+        Ok(())
+    }
+
     pub fn formatted_text(
         &self,
         text: &[u16],
@@ -513,6 +586,10 @@ impl Drawing {
     }
 
     pub fn bitmap_from_bytes(&self, bytes: &[u8]) -> Result<ID2D1Bitmap> {
+        self.bitmap_and_accent(bytes).map(|(bmp, _)| bmp)
+    }
+
+    pub fn bitmap_and_accent(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, Option<[u8; 3]>)> {
         unsafe {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
@@ -521,7 +598,50 @@ impl Drawing {
             let image = factory
                 .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)?
                 .GetFrame(0)?;
-            self.bitmap_from_wic(&factory, &image)
+            let converter = factory.CreateFormatConverter()?;
+            converter.Initialize(
+                &image,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let bmp = self.target.CreateBitmapFromWicBitmap(&converter, None)?;
+            let accent = (|| -> Result<Option<[u8; 3]>> {
+                let scaler = factory.CreateBitmapScaler()?;
+                scaler.Initialize(&converter, 16, 16, WICBitmapInterpolationModeLinear)?;
+                let mut buf = [0u8; 16 * 16 * 4];
+                scaler.CopyPixels(std::ptr::null(), 16 * 4, &mut buf)?;
+                let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for px in buf.chunks_exact(4) {
+                    let (b, g, r, a) = (px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32);
+                    if a < 128. {
+                        continue;
+                    }
+                    let max = r.max(g).max(b);
+                    let min = r.min(g).min(b);
+                    let sat = if max > 1. { (max - min) / max } else { 0. };
+                    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.;
+                    let lum_w = (1. - (lum - 0.55).abs() * 1.4).max(0.15);
+                    let weight = (sat * sat + 0.08) * lum_w;
+                    sr += r * weight;
+                    sg += g * weight;
+                    sb += b * weight;
+                    sw += weight;
+                }
+                if sw <= 0.01 {
+                    return Ok(None);
+                }
+                Ok(Some([
+                    (sr / sw).clamp(0., 255.) as u8,
+                    (sg / sw).clamp(0., 255.) as u8,
+                    (sb / sw).clamp(0., 255.) as u8,
+                ]))
+            })()
+            .ok()
+            .flatten();
+            Ok((bmp, accent))
         }
     }
 

@@ -56,6 +56,8 @@ enum Hit {
     Bell,
     Startup,
     Theme(u8),
+    WaveStyle(u8),
+    WaveColorFromCover,
     Exit,
     Close,
     Minimize,
@@ -86,6 +88,8 @@ pub enum Action {
     Bell,
     Startup,
     Theme(u8),
+    WaveStyle(u8),
+    WaveColorFromCover,
     Appearance(Controls, bool),
     Pins(Vec<App>),
 }
@@ -733,7 +737,7 @@ impl AppWindow {
             let limit = if self.state.feature == Feature::Home {
                 110.
             } else if self.state.feature == Feature::Dock {
-                66.
+                270.
             } else {
                 0.
             };
@@ -842,6 +846,8 @@ impl AppWindow {
             Hit::Bell => Some(Action::Bell),
             Hit::Startup => Some(Action::Startup),
             Hit::Theme(theme) => Some(Action::Theme(theme)),
+            Hit::WaveStyle(style) => Some(Action::WaveStyle(style)),
+            Hit::WaveColorFromCover => Some(Action::WaveColorFromCover),
             Hit::Exit => Some(Action::Exit),
             Hit::Close => Some(Action::Close),
             Hit::Minimize | Hit::Maximize => {
