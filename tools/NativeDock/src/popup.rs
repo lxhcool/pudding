@@ -501,9 +501,9 @@ impl Popup {
         let r = self.pixel(radius);
         let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 64]),
-                (0.35, [255, 255, 255, 16]),
-                (1., [140, 152, 172, 18]),
+                (0., [255, 255, 255, 48]),
+                (0.4, [255, 255, 255, 16]),
+                (1., [255, 255, 255, 6]),
             ]
         } else {
             [
@@ -514,30 +514,23 @@ impl Popup {
         };
         let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
         self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
-        let outer_alpha = if self.light { 28 } else { 56 };
-        self.canvas.stroke(
-            [0.5, 0.5, w - 0.5, h - 0.5],
-            (r - 0.5).max(0.),
-            1.,
-            graphics::rgba_color([0, 0, 0, outer_alpha]),
-        );
         let stops = if self.light {
             [
-                (0., [255, 255, 255, 114]),
-                (0.38, [255, 255, 255, 44]),
-                (1., [255, 255, 255, 20]),
+                (0., [255, 255, 255, 76]),
+                (0.5, [255, 255, 255, 36]),
+                (1., [255, 255, 255, 48]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 40]),
-                (0.38, [255, 255, 255, 16]),
-                (1., [255, 255, 255, 10]),
+                (0., [255, 255, 255, 42]),
+                (0.5, [255, 255, 255, 18]),
+                (1., [255, 255, 255, 24]),
             ]
         };
         let border = self.canvas.gradient(0., h, &stops)?;
         self.canvas.outline(
-            [1.5, 1.5, w - 1.5, h - 1.5],
-            (r - 1.5).max(0.),
+            [0.5, 0.5, w - 0.5, h - 0.5],
+            (r - 0.5).max(0.),
             1.,
             &border,
         );

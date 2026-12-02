@@ -48,6 +48,7 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
 };
 pub const SETTINGS_ID: &str = "pudding:settings";
 pub const RECYCLE_ID: &str = "pudding:recycle-bin";
+pub const OVERFLOW_ID: &str = "pudding:overflow";
 const RECYCLE_LAUNCH: &str = "shell:RecycleBinFolder";
 
 pub fn installed_apps() -> Vec<App> {

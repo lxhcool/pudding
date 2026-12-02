@@ -190,6 +190,20 @@ impl Window {
             )
         }
     }
+
+    pub fn move_to(&self, origin: POINT, width: i32, height: i32) -> Result<()> {
+        unsafe {
+            SetWindowPos(
+                self.0,
+                None,
+                origin.x,
+                origin.y,
+                width,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        }
+    }
 }
 
 impl Drop for Window {

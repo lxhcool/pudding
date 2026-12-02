@@ -114,7 +114,10 @@ try {
     [void][Diagnostics.Process]::Start($launch)
     $native = $null
     for ($attempt = 0; $attempt -lt 80; $attempt++) {
-        $owner = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeMainWindow', 'Pudding')
+        $owner = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeDockPrototype', 'Pudding Dock')
+        if ($owner -le 0) {
+            $owner = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeMainWindow', 'Pudding')
+        }
         if ($owner -gt 0) {
             $native = Get-Process -Id $owner -ErrorAction SilentlyContinue
             if ($native -and (Same-Executable $native.Path $target)) { break }
@@ -122,7 +125,7 @@ try {
         }
         Start-Sleep -Milliseconds 125
     }
-    if (!$native) { throw 'The desktop shortcut did not open the installed Rust main window.' }
+    if (!$native) { throw 'The desktop shortcut did not launch the installed Rust Dock.' }
     $preferences = Join-Path $product 'preferences.json'
     $prefs = if (Test-Path -LiteralPath $preferences) {
         Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json

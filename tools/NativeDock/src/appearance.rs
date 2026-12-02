@@ -19,12 +19,12 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            height: 58.,
-            corner_radius: 16.,
-            horizontal_padding: 20.,
+            height: 54.,
+            corner_radius: 17.,
+            horizontal_padding: 12.,
             background: "#C41A1C20".into(),
             controls: Controls {
-                icon_size: 28.,
+                icon_size: 32.,
                 hover_scale: 1.1,
                 bottom_gap: 10.,
             },
@@ -34,38 +34,32 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn height(&self) -> f64 {
-        let size = self.controls.icon_size;
-        (size + 16.).max(self.height + size - 28.)
+        (self.controls.icon_size + 22.).max(48.)
     }
 
     pub fn tint(&self, light: bool) -> [u8; 4] {
         if light {
-            return [245, 248, 252, 138];
+            return [255, 255, 255, 34];
         }
-        let [r, g, b, _] = self.color().unwrap_or([26, 28, 32, 196]);
-        // Slightly lifted frosted glass base so the Dock retains tactile presence even on dark wallpapers.
-        [
-            r.saturating_add(16),
-            g.saturating_add(18),
-            b.saturating_add(22),
-            74,
-        ]
+        let [r, g, b, _] = self.color().unwrap_or([10, 14, 20, 196]);
+        // Deep smoked dark glass matching macOS Dark Mode Dock contrast.
+        [r.min(18), g.min(20), b.min(26), 118]
     }
 
     pub fn fallback(&self, light: bool) -> [u8; 4] {
         if light {
-            [244, 246, 250, 218]
+            [244, 246, 250, 200]
         } else {
-            self.color().unwrap_or([26, 28, 32, 196])
+            self.color().unwrap_or([20, 24, 30, 196])
         }
     }
 
     pub fn status_tint(&self, light: bool) -> [u8; 4] {
         if light {
-            return [246, 248, 252, 184];
+            return [248, 250, 253, 136];
         }
-        let [r, g, b, _] = self.color().unwrap_or([26, 28, 32, 204]);
-        [r, g, b, 144]
+        let [r, g, b, _] = self.color().unwrap_or([22, 25, 30, 204]);
+        [r, g, b, 132]
     }
 
     fn color(&self) -> Option<[u8; 4]> {
@@ -119,6 +113,8 @@ pub struct Preferences {
     pub hide_windows_taskbar: bool,
     #[serde(alias = "autoHideDock")]
     pub auto_hide_dock: bool,
+    #[serde(alias = "smartHideDock")]
+    pub smart_hide_dock: bool,
     #[serde(alias = "followCursorMonitor")]
     pub follow_cursor_monitor: bool,
     #[serde(alias = "quickControls")]
@@ -136,8 +132,9 @@ impl Default for Preferences {
             show_wallpaper_engine: true,
             show_notification_bell: true,
             theme: 0,
-            hide_windows_taskbar: false,
+            hide_windows_taskbar: true,
             auto_hide_dock: false,
+            smart_hide_dock: false,
             follow_cursor_monitor: false,
             quick_controls: 203,
             wave_style: 0,

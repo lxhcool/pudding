@@ -20,7 +20,7 @@ use crate::{
     taskbar,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::mpsc::{Receiver, TryRecvError},
     time::{Duration, Instant},
@@ -34,8 +34,8 @@ use windows::{
             DirectWrite::*,
             Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE},
             Gdi::{
-                ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+                ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC,
             },
         },
         Media::Audio::{
@@ -72,6 +72,7 @@ const BELL_WIDTH: f64 = 34.;
 struct Visuals {
     drawing: Drawing,
     pudding: ID2D1Bitmap,
+    start_mark: ID2D1PathGeometry,
     input: Glyph,
     wifi: Glyph,
     ethernet: Glyph,
@@ -109,6 +110,7 @@ impl Visuals {
                 if trailing {
                     font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 }
+                font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 font.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 let ellipsis = fonts.CreateEllipsisTrimmingSign(&font)?;
                 font.SetTrimming(
@@ -123,6 +125,7 @@ impl Visuals {
         };
         Ok(Self {
             pudding: drawing.pudding_bitmap()?,
+            start_mark: start_mark(&drawing)?,
             input: Glyph::new(&drawing, glyphs::INPUT_UNAVAILABLE)?,
             wifi: Glyph::new(&drawing, glyphs::WIFI)?,
             ethernet: Glyph::new(&drawing, glyphs::WIRED)?,
@@ -521,6 +524,7 @@ enum ClosingOverlay {
     Menu(Menu),
     Quick(Panel),
     Status(status_panels::Panel),
+    Tray(crate::tray_overflow::Panel),
 }
 
 impl ClosingOverlay {
@@ -529,6 +533,7 @@ impl ClosingOverlay {
             Self::Menu(menu) => menu.tick(now),
             Self::Quick(panel) => panel.tick(now),
             Self::Status(panel) => panel.tick(now),
+            Self::Tray(panel) => panel.tick(now),
         }
     }
 
@@ -537,6 +542,7 @@ impl ClosingOverlay {
             Self::Menu(menu) => menu.is_closed(),
             Self::Quick(panel) => panel.is_closed(),
             Self::Status(panel) => panel.is_closed(),
+            Self::Tray(panel) => panel.is_closed(),
         }
     }
 }
@@ -545,6 +551,7 @@ struct TileIcon {
     source: String,
     icon: Icon,
     bitmap: Option<ID2D1Bitmap>,
+    plate: crate::graphics::IconPlate,
 }
 
 struct Dock {
@@ -556,6 +563,8 @@ struct Dock {
     visuals: Visuals,
     settings: Settings,
     tiles: Vec<Tile>,
+    all_tiles: Vec<Tile>,
+    overflow_tiles: Vec<Tile>,
     window_scan: Option<Receiver<WindowScan>>,
     pin_prune: Option<Receiver<Vec<String>>>,
     start_mouse_down: bool,
@@ -569,6 +578,8 @@ struct Dock {
     work: RECT,
     screen: RECT,
     light: bool,
+    surface_light: bool,
+    next_luma_sample: Instant,
     auto_hide_offset: f64,
     auto_hide_revealed: bool,
     status: Status,
@@ -603,12 +614,15 @@ struct Dock {
     editable: bool,
     drag: Option<Drag>,
     running_order: HashMap<String, usize>,
+    flashing: HashSet<usize>,
     menu: Option<Menu>,
     submenu: Option<Menu>,
+    submenu_close_at: Option<Instant>,
     quick: Option<Panel>,
     quick_snapshot: QuickSnapshot,
     quick_prefetch: Option<Receiver<QuickSnapshot>>,
     status_popup: Option<status_panels::Panel>,
+    tray_popup: Option<crate::tray_overflow::Panel>,
     closing_overlays: Vec<ClosingOverlay>,
     notice_snapshot: status_panels::NoticeStatus,
     notice_prefetch: Option<Receiver<status_panels::NoticeStatus>>,
@@ -658,6 +672,7 @@ struct WindowScan {
 enum Control {
     Music(MusicCommand),
     Tray,
+    Input,
     Quick,
     Notices,
     Calendar,
@@ -785,6 +800,8 @@ impl Dock {
             surface,
             visuals,
             settings,
+            all_tiles: tiles.clone(),
+            overflow_tiles: Vec::new(),
             tiles,
             window_scan: None,
             pin_prune,
@@ -799,6 +816,8 @@ impl Dock {
             work,
             screen,
             light,
+            surface_light: light,
+            next_luma_sample: Instant::now(),
             auto_hide_offset: 0.,
             auto_hide_revealed: true,
             status: Status::read(unsafe { GetLocalTime() }),
@@ -833,12 +852,15 @@ impl Dock {
             editable,
             drag: None,
             running_order: HashMap::new(),
+            flashing: HashSet::new(),
             menu: None,
             submenu: None,
+            submenu_close_at: None,
             quick: None,
             quick_snapshot: QuickSnapshot::default(),
             quick_prefetch: (options.native_app && enabled).then(QuickSnapshot::read),
             status_popup: None,
+            tray_popup: None,
             closing_overlays: Vec::new(),
             notice_snapshot: status_panels::NoticeStatus::default(),
             notice_prefetch: prefetch_notices.then(status_panels::prefetch_notices),
@@ -909,6 +931,21 @@ impl Dock {
         )
     }
 
+    fn place_motion(&self) -> Result<()> {
+        let origin = self.animated_origin();
+        if self.glass.is_some() {
+            let width = (self.layout.width * self.scale).round() as i32;
+            let height = (self.layout.height * self.scale).round() as i32;
+            let where_at = POINT {
+                x: origin.x + (self.position.left * self.scale).round() as i32,
+                y: origin.y + (self.position.top * self.scale).round() as i32,
+            };
+            self.backdrop.move_to(where_at, width, height)?;
+        }
+        self.surface
+            .move_to(origin, self.position.size.0, self.position.size.1)
+    }
+
     fn reflow(&mut self) -> Result<()> {
         let (work, screen, scale) = if self.settings.preferences.follow_cursor_monitor {
             let mut cursor = POINT::default();
@@ -929,6 +966,7 @@ impl Dock {
         }
         self.screen = screen;
         if self.settings.preferences.auto_hide_dock
+            || self.settings.preferences.smart_hide_dock
             || self.settings.preferences.follow_cursor_monitor
         {
             self.appbar = None;
@@ -964,14 +1002,19 @@ impl Dock {
                 self.work = work;
             }
         }
+        let system = strip_width(
+            self.settings.preferences.show_notification_bell,
+            self.has_music,
+        );
+        self.partition_overflow(
+            f64::from(self.work.right - self.work.left) / self.scale,
+            system,
+        );
         self.layout = Layout::new(
             &self.settings.appearance,
             self.tiles.len() + 1,
             f64::from(self.work.right - self.work.left) / self.scale,
-            strip_width(
-                self.settings.preferences.show_notification_bell,
-                self.has_music,
-            ),
+            system,
         );
         let position = Position::new(
             &self.layout,
@@ -983,7 +1026,15 @@ impl Dock {
         if scale_changed || position.size != self.position.size {
             self.visuals = Visuals::new(position.size, self.scale)?;
             for entry in self.icons.values_mut() {
-                entry.bitmap = self.visuals.drawing.bitmap_from_icon(entry.icon.0).ok();
+                if let Ok((bmp, plate)) =
+                    self.visuals.drawing.bitmap_from_icon_classified(entry.icon.0)
+                {
+                    entry.bitmap = Some(bmp);
+                    entry.plate = plate;
+                } else {
+                    entry.bitmap = None;
+                    entry.plate = crate::graphics::IconPlate::Light;
+                }
             }
             let cover = self
                 .music_track
@@ -1002,6 +1053,53 @@ impl Dock {
         self.place()
     }
 
+    fn update_surface_light(&mut self) -> bool {
+        if !self.light {
+            let changed = self.surface_light;
+            self.surface_light = false;
+            return changed;
+        }
+        let y = (self.position.origin.y + (self.position.top * self.scale).round() as i32 - 5)
+            .clamp(self.screen.top, (self.screen.bottom - 1).max(self.screen.top));
+        let dock_left =
+            self.position.origin.x + (self.position.left * self.scale).round() as i32;
+        let dock_w = (self.layout.width * self.scale).round().max(1.) as i32;
+        let mut sum = 0.0f32;
+        let mut count = 0u32;
+        unsafe {
+            let dc = GetDC(None);
+            if !dc.is_invalid() {
+                for frac in [0.12f32, 0.30, 0.50, 0.72, 0.88] {
+                    let x = (dock_left + (dock_w as f32 * frac) as i32)
+                        .clamp(self.screen.left, (self.screen.right - 1).max(self.screen.left));
+                    let pixel = GetPixel(dc, x, y).0;
+                    if pixel != 0xFFFF_FFFF {
+                        let r = (pixel & 0xFF) as f32;
+                        let g = ((pixel >> 8) & 0xFF) as f32;
+                        let b = ((pixel >> 16) & 0xFF) as f32;
+                        sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                        count += 1;
+                    }
+                }
+                let _ = ReleaseDC(None, dc);
+            }
+        }
+        let next = if count == 0 {
+            true
+        } else {
+            let bg_luma = sum / count as f32;
+            let eff = bg_luma * 0.84 + 255. * 0.16;
+            if self.surface_light {
+                eff >= 126.
+            } else {
+                eff >= 142.
+            }
+        };
+        let changed = self.surface_light != next;
+        self.surface_light = next;
+        changed
+    }
+
     fn animated_origin(&self) -> POINT {
         POINT {
             x: self.position.origin.x,
@@ -1009,10 +1107,61 @@ impl Dock {
         }
     }
 
+    fn foreground_obscures(&self) -> (bool, bool) {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() || unsafe { IsIconic(fg).as_bool() } {
+            return (false, false);
+        }
+        let pid = shell::window_owner(fg);
+        if pid == 0 || pid == std::process::id() {
+            return (false, false);
+        }
+        let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
+        if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
+            return (false, false);
+        }
+        let mut class = [0u16; 64];
+        let len = unsafe { GetClassNameW(fg, &mut class) }.max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        if matches!(
+            class.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        ) {
+            return (false, false);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(fg, &mut rect) }.is_err() {
+            return (false, false);
+        }
+        let fullscreen = rect.left <= self.screen.left
+            && rect.top <= self.screen.top
+            && rect.right >= self.screen.right
+            && rect.bottom >= self.screen.bottom;
+        let dock_left =
+            self.position.origin.x + (self.position.left * self.scale).round() as i32;
+        let dock_right = dock_left + (self.layout.width * self.scale).round() as i32;
+        let dock_top = self.position.origin.y + (self.position.top * self.scale).round() as i32;
+        let dock_bottom =
+            self.position.origin.y + (BACKDROP_BOTTOM * self.scale).round() as i32;
+        let overlapping = rect.right > dock_left
+            && rect.left < dock_right
+            && rect.bottom > dock_top
+            && rect.top < dock_bottom;
+        (fullscreen, overlapping)
+    }
+
     fn update_auto_hide(&mut self, elapsed: f64) -> Result<bool> {
         let hide_distance =
             (self.layout.height + self.settings.appearance.controls.bottom_gap + 6.) * self.scale;
-        let target = if !self.settings.preferences.auto_hide_dock {
+        let (fullscreen, overlapping) = self.foreground_obscures();
+        let should_hide = self.settings.preferences.auto_hide_dock
+            || fullscreen
+            || (self.settings.preferences.smart_hide_dock && overlapping);
+        let target = if !should_hide {
             self.auto_hide_revealed = true;
             0.
         } else {
@@ -1037,7 +1186,7 @@ impl Dock {
         if (self.auto_hide_offset - target).abs() < 0.5 {
             if self.auto_hide_offset != target {
                 self.auto_hide_offset = target;
-                self.place()?;
+                self.place_motion()?;
                 return Ok(true);
             }
             return Ok(false);
@@ -1045,7 +1194,7 @@ impl Dock {
         let rate = if target < self.auto_hide_offset { 18. } else { 12. };
         let alpha = 1. - (-rate * elapsed).exp();
         self.auto_hide_offset += (target - self.auto_hide_offset) * alpha;
-        self.place()?;
+        self.place_motion()?;
         Ok(true)
     }
 
@@ -1109,12 +1258,86 @@ impl Dock {
         Ok(true)
     }
 
+    fn partition_overflow(&mut self, work_width: f64, system_width: f64) {
+        let max_tiles =
+            Layout::max_visible_slots(&self.settings.appearance, work_width, system_width)
+                .saturating_sub(1);
+        if self.all_tiles.len() <= max_tiles || self.all_tiles.len() <= 3 {
+            self.tiles = self.all_tiles.clone();
+            self.overflow_tiles.clear();
+            return;
+        }
+        let first = self.all_tiles[0].clone();
+        let last = self.all_tiles[self.all_tiles.len() - 1].clone();
+        let middle = &self.all_tiles[1..self.all_tiles.len() - 1];
+        let keep_mid = max_tiles.saturating_sub(3);
+        let mut visible = Vec::with_capacity(keep_mid + 3);
+        let mut hidden = Vec::new();
+        visible.push(first);
+        let mut kept_indices: Vec<usize> = (0..middle.len().min(keep_mid)).collect();
+        if keep_mid > 0 {
+            for (idx, tile) in middle.iter().enumerate().skip(keep_mid) {
+                let urgent = tile.indicator == Indicator::Active
+                    || tile
+                        .windows
+                        .iter()
+                        .any(|w| self.flashing.contains(&(w.handle.0 as usize)));
+                if urgent
+                    && let Some(pos) = kept_indices.iter().rposition(|&k| {
+                        middle[k].indicator != Indicator::Active
+                            && !middle[k]
+                                .windows
+                                .iter()
+                                .any(|w| self.flashing.contains(&(w.handle.0 as usize)))
+                    })
+                {
+                    kept_indices[pos] = idx;
+                }
+            }
+        }
+        for (idx, tile) in middle.iter().enumerate() {
+            if kept_indices.contains(&idx) {
+                visible.push(tile.clone());
+            } else {
+                hidden.push(tile.clone());
+            }
+        }
+        let has_running = hidden.iter().any(|t| !t.windows.is_empty());
+        let mut overflow_tile = Tile {
+            app: App::new(
+                shell::OVERFLOW_ID,
+                &format!("更多应用 (+{})", hidden.len()),
+                "",
+            ),
+            windows: Vec::new(),
+            indicator: if has_running {
+                Indicator::Open
+            } else {
+                Indicator::Closed
+            },
+        };
+        if hidden.iter().any(|t| {
+            t.windows
+                .iter()
+                .any(|w| self.flashing.contains(&(w.handle.0 as usize)))
+        }) {
+            overflow_tile.indicator = Indicator::Active;
+        }
+        visible.push(overflow_tile);
+        visible.push(last);
+        self.tiles = visible;
+        self.overflow_tiles = hidden;
+    }
+
     fn refresh_icons(&mut self) {
-        let ids: std::collections::HashSet<_> =
-            self.tiles.iter().map(|tile| tile.app.id.as_str()).collect();
+        let ids: std::collections::HashSet<_> = self
+            .all_tiles
+            .iter()
+            .map(|tile| tile.app.id.as_str())
+            .collect();
         self.icons.retain(|id, _| ids.contains(id.as_str()));
-        for tile in &self.tiles {
-            if tile.app.id == shell::SETTINGS_ID {
+        for tile in &self.all_tiles {
+            if tile.app.id == shell::SETTINGS_ID || tile.app.id == shell::OVERFLOW_ID {
                 continue;
             }
             let source = if tile.app.id == shell::RECYCLE_ID {
@@ -1132,13 +1355,19 @@ impl Dock {
                 .is_none_or(|entry| entry.source != source || entry.icon.0.is_invalid())
             {
                 let icon = shell::icon(tile);
-                let bitmap = self.visuals.drawing.bitmap_from_icon(icon.0).ok();
+                let (bitmap, plate) = self
+                    .visuals
+                    .drawing
+                    .bitmap_from_icon_classified(icon.0)
+                    .map(|(bmp, plate)| (Some(bmp), plate))
+                    .unwrap_or((None, crate::graphics::IconPlate::Light));
                 self.icons.insert(
                     tile.app.id.clone(),
                     TileIcon {
                         source,
                         icon,
                         bitmap,
+                        plate,
                     },
                 );
             }
@@ -1250,7 +1479,12 @@ impl Dock {
             self.hovered = None;
             self.preview_slot = None;
         }
-        self.tiles = tiles;
+        self.all_tiles = tiles;
+        let system = strip_width(
+            self.settings.preferences.show_notification_bell,
+            media.window.is_some(),
+        );
+        self.partition_overflow((self.work.right - self.work.left) as f64 / self.scale, system);
         self.refresh_icons();
         let has_music = media.window.is_some();
         let music_changed = self.has_music != has_music;
@@ -1258,6 +1492,9 @@ impl Dock {
         let light = light_theme(self.settings.preferences.theme);
         let theme_changed = self.light != light;
         self.light = light;
+        if theme_changed {
+            self.update_surface_light();
+        }
         let status_changed = self.status != status;
         self.status = status;
         if structure_changed || settings_changed || music_changed || theme_changed {
@@ -1440,7 +1677,8 @@ impl Dock {
                 let tile = &self.tiles[index - 1];
                 let launching = tile.windows.is_empty()
                     && tile.indicator == Indicator::Closed
-                    && tile.app.id != shell::SETTINGS_ID;
+                    && tile.app.id != shell::SETTINGS_ID
+                    && tile.app.id != shell::OVERFLOW_ID;
                 if launching {
                     self.tile_motion = Some(TileMotion {
                         index,
@@ -1459,6 +1697,9 @@ impl Dock {
                 }
                 Some(index) if self.tiles[index - 1].app.id == shell::SETTINGS_ID => {
                     let _ = self.open_main(Feature::Dock);
+                }
+                Some(index) if self.tiles[index - 1].app.id == shell::OVERFLOW_ID => {
+                    let _ = self.open_context(Some(index), screen_point);
                 }
                 Some(index) => {
                     let tile = &self.tiles[index - 1];
@@ -1569,6 +1810,7 @@ impl Dock {
                 let saved = self.settings.set_preference("Theme", theme.into()).is_ok();
                 self.settings_message = (!saved).then_some(("未能保存主题设置。", true));
                 self.light = light_theme(self.settings.preferences.theme);
+                self.update_surface_light();
                 self.reflow()?;
             }
             Action::WaveStyle(style) => {
@@ -1659,6 +1901,7 @@ impl Dock {
             self.submenu = None;
             self.quick = None;
             self.status_popup = None;
+            self.tray_popup = None;
             self.closing_overlays.clear();
             self.preview.hide();
             self.preview_slot = None;
@@ -1796,8 +2039,16 @@ impl Dock {
         }
     }
 
+    fn dismiss_tray(&mut self) {
+        if let Some(mut panel) = self.tray_popup.take() {
+            panel.begin_close();
+            self.closing_overlays.push(ClosingOverlay::Tray(panel));
+        }
+    }
+
     fn dismiss_menu(&mut self) {
         self.menu_slot = None;
+        self.submenu_close_at = None;
         if let Some(mut menu) = self.submenu.take() {
             menu.begin_close();
             self.closing_overlays.push(ClosingOverlay::Menu(menu));
@@ -1811,6 +2062,7 @@ impl Dock {
     fn dismiss_all_popups(&mut self) {
         self.dismiss_quick();
         self.dismiss_status();
+        self.dismiss_tray();
         self.dismiss_menu();
         self.preview.begin_hide();
         self.preview_slot = None;
@@ -1822,6 +2074,7 @@ impl Dock {
             self.quick_snapshot = snapshot;
         }
         self.dismiss_status();
+        self.dismiss_tray();
         self.dismiss_menu();
         self.preview.begin_hide();
         self.preview_slot = None;
@@ -1848,7 +2101,9 @@ impl Dock {
     fn open_context(&mut self, slot: Option<usize>, point: POINT) -> Result<()> {
         self.hide_caption();
         self.dismiss_status();
+        self.dismiss_tray();
         self.dismiss_quick();
+        self.dismiss_tray();
         self.dismiss_menu();
         self.preview.begin_hide();
         self.preview_slot = None;
@@ -1878,8 +2133,11 @@ impl Dock {
                         self.settings.preferences.theme,
                         !taskbar::visible(),
                         self.settings.preferences.auto_hide_dock,
+                        self.settings.preferences.smart_hide_dock,
                         self.settings.preferences.follow_cursor_monitor,
                     )
+                } else if tile.app.id == shell::OVERFLOW_ID {
+                    menus::overflow(&self.overflow_tiles)
                 } else if tile.app.id == shell::RECYCLE_ID {
                     menus::recycle()
                 } else {
@@ -1895,6 +2153,7 @@ impl Dock {
                 self.settings.preferences.theme,
                 !taskbar::visible(),
                 self.settings.preferences.auto_hide_dock,
+                self.settings.preferences.smart_hide_dock,
                 self.settings.preferences.follow_cursor_monitor,
             ),
         };
@@ -1955,6 +2214,8 @@ impl Dock {
             }
             MenuAction::Theme(theme) => {
                 self.light = light_theme(theme);
+                self.update_surface_light();
+                let _ = self.place();
                 if self.editable {
                     self.settings.set_preference("Theme", theme.into()).is_ok()
                 } else {
@@ -1965,9 +2226,38 @@ impl Dock {
             MenuAction::AutoHide => {
                 let next = !self.settings.preferences.auto_hide_dock;
                 self.settings.preferences.auto_hide_dock = next;
+                if next {
+                    self.settings.preferences.smart_hide_dock = false;
+                }
                 let saved = if self.editable {
+                    let _ = self
+                        .settings
+                        .set_preference("SmartHideDock", self.settings.preferences.smart_hide_dock.into());
                     self.settings
                         .set_preference("AutoHideDock", next.into())
+                        .is_ok()
+                } else {
+                    true
+                };
+                if !next {
+                    self.auto_hide_offset = 0.;
+                    self.auto_hide_revealed = true;
+                }
+                self.reflow()?;
+                saved
+            }
+            MenuAction::SmartHide => {
+                let next = !self.settings.preferences.smart_hide_dock;
+                self.settings.preferences.smart_hide_dock = next;
+                if next {
+                    self.settings.preferences.auto_hide_dock = false;
+                }
+                let saved = if self.editable {
+                    let _ = self
+                        .settings
+                        .set_preference("AutoHideDock", self.settings.preferences.auto_hide_dock.into());
+                    self.settings
+                        .set_preference("SmartHideDock", next.into())
                         .is_ok()
                 } else {
                     true
@@ -2014,7 +2304,7 @@ impl Dock {
                     shell::launch(&file, &args, "", &verb, SW_SHOWNORMAL.0).is_ok()
                 }),
             MenuAction::OpenApp(id) => {
-                if let Some(tile) = self.tiles.iter().find(|tile| tile.app.id == id) {
+                if let Some(tile) = self.all_tiles.iter().find(|tile| tile.app.id == id) {
                     if let Some(window) = tile.windows.iter().find(|window| window.valid()) {
                         desktop::activate(window.handle);
                         true
@@ -2219,6 +2509,13 @@ impl Dock {
         }
         if let Some(submenu) = &mut self.submenu {
             submenu.tick(now)?;
+            if self.submenu_close_at.is_some_and(|until| now >= until) {
+                self.submenu_close_at = None;
+                if let Some(mut old) = self.submenu.take() {
+                    old.begin_close();
+                    self.closing_overlays.push(ClosingOverlay::Menu(old));
+                }
+            }
         }
         self.preview.tick(now);
         if let Some(caption) = &mut self.caption {
@@ -2251,7 +2548,14 @@ impl Dock {
                 self.next_notice_prefetch = now + Duration::from_secs(12);
             }
         }
-        if automatic || (self.menu.is_none() && self.quick.is_none() && self.status_popup.is_none())
+        if let Some(panel) = &mut self.tray_popup {
+            panel.tick(now)?;
+        }
+        if automatic
+            || (self.menu.is_none()
+                && self.quick.is_none()
+                && self.status_popup.is_none()
+                && self.tray_popup.is_none())
         {
             return Ok(dirty);
         }
@@ -2283,7 +2587,11 @@ impl Dock {
             || self
                 .status_popup
                 .as_ref()
-                .is_some_and(|panel| panel.contains(cursor) || panel.dragging());
+                .is_some_and(|panel| panel.contains(cursor) || panel.dragging())
+            || self
+                .tray_popup
+                .as_ref()
+                .is_some_and(|panel| panel.contains(cursor));
         let (x, y) = self.position.point(cursor, self.scale);
         let in_dock = ((0. ..self.layout.width).contains(&x)
             && (0. ..self.layout.height).contains(&y))
@@ -2331,6 +2639,9 @@ impl Dock {
             return Some(Control::Tray);
         }
         let status = offset + TRAY_WIDTH;
+        if hit(status + 2., status + 34., 15.) {
+            return Some(Control::Input);
+        }
         if hit(status + 38., status + 93., 15.) {
             return Some(Control::Quick);
         }
@@ -2342,12 +2653,17 @@ impl Dock {
         if hit(clock, clock + 76., 18.) {
             return Some(Control::Calendar);
         }
-        hit(clock + 78., clock + 92., 16.).then_some(Control::ShowDesktop)
+        hit(clock + 84., clock + 100., 16.).then_some(Control::ShowDesktop)
     }
 
     fn status_click(&mut self, point: POINT) -> Result<bool> {
         match self.control_at(point) {
             Some(Control::Tray) => self.open_tray_overflow()?,
+            Some(Control::Input) => {
+                self.hide_caption();
+                self.dismiss_all_popups();
+                let _ = shell_actions::windows_shortcut(0x20);
+            }
             Some(Control::Quick) => self.open_quick(QuickPage::Overview)?,
             Some(Control::Notices) => self.open_status(StatusKind::Notices)?,
             Some(Control::Calendar) => self.open_status(StatusKind::Calendar)?,
@@ -2365,14 +2681,44 @@ impl Dock {
         self.hide_caption();
         self.dismiss_quick();
         self.dismiss_status();
+        self.dismiss_menu();
         self.preview.begin_hide();
         self.preview_slot = None;
-        if self.menu.is_some() {
-            self.dismiss_menu();
+        if self.tray_popup.is_some() {
+            self.dismiss_tray();
             return Ok(());
         }
-        let icons = crate::tray_overflow::list_icons();
-        let rows = menus::tray_overflow(&icons);
+        let mut hints: Vec<(String, String)> = self
+            .all_tiles
+            .iter()
+            .filter_map(|tile| {
+                tile.app
+                    .image_path
+                    .as_ref()
+                    .map(|path| (tile.app.name.clone(), path.clone()))
+            })
+            .collect();
+        if let Some(track) = &self.music_track
+            && let Some(music_exe) = self
+                .all_tiles
+                .iter()
+                .find_map(|tile| {
+                    let path = tile.app.image_path.as_deref()?;
+                    path.to_ascii_lowercase()
+                        .contains("cloudmusic")
+                        .then(|| path.to_string())
+                })
+        {
+            if !track.title.trim().is_empty() {
+                hints.push((track.title.clone(), music_exe.clone()));
+            }
+            if !track.artist.trim().is_empty() {
+                hints.push((track.artist.clone(), music_exe));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            hints.push(("Pudding".into(), exe.to_string_lossy().into_owned()));
+        }
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
         let left_x = self.position.origin.x
             + ((self.strip_left() + offset + 5.) * self.scale).round() as i32;
@@ -2380,18 +2726,16 @@ impl Dock {
             x: left_x,
             y: self.dock_anchor().y,
         };
-        let mut menu = Menu::open(
+        let panel = crate::tray_overflow::Panel::open(
             self.instance,
-            rows,
+            anchor,
+            self.work,
             self.scale as f32,
             self.light,
-            self.work,
-            anchor,
-            false,
-            None,
+            self.settings.appearance.status_tint(self.light),
+            &hints,
         )?;
-        menu.paint(|_| None)?;
-        self.menu = Some(menu);
+        self.tray_popup = Some(panel);
         Ok(())
     }
 
@@ -2401,6 +2745,7 @@ impl Dock {
             self.notice_snapshot = snapshot;
         }
         self.dismiss_quick();
+        self.dismiss_tray();
         self.dismiss_menu();
         self.preview.begin_hide();
         self.preview_slot = None;
@@ -2753,18 +3098,18 @@ impl Dock {
             p(radius),
             rgba_color(brush),
         );
-        // Subtle vertical glass sheen: gentle overhead skylight at top + grounded depth at bottom.
+        // Subtle vertical glass sheen: ultra-sheer macOS glass refraction so wallpaper vibrancy shines through.
         let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 76]),
-                (0.42, [255, 255, 255, 22]),
-                (1., [140, 152, 172, 26]),
+                (0., [255, 255, 255, 16]),
+                (0.5, [255, 255, 255, 4]),
+                (1., [255, 255, 255, 8]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 28]),
-                (0.38, [255, 255, 255, 10]),
-                (1., [0, 0, 0, 26]),
+                (0., [255, 255, 255, 20]),
+                (0.45, [255, 255, 255, 5]),
+                (1., [0, 0, 0, 24]),
             ]
         };
         let sheen = canvas.gradient(p(top), p(bottom), &sheen_stops)?;
@@ -2773,34 +3118,26 @@ impl Dock {
             p(radius),
             &sheen,
         );
-        // macOS-style soft glass edge: a whisper-thin 1px outer depth hairline +
-        // a subtle 1px inner specular highlight instead of a harsh white top bar.
-        let outer_alpha = if self.light { 30 } else { 58 };
-        canvas.stroke(
-            [p(left) + 0.5, p(top) + 0.5, p(right) - 0.5, p(bottom) - 0.5],
-            (p(radius) - 0.5).max(0.),
-            1.,
-            rgba_color([0, 0, 0, outer_alpha]),
-        );
-        let inner = if self.light {
+        // macOS-style single-hairline glass edge flush with the backdrop clip (no double-border gap).
+        let rim = if self.light {
             [
-                (0., [255, 255, 255, 118]),
-                (0.38, [255, 255, 255, 48]),
-                (1., [255, 255, 255, 22]),
+                (0., [255, 255, 255, 68]),
+                (0.5, [255, 255, 255, 34]),
+                (1., [255, 255, 255, 48]),
             ]
         } else {
             [
                 (0., [255, 255, 255, 42]),
-                (0.38, [255, 255, 255, 18]),
-                (1., [255, 255, 255, 10]),
+                (0.5, [255, 255, 255, 20]),
+                (1., [255, 255, 255, 26]),
             ]
         };
-        let inner = canvas.gradient(p(top), p(bottom), &inner)?;
+        let rim = canvas.gradient(p(top), p(bottom), &rim)?;
         canvas.outline(
-            [p(left) + 1.5, p(top) + 1.5, p(right) - 1.5, p(bottom) - 1.5],
-            (p(radius) - 1.5).max(0.),
+            [p(left) + 0.5, p(top) + 0.5, p(right) - 0.5, p(bottom) - 0.5],
+            (p(radius) - 0.5).max(0.),
             1.,
-            &inner,
+            &rim,
         );
         if self.has_music {
             let accent = self
@@ -2840,23 +3177,114 @@ impl Dock {
         for (index, slot) in self.slots.iter().enumerate() {
             let (x, y, size) = face(index, slot);
             if index == 0 {
-                draw_start(canvas, p(x), p(y), p(size))?;
+                if self.native_popup_visible
+                    || self.native_popup_pending.is_some()
+                    || self.menu_slot == Some(0)
+                {
+                    let pad = 4.5;
+                    let (shade, alpha) = if self.surface_light { (0, 22) } else { (255, 32) };
+                    canvas.tile(
+                        [p(x - pad), p(y - pad), p(x + size + pad), p(y + size + pad)],
+                        p(size * 0.28),
+                        color(shade, shade, shade, alpha),
+                    );
+                }
+                draw_start(canvas, &self.visuals.start_mark, p(x), p(y), p(size))?;
             } else {
                 let tile = &self.tiles[index - 1];
+                if index > 1 {
+                    let prev = &self.tiles[index - 2];
+                    let before_utility = tile.app.id == shell::OVERFLOW_ID
+                        || (tile.app.id == shell::RECYCLE_ID
+                            && prev.app.id != shell::OVERFLOW_ID);
+                    if before_utility {
+                        let prev_slot = self.slots[index - 1];
+                        let mid_x = left + (prev_slot.left + prev_slot.size + slot.left) * 0.5;
+                        let cy = top + self.layout.height * 0.5;
+                        draw_feathered_divider(
+                            canvas,
+                            p(mid_x),
+                            p(cy - 11.),
+                            p(cy + 11.),
+                            p(1.),
+                            self.surface_light,
+                            46,
+                        )?;
+                    }
+                }
                 if tile.app.id == shell::SETTINGS_ID {
+                    // Pudding.png has ~4.7% transparent outer margin on each side; bleed
+                    // slightly so its visible squircle matches neighboring full-bleed icons.
+                    let bleed = size * 0.047;
                     canvas.bitmap(
                         &self.visuals.pudding,
-                        [p(x), p(y), p(x + size), p(y + size)],
+                        [
+                            p(x - bleed),
+                            p(y - bleed),
+                            p(x + size + bleed),
+                            p(y + size + bleed),
+                        ],
                     );
-                } else if let Some(bitmap) = self
-                    .icons
-                    .get(&tile.app.id)
-                    .and_then(|entry| entry.bitmap.as_ref())
-                {
-                    let x = p(x).round();
-                    let y = p(y).round();
-                    let size = p(size).round();
-                    canvas.bitmap(bitmap, [x, y, x + size, y + size]);
+                } else if tile.app.id == shell::OVERFLOW_ID {
+                    draw_icon_plate(
+                        canvas,
+                        p(x),
+                        p(y),
+                        p(size),
+                        if self.surface_light {
+                            crate::graphics::IconPlate::Light
+                        } else {
+                            crate::graphics::IconPlate::Dark
+                        },
+                    )?;
+                    let dot = if self.surface_light {
+                        [35, 39, 48, 220]
+                    } else {
+                        [244, 245, 247, 235]
+                    };
+                    let r = p(size * 0.08).max(1.8);
+                    let cy = p(y + size * 0.5);
+                    for offset in [-0.24, 0.0, 0.24] {
+                        let cx = p(x + size * (0.5 + offset));
+                        canvas.tile([cx - r, cy - r, cx + r, cy + r], r, rgba_color(dot));
+                    }
+                } else if let Some(entry) = self.icons.get(&tile.app.id) {
+                    if let Some(bitmap) = &entry.bitmap {
+                        if tile.app.id == shell::RECYCLE_ID {
+                            // Match macOS Trash: floats cleanly without a square tile behind it.
+                            let ix = p(x).round();
+                            let iy = p(y).round();
+                            let isize = p(size).round();
+                            canvas.bitmap(bitmap, [ix, iy, ix + isize, iy + isize]);
+                        } else if entry.plate == crate::graphics::IconPlate::FullBleed {
+                            let ix = p(x).round();
+                            let iy = p(y).round();
+                            let isize = p(size).round();
+                            canvas.rounded_bitmap(
+                                bitmap,
+                                [ix, iy, ix + isize, iy + isize],
+                                p(size * 0.24),
+                            );
+                        } else {
+                            draw_icon_plate(canvas, p(x), p(y), p(size), entry.plate)?;
+                            let pad = size
+                                * if entry.plate == crate::graphics::IconPlate::Dark {
+                                    0.15
+                                } else {
+                                    0.13
+                                };
+                            let ix = p(x + pad).round();
+                            let iy = p(y + pad).round();
+                            let isize = p(size - 2. * pad).round();
+                            canvas.rounded_bitmap(
+                                bitmap,
+                                [ix, iy, ix + isize, iy + isize],
+                                p(size * 0.14),
+                            );
+                        }
+                    } else if tile.app.id != shell::RECYCLE_ID {
+                        draw_icon_plate(canvas, p(x), p(y), p(size), entry.plate)?;
+                    }
                 } else if self
                     .icons
                     .get(&tile.app.id)
@@ -2880,14 +3308,31 @@ impl Dock {
                         false,
                     );
                 }
-                draw_indicator(
-                    canvas,
-                    self.light,
-                    tile.indicator,
-                    p(x + size / 2.),
-                    p(bottom - 8.),
-                    p(1.),
-                );
+                let flashing = tile.indicator != Indicator::Active
+                    && tile
+                        .windows
+                        .iter()
+                        .any(|win| self.flashing.contains(&(win.handle.0 as usize)));
+                if flashing {
+                    let w = 3.5 * p(1.);
+                    let h = 1.5 * p(1.);
+                    let cx = p(x + size / 2.);
+                    let cy = p(bottom - 5.5);
+                    canvas.tile(
+                        [cx - w, cy - h, cx + w, cy + h],
+                        h,
+                        rgba_color([251, 146, 60, 245]),
+                    );
+                } else {
+                    draw_indicator(
+                        canvas,
+                        self.surface_light,
+                        tile.indicator,
+                        p(x + size / 2.),
+                        p(bottom - 5.5),
+                        p(1.),
+                    );
+                }
             }
         }
         self.paint_status(media)?;
@@ -2895,15 +3340,20 @@ impl Dock {
             && let Some((text, _)) = &self.active_tip
         {
             let center = left + self.layout.width / 2.;
+            let (tip_bg, tip_ink) = if self.light {
+                (color(248, 250, 253, 242), color(24, 28, 36, 255))
+            } else {
+                (color(27, 29, 33, 235), color(244, 245, 247, 255))
+            };
             self.visuals.drawing.tile(
                 [p(center - 84.), p(top - 30.), p(center + 84.), p(top - 7.)],
                 p(7.),
-                color(27, 29, 33, 235),
+                tip_bg,
             );
             self.visuals.drawing.text(
                 &utf16(text),
                 [p(center - 73.), p(top - 27.), p(center + 77.), p(top - 7.)],
-                color(244, 245, 247, 255),
+                tip_ink,
                 true,
             );
         }
@@ -2927,11 +3377,12 @@ impl Dock {
                 && entry.bitmap.is_none()
             {
                 let (x, y, size) = face(index + 1, slot);
+                let pad = size * 0.14;
                 canvas.icon(
                     entry.icon.0,
-                    p(x).round() as i32,
-                    p(y).round() as i32,
-                    p(size).round() as i32,
+                    p(x + pad).round() as i32,
+                    p(y + pad).round() as i32,
+                    p(size - 2. * pad).round() as i32,
                 );
             }
         }
@@ -2953,6 +3404,7 @@ impl Dock {
             || self.submenu.is_some()
             || self.quick.is_some()
             || self.status_popup.is_some()
+            || self.tray_popup.is_some()
             || self.preview.is_open()
     }
 
@@ -3060,8 +3512,9 @@ impl Dock {
     }
 
     fn status_feedback(&self, pressed: bool, hovered: bool) -> D2D1_COLOR_F {
-        let shade = if self.light { 0 } else { 255 };
-        let alpha = match (self.light, pressed, hovered) {
+        let light = self.surface_light;
+        let shade = if light { 0 } else { 255 };
+        let alpha = match (light, pressed, hovered) {
             (true, true, _) => 30,
             (false, true, _) => 38,
             (true, false, true) => 18,
@@ -3080,6 +3533,8 @@ impl Dock {
         let mut x = self.strip_left();
         let selected = if self.quick.is_some() {
             Some(Control::Quick)
+        } else if self.tray_popup.is_some() {
+            Some(Control::Tray)
         } else {
             self.status_popup.as_ref().map(|panel| match panel.kind() {
                 StatusKind::Calendar => Control::Calendar,
@@ -3101,6 +3556,7 @@ impl Dock {
                 Control::Music(MusicCommand::Toggle) => (166., 194., 15.),
                 Control::Music(MusicCommand::Next) => (194., 218., 15.),
                 Control::Tray => (offset + 5., offset + 29., 15.),
+                Control::Input => (status + 2., status + 34., 15.),
                 Control::Quick => (status + 38., status + 93., 15.),
                 Control::Notices => (status + 97., status + 127., 15.),
                 Control::Calendar => {
@@ -3108,8 +3564,8 @@ impl Dock {
                     (start, start + 76., 18.)
                 }
                 Control::ShowDesktop => {
-                    let start = status + if bell { 134. } else { 100. } + 78.;
-                    (start, start + 14., 16.)
+                    let start = status + if bell { 134. } else { 100. } + 84.;
+                    (start, start + 16., 16.)
                 }
             };
             canvas.tile(
@@ -3126,29 +3582,34 @@ impl Dock {
                 ),
             );
         }
-        let ink = rgba_color(if self.light {
-            [35, 39, 48, 255]
+        let ink_light = self.surface_light;
+        let ink = rgba_color(if ink_light {
+            [28, 32, 42, 255]
         } else {
-            [230, 231, 235, 255]
+            [238, 240, 244, 255]
         });
-        let divider = if self.light {
-            color(0, 0, 0, 28)
-        } else {
-            color(255, 255, 255, 24)
-        };
-        let divide = |x| {
-            canvas.tile(
-                [p(x), p(center_y - 6.), p(x + 1.), p(center_y + 6.)],
-                0.,
-                divider,
+        let divide = |x| -> Result<()> {
+            draw_feathered_divider(
+                canvas,
+                p(x + 0.5),
+                p(center_y - 10.),
+                p(center_y + 10.),
+                p(1.),
+                ink_light,
+                48,
             )
         };
         let glyph = |shape: &Glyph, x, size, stroke| {
             shape.draw(canvas, [p(x), p(center_y)], p(size), ink, p(stroke))
         };
         if self.has_music {
-            divide(x);
+            divide(x)?;
             let art_x = x + 10.;
+            let art_bg = if ink_light {
+                color(0, 0, 0, 18)
+            } else {
+                color(255, 255, 255, 35)
+            };
             canvas.tile(
                 [
                     p(art_x),
@@ -3157,10 +3618,10 @@ impl Dock {
                     p(center_y + 12.5),
                 ],
                 p(5.),
-                color(255, 255, 255, 35),
+                art_bg,
             );
             if let Some(cover) = &self.music_cover {
-                canvas.bitmap(
+                canvas.rounded_bitmap(
                     cover,
                     [
                         p(art_x),
@@ -3168,6 +3629,7 @@ impl Dock {
                         p(art_x + 25.),
                         p(center_y + 12.5),
                     ],
+                    p(5.),
                 );
             } else {
                 glyph(&visuals.music, art_x + 12.5, 12., 1.25);
@@ -3186,26 +3648,36 @@ impl Dock {
                     |track| (track.title.as_str(), track.artist.as_str()),
                 );
             let labels = art_x + 32.;
+            let music_title_ink = if ink_light {
+                color(24, 28, 36, 255)
+            } else {
+                color(244, 245, 248, 255)
+            };
+            let music_artist_ink = if ink_light {
+                color(76, 84, 100, 235)
+            } else {
+                color(202, 206, 216, 235)
+            };
             canvas.formatted_text(
                 &utf16(title),
                 [
                     p(labels),
-                    p(center_y - 13.),
+                    p(center_y - 13.5),
                     p(labels + 96.),
-                    p(center_y + 2.),
+                    p(center_y + 0.5),
                 ],
-                color(238, 234, 240, 255),
+                music_title_ink,
                 &visuals.title_font,
             );
             canvas.formatted_text(
                 &utf16(artist),
                 [
                     p(labels),
-                    p(center_y + 2.),
+                    p(center_y + 0.5),
                     p(labels + 96.),
-                    p(center_y + 14.),
+                    p(center_y + 13.5),
                 ],
-                color(189, 184, 196, 255),
+                music_artist_ink,
                 &visuals.artist_font,
             );
             glyph(&visuals.previous, labels + 112., 12., 0.);
@@ -3222,7 +3694,7 @@ impl Dock {
             glyph(&visuals.next, labels + 164., 12., 0.);
             x += MUSIC_WIDTH;
         }
-        divide(x);
+        divide(x)?;
         let cx = p(x + 17.);
         let cy = p(center_y);
         canvas.line([cx - p(4.), cy + p(2.)], [cx, cy - p(2.)], p(1.4), ink);
@@ -3233,7 +3705,7 @@ impl Dock {
         } else {
             canvas.formatted_text(
                 &utf16(self.status.input),
-                [p(x + 8.3), p(center_y - 9.), p(x + 26.), p(center_y + 10.)],
+                [p(x + 8.3), p(center_y - 10.), p(x + 26.), p(center_y + 10.)],
                 ink,
                 &visuals.input_font,
             );
@@ -3265,46 +3737,40 @@ impl Dock {
             x += BELL_WIDTH;
         }
         x += 7.;
-        let time_ink = if self.light {
-            [30, 34, 43, 255]
+        let time_ink = if ink_light {
+            [24, 28, 36, 255]
         } else {
-            [230, 227, 233, 255]
+            [242, 244, 248, 255]
         };
-        let date_ink = if self.light {
-            [91, 98, 114, 255]
+        let date_ink = if ink_light {
+            [78, 86, 102, 240]
         } else {
-            [189, 184, 196, 255]
+            [202, 206, 216, 235]
         };
         canvas.formatted_text(
             &utf16(&self.status.time),
-            [p(x), p(center_y - 14.), p(x + 76.), p(center_y + 2.)],
+            [p(x), p(center_y - 14.5), p(x + 76.), p(center_y + 0.5)],
             rgba_color(time_ink),
             &visuals.clock_font,
         );
         canvas.formatted_text(
             &utf16(&self.status.date),
-            [p(x), p(center_y + 1.), p(x + 76.), p(center_y + 15.)],
+            [p(x), p(center_y + 0.5), p(x + 76.), p(center_y + 14.5)],
             rgba_color(date_ink),
             &visuals.date_font,
         );
-        // Far-right "Show Desktop" sliver bar (Win+D), matching the native Windows taskbar edge button.
-        let desktop_cx = x + 85.;
+        // Far-right "Show Desktop" sliver hairline (Win+D): ultra-thin 1px feathered line.
+        let desktop_cx = x + 93.;
         let sliver_hovered = self.control_hover == Some(Control::ShowDesktop);
-        let sliver_ink = if self.light {
-            [35, 39, 48, if sliver_hovered { 165 } else { 68 }]
-        } else {
-            [255, 255, 255, if sliver_hovered { 185 } else { 72 }]
-        };
-        canvas.tile(
-            [
-                p(desktop_cx - 1.25),
-                p(center_y - 10.),
-                p(desktop_cx + 1.25),
-                p(center_y + 10.),
-            ],
-            p(1.25),
-            rgba_color(sliver_ink),
-        );
+        draw_feathered_divider(
+            canvas,
+            p(desktop_cx),
+            p(center_y - 11.),
+            p(center_y + 11.),
+            p(1.),
+            ink_light,
+            if sliver_hovered { 165 } else { 58 },
+        )?;
         Ok(())
     }
 
@@ -3360,43 +3826,132 @@ fn utf16(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-fn draw_start(canvas: &Drawing, left: f32, top: f32, size: f32) -> Result<()> {
-    let gradient = canvas.gradient(
-        top,
-        top + size,
-        &[(0., [111, 225, 247, 255]), (1., [29, 150, 241, 255])],
-    )?;
-    let path = canvas.geometry()?;
+fn start_mark(canvas: &Drawing) -> Result<ID2D1PathGeometry> {
+    let mark = canvas.geometry()?;
+    // The outer edges share the same perspective across the open gutters.
+    let panes = [
+        [(7., 13.5), (21.5, 10.7), (21.5, 22.5), (7., 22.5)],
+        [(24.5, 10.1), (41., 7.), (41., 22.5), (24.5, 22.5)],
+        [(7., 25.5), (21.5, 25.5), (21.5, 37.3), (7., 34.5)],
+        [(24.5, 25.5), (41., 25.5), (41., 41.), (24.5, 37.9)],
+    ];
+    let point = |(x, y)| Vector2 { X: x, Y: y };
     unsafe {
-        let sink = path.Open()?;
-        for (x, y) in [(0f32, 0f32), (13., 0.), (0., 13.), (13., 13.)] {
-            let point = |dx: f32, dy: f32| Vector2 {
-                X: left + (x + dx) * size / 24.,
-                Y: top + (y + dy) * size / 24.,
-            };
-            sink.BeginFigure(point(0., 0.), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(point(11., 0.));
-            sink.AddLine(point(11., 11.));
-            sink.AddLine(point(0., 11.));
+        let sink = mark.Open()?;
+        for [first, second, third, last] in panes {
+            sink.BeginFigure(point(first), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLines(&[point(second), point(third), point(last)]);
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         }
         sink.Close()?;
     }
-    canvas.fill_geometry(&path, &gradient);
+    Ok(mark)
+}
+
+fn draw_start(
+    canvas: &Drawing,
+    _mark: &ID2D1PathGeometry,
+    left: f32,
+    top: f32,
+    size: f32,
+) -> Result<()> {
+    // Match native Windows 11 Start button proportions & diagonal blue gradient,
+    // with soft rounded pane corners to harmonize with the macOS-style Dock.
+    let inset = size * 0.03;
+    let left = left + inset;
+    let top = top + inset;
+    let size = size - 2. * inset;
+    let gap = (size * 0.055).max(1.2);
+    let pane = (size - gap) * 0.5;
+    let pr = (pane * 0.18).max(1.5);
+    let gradient = canvas.gradient_between(
+        [left, top],
+        [left + size, top + size],
+        &[
+            (0., [114, 224, 255, 255]),
+            (0.5, [48, 174, 250, 255]),
+            (1., [8, 122, 224, 255]),
+        ],
+    )?;
+    for (row, col) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        let px = left + col as f32 * (pane + gap);
+        let py = top + row as f32 * (pane + gap);
+        canvas.fill_gradient([px, py, px + pane, py + pane], pr, &gradient);
+    }
+    Ok(())
+}
+
+fn draw_icon_plate(
+    canvas: &Drawing,
+    x: f32,
+    y: f32,
+    size: f32,
+    plate: crate::graphics::IconPlate,
+) -> Result<()> {
+    let r = size * 0.24;
+    match plate {
+        crate::graphics::IconPlate::Dark => {
+            let fill = canvas.gradient(
+                y,
+                y + size,
+                &[(0., [44, 48, 58, 255]), (1., [22, 25, 32, 255])],
+            )?;
+            canvas.fill_gradient([x, y, x + size, y + size], r, &fill);
+            let rim = canvas.gradient(
+                y,
+                y + size,
+                &[(0., [255, 255, 255, 68]), (1., [255, 255, 255, 16])],
+            )?;
+            canvas.outline(
+                [x + 0.5, y + 0.5, x + size - 0.5, y + size - 0.5],
+                (r - 0.5).max(0.),
+                1.,
+                &rim,
+            );
+        }
+        _ => {
+            canvas.tile([x, y, x + size, y + size], r, color(255, 255, 255, 255));
+        }
+    }
+    Ok(())
+}
+
+fn draw_feathered_divider(
+    canvas: &Drawing,
+    x: f32,
+    top_y: f32,
+    bot_y: f32,
+    scale: f32,
+    ink_light: bool,
+    alpha: u8,
+) -> Result<()> {
+    let rgb = if ink_light { [35, 39, 48] } else { [255, 255, 255] };
+    let grad = canvas.gradient(
+        top_y,
+        bot_y,
+        &[
+            (0., [rgb[0], rgb[1], rgb[2], 0]),
+            (0.3, [rgb[0], rgb[1], rgb[2], alpha]),
+            (0.7, [rgb[0], rgb[1], rgb[2], alpha]),
+            (1., [rgb[0], rgb[1], rgb[2], 0]),
+        ],
+    )?;
+    let half = (0.5 * scale).max(0.5);
+    canvas.fill_gradient([x - half, top_y, x + half, bot_y], half, &grad);
     Ok(())
 }
 
 fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y: f32, scale: f32) {
     let (width, height, color) = match (indicator, light) {
         (Indicator::Closed, _) => return,
-        (Indicator::Background, false) => (4., 4., [155, 166, 184, 140]),
-        (Indicator::Background, true) => (4., 4., [90, 98, 115, 140]),
-        (Indicator::Minimized, false) => (7., 2., [208, 214, 224, 124]),
-        (Indicator::Minimized, true) => (7., 2., [59, 66, 82, 122]),
-        (Indicator::Open, false) => (10., 3., [236, 239, 244, 220]),
-        (Indicator::Open, true) => (10., 3., [43, 49, 64, 204]),
-        (Indicator::Active, false) => (16., 3., [52, 211, 153, 255]),
-        (Indicator::Active, true) => (16., 3., [16, 185, 129, 255]),
+        (Indicator::Background, false) => (3., 3., [190, 200, 216, 135]),
+        (Indicator::Background, true) => (3., 3., [50, 58, 74, 140]),
+        (Indicator::Minimized, false) => (3.5, 3.5, [218, 224, 234, 150]),
+        (Indicator::Minimized, true) => (3.5, 3.5, [42, 48, 62, 155]),
+        (Indicator::Open, false) => (4., 4., [242, 246, 252, 235]),
+        (Indicator::Open, true) => (4., 4., [22, 26, 36, 225]),
+        (Indicator::Active, false) => (8., 3., [52, 211, 153, 255]),
+        (Indicator::Active, true) => (8., 3., [16, 185, 129, 255]),
     };
     let width = width * scale / 2.;
     let height = height * scale / 2.;
@@ -3799,13 +4354,15 @@ fn draw_wave(
                 if energy <= 0.02 || edge <= 0.05 {
                     continue;
                 }
+                let halo_r = (3.4 + 4.4 * energy) * scale;
+                let core_r = (1.1 + 1.1 * energy) * scale;
                 let bob = ((phase * (1.2 + (i % 3) as f32 * 0.35) + seed * 1.7).sin() * 0.5 + 0.5)
                     * 0.35;
-                let lift = (0.18 + energy * 0.68 + bob * energy).min(0.92);
+                let lift = (0.15 + energy * 0.65 + bob * energy).min(0.95);
                 let cx = x + u * width;
-                let cy = bottom - lift * (height - 3. * scale) - 1.5 * scale;
-                let halo_r = (4.5 + 6.5 * energy) * scale;
-                let core_r = (1.1 + 1.1 * energy) * scale;
+                let min_cy = y + halo_r + 1. * scale;
+                let max_cy = (bottom - core_r - 1.5 * scale).max(min_cy);
+                let cy = (max_cy - lift * (max_cy - min_cy)).clamp(min_cy, max_cy);
                 let halo_a = (125. * energy * edge).round().clamp(0., 255.) as u8;
                 let core_a = (235. * (0.35 + 0.65 * energy) * edge)
                     .round()
@@ -3839,7 +4396,7 @@ fn draw_wave(
                 canvas.radial_glow(
                     [cx, bottom],
                     width * (0.12 + 0.14 * bass),
-                    height * (0.45 + 0.55 * total),
+                    (height * (0.42 + 0.48 * total)).min(height - 2. * scale),
                     &[(0., tint(core_a)), (0.55, tint(core_a / 3)), (1., tint(0))],
                 )?;
             }
@@ -3859,7 +4416,8 @@ fn draw_wave(
                     continue;
                 }
                 let rx = width * (0.08 + 0.42 * progress);
-                let ry = height * (0.28 + 0.78 * progress) * (0.55 + 0.55 * energy);
+                let ry = (height * (0.28 + 0.72 * progress) * (0.55 + 0.55 * energy))
+                    .min(height - 2. * scale);
                 let fade = (1. - progress).powf(0.85) * (progress * 5.).min(1.);
                 let alpha = (210. * fade * (0.35 + 0.65 * energy))
                     .round()
@@ -3942,7 +4500,11 @@ pub fn run(options: &Options) -> Result<String> {
         None
     };
     let activate = app_runtime::activate_message();
-    if options.initial_feature.is_some() || (options.native_app && !options.background) {
+    let shell_hook = unsafe {
+        let _ = RegisterShellHookWindow(dock.surface.0);
+        RegisterWindowMessageW(w!("SHELLHOOK"))
+    };
+    if options.initial_feature.is_some() {
         dock.open_main(feature)?;
     }
     dock.paint(&media)?;
@@ -4003,6 +4565,20 @@ pub fn run(options: &Options) -> Result<String> {
         }
         if status == 0 || (message.hwnd == dock.surface.0 && message.message == WM_CLOSE) {
             break;
+        }
+        if shell_hook != 0 && message.message == shell_hook {
+            let code = message.wParam.0 as u32;
+            let hwnd = message.lParam.0 as usize;
+            if code == 0x8006 && hwnd != 0 {
+                // HSHELL_FLASH: app requests attention (e.g. WeChat / QQ / DingTalk new message)
+                if dock.flashing.insert(hwnd) {
+                    dock.paint(&media)?;
+                }
+            } else if matches!(code, 4 | 0x8004 | 2) && dock.flashing.remove(&hwnd) {
+                // HSHELL_WINDOWACTIVATED / HSHELL_RUDEAPPACTIVATED / HSHELL_WINDOWDESTROYED
+                dock.paint(&media)?;
+            }
+            continue;
         }
         if message.hwnd == dock.surface.0 && message.message == WM_TIMER {
             if _instance
@@ -4067,6 +4643,10 @@ pub fn run(options: &Options) -> Result<String> {
             if dock.enabled && now.duration_since(start).as_millis() % 500 < 20 {
                 dirty |= dock.sync_display()?;
             }
+            if dock.enabled && now >= dock.next_luma_sample {
+                dock.next_luma_sample = now + Duration::from_millis(1200);
+                dirty |= dock.update_surface_light();
+            }
             if dock.launches.take_failure() {
                 dock.tip("无法打开应用");
                 dirty = true;
@@ -4086,6 +4666,7 @@ pub fn run(options: &Options) -> Result<String> {
                     && dock.menu.is_none()
                     && dock.quick.is_none()
                     && dock.status_popup.is_none()
+                    && dock.tray_popup.is_none()
                     && dock.native_popup_pending.is_none()
                     && !dock.native_popup_visible
                 {
@@ -4093,6 +4674,7 @@ pub fn run(options: &Options) -> Result<String> {
                 } else if dock.menu.is_some()
                     || dock.quick.is_some()
                     || dock.status_popup.is_some()
+                    || dock.tray_popup.is_some()
                     || dock.native_popup_visible
                 {
                     dirty |= dock.settle_popup_hover(elapsed);
@@ -4282,14 +4864,24 @@ pub fn run(options: &Options) -> Result<String> {
                 let icon = |id: &str| dock.icons.get(id).map(|entry| entry.icon.0);
                 match message.message {
                     WM_MOUSEMOVE => {
+                        if is_submenu {
+                            dock.submenu_close_at = None;
+                        }
                         if menu.hover(mouse_point(&message)) {
                             let selection = menu
                                 .selected()
                                 .filter(|selection| matches!(selection, Selection::Submenu(..)));
                             menu.paint(icon)?;
                             if !is_submenu {
-                                dock.submenu = None;
-                                dock.choose_menu(selection)?;
+                                if selection.is_some() {
+                                    dock.submenu_close_at = None;
+                                    dock.submenu = None;
+                                    dock.choose_menu(selection)?;
+                                } else if dock.submenu.is_some() {
+                                    // Grace window so diagonal cursor movement into the submenu never closes it.
+                                    dock.submenu_close_at =
+                                        Some(Instant::now() + Duration::from_millis(260));
+                                }
                             }
                         }
                     }
@@ -4335,6 +4927,41 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
             }
         } else if let Some(panel) = dock
+            .tray_popup
+            .as_mut()
+            .filter(|panel| message.hwnd == panel.hwnd())
+        {
+            match message.message {
+                WM_MOUSEMOVE => panel.hover(mouse_point(&message))?,
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => panel.down(mouse_point(&message))?,
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    let right = message.message == WM_RBUTTONUP;
+                    if let Some(action) = panel.release(mouse_point(&message), right) {
+                        dock.dismiss_tray();
+                        match action {
+                            crate::tray_overflow::Action::LeftClick(name) => {
+                                dock.launches.submit(format!("tray:left:{name}"), move || {
+                                    crate::tray_overflow::invoke_icon(&name)
+                                });
+                            }
+                            crate::tray_overflow::Action::RightClick(name) => {
+                                dock.launches.submit(format!("tray:right:{name}"), move || {
+                                    crate::tray_overflow::context_icon(&name)
+                                });
+                            }
+                            crate::tray_overflow::Action::OpenNative => {
+                                dock.launches.submit(
+                                    "tray:native".into(),
+                                    crate::tray_overflow::open_native_overflow,
+                                );
+                            }
+                        }
+                        dock.paint(&media)?;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(panel) = dock
             .status_popup
             .as_mut()
             .filter(|panel| message.hwnd == panel.hwnd())
@@ -4361,17 +4988,56 @@ pub fn run(options: &Options) -> Result<String> {
             let delta = (message.wParam.0 >> 16) as u16 as i16;
             dock.preview.turn_page(-i32::from(delta.signum()))?;
             continue;
+        } else if message.hwnd == dock.surface.0 && message.message == WM_MOUSEWHEEL {
+            let point = mouse_point(&message);
+            if dock.control_at(point) == Some(Control::Quick)
+                && let Ok(vol) = crate::quick_devices::read_volume()
+            {
+                let steps = ((message.wParam.0 >> 16) as i16 / 120) as f32;
+                let next = (vol.level + steps * 0.04).clamp(0., 1.);
+                if crate::quick_devices::set_volume(next).is_ok() {
+                    let pct = (next * 100.).round() as u32;
+                    dock.status.muted = pct == 0;
+                    dock.tip(&format!("音量 {pct}%"));
+                    dock.paint(&media)?;
+                }
+            }
+        } else if message.hwnd == dock.surface.0 && message.message == WM_MBUTTONUP {
+            let point = mouse_point(&message);
+            if dock.control_at(point) == Some(Control::Quick) {
+                if crate::quick_devices::toggle_mute().is_ok() {
+                    if let Ok(vol) = crate::quick_devices::read_volume() {
+                        dock.status.muted = vol.muted;
+                        dock.tip(if vol.muted { "已静音" } else { "已取消静音" });
+                    }
+                    dock.paint(&media)?;
+                }
+            } else if let Some(index) = dock.pointer(point).0
+                && index > 0
+                && let Some(tile) = dock.tiles.get(index - 1)
+                && tile.app.id != shell::SETTINGS_ID
+                && tile.app.id != shell::RECYCLE_ID
+            {
+                let app = tile.app.clone();
+                if !dock.launch_app(app, false) {
+                    dock.tip("无法新开窗口");
+                }
+                dock.paint(&media)?;
+            }
         } else if message.hwnd == dock.surface.0 && message.message == WM_LBUTTONDOWN {
             let point = mouse_point(&message);
             if dock.menu.is_some() || dock.submenu.is_some() {
                 dock.dismiss_menu();
                 dock.suppress_left_click = true;
                 dock.paint(&media)?;
-            } else if (dock.quick.is_some() || dock.status_popup.is_some())
+            } else if (dock.quick.is_some()
+                || dock.status_popup.is_some()
+                || dock.tray_popup.is_some())
                 && dock.control_at(point).is_none()
             {
                 dock.dismiss_quick();
                 dock.dismiss_status();
+                dock.dismiss_tray();
                 dock.suppress_left_click = true;
                 dock.paint(&media)?;
             } else {
@@ -4407,6 +5073,7 @@ pub fn run(options: &Options) -> Result<String> {
                     dock.dismiss_menu();
                     dock.dismiss_quick();
                     dock.dismiss_status();
+                    dock.dismiss_tray();
                     dock.click(message.hwnd, point, &media)?;
                 }
                 dock.paint(&media)?;
@@ -4420,6 +5087,7 @@ pub fn run(options: &Options) -> Result<String> {
             dock.dismiss_menu();
             dock.dismiss_quick();
             dock.dismiss_status();
+            dock.dismiss_tray();
         } else if message.hwnd == dock.surface.0
             && message.message == WM_CAPTURECHANGED
             && dock.drag.take().is_some()

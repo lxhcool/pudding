@@ -420,35 +420,63 @@ impl Paint<'_> {
             self.c.muted,
         );
         self.text("工作区", [24., 62., 180., 83.], 1, self.c.muted);
-        for (i, (feature, name)) in [
-            (Feature::Home, "概览"),
-            (Feature::Dock, "Dock"),
-            (Feature::Lighting, "灯光"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 88. + 44. * i as f32;
-            let selected = self.state.feature == feature;
-            let hit = Hit::Navigate(feature);
+        let nav_items: [(Hit, &str, usize, bool, bool); 5] = [
+            (
+                Hit::Navigate(Feature::Home),
+                "概览",
+                0,
+                self.state.feature == Feature::Home,
+                false,
+            ),
+            (
+                Hit::Section(Section::General),
+                "常规与行为",
+                1,
+                self.state.feature == Feature::Dock && self.state.section == Section::General,
+                true,
+            ),
+            (
+                Hit::Section(Section::Appearance),
+                "外观与动效",
+                1,
+                self.state.feature == Feature::Dock && self.state.section == Section::Appearance,
+                false,
+            ),
+            (
+                Hit::Section(Section::Pins),
+                "固定应用",
+                1,
+                self.state.feature == Feature::Dock && self.state.section == Section::Pins,
+                false,
+            ),
+            (
+                Hit::Navigate(Feature::Lighting),
+                "桌面灯光",
+                2,
+                self.state.feature == Feature::Lighting,
+                false,
+            ),
+        ];
+        for (i, (hit, name, icon_idx, selected, show_dot)) in nav_items.into_iter().enumerate() {
+            let y = 88. + 42. * i as f32;
             if selected {
                 self.box_(
-                    [12., y, 204., y + 40.],
+                    [12., y, 204., y + 38.],
                     8.,
                     self.c.elevated,
                     self.c.control_border,
                 );
-                self.tile([12., y + 12., 15., y + 28.], 1.5, self.c.accent);
+                self.tile([12., y + 11., 15., y + 27.], 1.5, self.c.accent);
             } else if self.active(hit) {
-                self.tile([12., y, 204., y + 40.], 8., self.c.hover);
+                self.tile([12., y, 204., y + 38.], 8., self.c.hover);
             }
             let shade = if selected { self.c.text } else { self.c.quiet };
-            self.glyph(i, 32., y + 20., 16., shade, false);
-            self.text(name, [50., y, 184., y + 40.], 0, shade);
-            if feature == Feature::Dock {
+            self.glyph(icon_idx, 32., y + 19., 15., shade, false);
+            self.text(name, [50., y, 184., y + 38.], 0, shade);
+            if show_dot {
                 self.dot(
                     184.,
-                    y + 20.,
+                    y + 19.,
                     if model.enabled {
                         self.c.accent
                     } else {
@@ -456,8 +484,8 @@ impl Paint<'_> {
                     },
                 );
             }
-            self.focus(hit, [12., y, 204., y + 40.]);
-            self.hit(hit, [12., y, 204., y + 40.], true);
+            self.focus(hit, [12., y, 204., y + 38.]);
+            self.hit(hit, [12., y, 204., y + 38.], true);
         }
         self.tile([18., h - 107., 198., h - 106.], 0., self.c.divider);
         self.text(
@@ -481,8 +509,12 @@ impl Paint<'_> {
         self.hit(Hit::Exit, exit, true);
         let title = match self.state.feature {
             Feature::Home => "概览",
-            Feature::Dock => "设置 / Dock",
-            Feature::Lighting => "设置 / 灯光",
+            Feature::Dock => match self.state.section {
+                Section::General => "设置 / 常规与行为",
+                Section::Appearance => "设置 / 外观与动效",
+                Section::Pins => "设置 / 固定应用",
+            },
+            Feature::Lighting => "设置 / 桌面灯光",
         };
         self.text(title, [CONTENT, 7., w - 154., 42.], 1, self.c.muted);
         for (i, hit) in [Hit::Minimize, Hit::Maximize, Hit::Close]
@@ -733,13 +765,12 @@ impl Paint<'_> {
 
     fn dock(&mut self, model: &Model<'_>, loading: bool) -> Placements {
         let (x, r) = (CONTENT, self.width - 28.);
-        self.heading(
-            "Dock",
-            "自定义底部停靠栏的行为、外观与固定应用。",
-            x,
-            70.,
-            r - 185.,
-        );
+        let (heading, subtitle) = match self.state.section {
+            Section::General => ("常规与行为", "配置任务栏隐藏、开机自启、主题与通知入口。"),
+            Section::Appearance => ("外观与动效", "调整图标尺寸、放大动效、底边距与音乐律动样式。"),
+            Section::Pins => ("固定应用", "管理 Dock 常驻应用与后台显示项。"),
+        };
+        self.heading(heading, subtitle, x, 70., r - 185.);
         self.card([r - 166., 79., r, 119.]);
         self.dot(
             r - 151.,
@@ -761,58 +792,41 @@ impl Paint<'_> {
             self.c.text,
         );
         self.switch(r - 54., 99., model.enabled, Hit::Dock, true);
-        self.box_([x, 143., x + 296., 181.], 9., self.c.surface, self.c.border);
-        for (i, (section, title)) in [
-            (Section::General, "常规与行为"),
-            (Section::Appearance, "外观与预览"),
-            (Section::Pins, "固定应用"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let at = x + 4. + 96. * i as f32;
-            self.segment(
-                title,
-                [at, 147., at + 96., 177.],
-                Hit::Section(section),
-                self.state.section == section,
-            );
-        }
         if let Some((text, error)) = model.saved {
             self.text(
                 text,
-                [x + 311., 148., r, 177.],
+                [x + 2., 128., r, 146.],
                 1,
                 if error { self.c.danger } else { self.c.quiet },
             );
         }
         if self.state.section != Section::General && !model.enabled {
-            self.card([x, 197., r, 398.]);
+            self.card([x, 152., r, 353.]);
             let middle = (x + r) * 0.5;
             self.box_(
-                [middle - 22., 228., middle + 22., 272.],
+                [middle - 22., 183., middle + 22., 227.],
                 11.,
                 self.c.elevated,
                 self.c.border,
             );
-            self.glyph(1, middle, 250., 20., self.c.quiet, false);
-            self.center("Dock 当前已关闭", [x, 282., r, 308.], 3, self.c.text);
+            self.glyph(1, middle, 205., 20., self.c.quiet, false);
+            self.center("Dock 当前已关闭", [x, 237., r, 263.], 3, self.c.text);
             self.center(
                 "启用 Dock 后，即可实时预览外观并管理固定应用。",
-                [x, 311., r, 338.],
+                [x, 266., r, 293.],
                 0,
                 self.c.quiet,
             );
             self.button(
                 "启用 Dock",
-                [middle - 54., 347., middle + 54., 380.],
+                [middle - 54., 302., middle + 54., 335.],
                 Hit::Dock,
                 true,
                 true,
             );
             return Placements::default();
         }
-        let top = 202. - self.state.scroll;
+        let top = 152. - self.state.scroll;
         match self.state.section {
             Section::General => self.general(x, r, top, model),
             Section::Appearance => self.appearance(x, r, top, model),

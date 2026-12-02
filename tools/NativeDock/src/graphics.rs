@@ -38,6 +38,13 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconPlate {
+    FullBleed,
+    Light,
+    Dark,
+}
+
 pub struct Glass {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -486,6 +493,29 @@ impl Drawing {
         unsafe { self.target.FillGeometry(shape, brush, None) };
     }
 
+    pub fn fill_scaled_geometry(
+        &self,
+        shape: &ID2D1PathGeometry,
+        brush: &ID2D1LinearGradientBrush,
+        offset: [f32; 2],
+        scale: f32,
+    ) {
+        use windows_numerics::Matrix3x2;
+        unsafe {
+            let mut previous = Matrix3x2::default();
+            self.target.GetTransform(&mut previous);
+            self.target.SetTransform(&Matrix3x2 {
+                M11: scale,
+                M22: scale,
+                M31: offset[0],
+                M32: offset[1],
+                ..Default::default()
+            });
+            self.target.FillGeometry(shape, brush, None);
+            self.target.SetTransform(&previous);
+        }
+    }
+
     pub fn stroke_geometry(
         &self,
         shape: &ID2D1PathGeometry,
@@ -646,6 +676,10 @@ impl Drawing {
     }
 
     pub fn bitmap_from_icon(&self, icon: HICON) -> Result<ID2D1Bitmap> {
+        self.bitmap_from_icon_classified(icon).map(|(bmp, _)| bmp)
+    }
+
+    pub fn bitmap_from_icon_classified(&self, icon: HICON) -> Result<(ID2D1Bitmap, IconPlate)> {
         if icon.is_invalid() {
             return Err(E_INVALIDARG.into());
         }
@@ -653,26 +687,78 @@ impl Drawing {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
             let image = factory.CreateBitmapFromHICON(icon)?;
-            self.bitmap_from_wic(&factory, &image)
-        }
-    }
-
-    fn bitmap_from_wic(
-        &self,
-        factory: &IWICImagingFactory,
-        image: &IWICBitmapSource,
-    ) -> Result<ID2D1Bitmap> {
-        unsafe {
             let converter = factory.CreateFormatConverter()?;
             converter.Initialize(
-                image,
+                &image,
                 &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
                 0.,
                 WICBitmapPaletteTypeCustom,
             )?;
-            self.target.CreateBitmapFromWicBitmap(&converter, None)
+            let bmp = self.target.CreateBitmapFromWicBitmap(&converter, None)?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let plate = if converter.GetSize(&mut w, &mut h).is_ok() && w >= 8 && h >= 8 {
+                let stride = w * 4;
+                let mut buf = vec![0u8; (stride * h) as usize];
+                if converter.CopyPixels(std::ptr::null(), stride, &mut buf).is_ok() {
+                    let alpha_at = |fx: f32, fy: f32| -> u8 {
+                        let px = ((w as f32 * fx) as u32).min(w - 1);
+                        let py = ((h as f32 * fy) as u32).min(h - 1);
+                        buf[((py * w + px) * 4 + 3) as usize]
+                    };
+                    let full_bleed = [
+                        (0.14, 0.14),
+                        (0.86, 0.14),
+                        (0.14, 0.86),
+                        (0.86, 0.86),
+                        (0.50, 0.10),
+                        (0.50, 0.90),
+                        (0.10, 0.50),
+                        (0.90, 0.50),
+                    ]
+                    .into_iter()
+                    .all(|(fx, fy)| alpha_at(fx, fy) >= 180);
+                    if full_bleed {
+                        IconPlate::FullBleed
+                    } else {
+                        // Only pure-white monochrome wireframes (like ChatGPT) need a dark
+                        // obsidian plate; icons with a white card + colorful glyph (like
+                        // Antigravity) merge seamlessly onto the pearl-white plate.
+                        let mut luma_sum = 0.0f64;
+                        let mut colorful = 0u64;
+                        let mut count = 0u64;
+                        for px in buf.chunks_exact(4) {
+                            let a = px[3] as u32;
+                            if a >= 160 {
+                                let b = ((px[0] as u32 * 255) / a).min(255) as f64;
+                                let g = ((px[1] as u32 * 255) / a).min(255) as f64;
+                                let r = ((px[2] as u32 * 255) / a).min(255) as f64;
+                                luma_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                                let chroma = r.max(g).max(b) - r.min(g).min(b);
+                                if chroma >= 36.0 {
+                                    colorful += 1;
+                                }
+                                count += 1;
+                            }
+                        }
+                        let is_white_monochrome = count > 0
+                            && (luma_sum / count as f64) >= 210.0
+                            && (colorful as f64 / count as f64) < 0.04;
+                        if is_white_monochrome {
+                            IconPlate::Dark
+                        } else {
+                            IconPlate::Light
+                        }
+                    }
+                } else {
+                    IconPlate::Light
+                }
+            } else {
+                IconPlate::Light
+            };
+            Ok((bmp, plate))
         }
     }
 
@@ -685,6 +771,43 @@ impl Drawing {
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 None,
             );
+        }
+    }
+
+    pub fn rounded_bitmap(&self, bitmap: &ID2D1Bitmap, bounds: [f32; 4], radius: f32) {
+        use windows_numerics::Matrix3x2;
+        let size = unsafe { bitmap.GetSize() };
+        let sx = (bounds[2] - bounds[0]) / size.width.max(1.);
+        let sy = (bounds[3] - bounds[1]) / size.height.max(1.);
+        let props = D2D1_BITMAP_BRUSH_PROPERTIES {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        };
+        let brush_props = D2D1_BRUSH_PROPERTIES {
+            opacity: 1.,
+            transform: Matrix3x2 {
+                M11: sx,
+                M22: sy,
+                M31: bounds[0],
+                M32: bounds[1],
+                ..Default::default()
+            },
+        };
+        if let Ok(brush) = unsafe {
+            self.target
+                .CreateBitmapBrush(Some(bitmap), Some(&props), Some(&brush_props))
+        } {
+            let rounded = D2D1_ROUNDED_RECT {
+                rect: rect(bounds),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.target.FillRoundedRectangle(&rounded, &brush);
+            }
+        } else {
+            self.bitmap(bitmap, bounds);
         }
     }
 

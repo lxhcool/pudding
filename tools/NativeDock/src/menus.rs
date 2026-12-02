@@ -23,6 +23,7 @@ pub enum Action {
     Theme(u8),
     TaskManager,
     AutoHide,
+    SmartHide,
     FollowMonitor,
     Taskbar,
     CloseDock,
@@ -71,6 +72,7 @@ pub struct Row {
     label: String,
     icon: IconKind,
     danger: bool,
+    checked: bool,
     action: Option<Action>,
     submenu: Vec<Item>,
 }
@@ -81,6 +83,7 @@ impl Row {
             label: label.into(),
             icon,
             danger: false,
+            checked: false,
             action: Some(action),
             submenu: Vec::new(),
         })
@@ -91,8 +94,30 @@ fn icon(label: &str, glyph: &'static str, action: Action) -> Item {
     Row::create(label, IconKind::Glyph(glyph), action)
 }
 
+fn toggle(label: &str, glyph: &'static str, checked: bool, action: Action) -> Item {
+    Item::Row(Row {
+        label: label.into(),
+        icon: IconKind::Glyph(glyph),
+        danger: false,
+        checked,
+        action: Some(action),
+        submenu: Vec::new(),
+    })
+}
+
 fn plain(label: &str, action: Action) -> Item {
     Row::create(label, IconKind::None, action)
+}
+
+fn checked_plain(label: &str, checked: bool, action: Action) -> Item {
+    Item::Row(Row {
+        label: label.into(),
+        icon: IconKind::None,
+        danger: false,
+        checked,
+        action: Some(action),
+        submenu: Vec::new(),
+    })
 }
 
 fn danger(label: &str, glyph: &'static str, action: Action) -> Item {
@@ -100,6 +125,7 @@ fn danger(label: &str, glyph: &'static str, action: Action) -> Item {
         label: label.into(),
         icon: IconKind::Glyph(glyph),
         danger: true,
+        checked: false,
         action: Some(action),
         submenu: Vec::new(),
     })
@@ -110,6 +136,7 @@ fn submenu(label: &str, glyph: Option<&'static str>, children: Vec<Item>) -> Ite
         label: label.into(),
         icon: glyph.map_or(IconKind::None, IconKind::Glyph),
         danger: false,
+        checked: false,
         action: None,
         submenu: children,
     })
@@ -171,18 +198,17 @@ pub fn start_links() -> Vec<Item> {
     ]
 }
 
-pub fn dock(theme: u8, hidden: bool, auto_hide: bool, follow_monitor: bool) -> Vec<Item> {
+pub fn dock(
+    theme: u8,
+    hidden: bool,
+    auto_hide: bool,
+    smart_hide: bool,
+    follow_monitor: bool,
+) -> Vec<Item> {
     let themes = ["跟随系统", "黑夜", "白天"]
         .into_iter()
         .enumerate()
-        .map(|(i, name)| {
-            let label = if i == usize::from(theme) {
-                format!("✓  {name}")
-            } else {
-                name.into()
-            };
-            plain(&label, Action::Theme(i as u8))
-        })
+        .map(|(i, name)| checked_plain(name, i == usize::from(theme), Action::Theme(i as u8)))
         .collect();
     vec![
         icon("打开 Pudding…", "Home", Action::Home),
@@ -191,39 +217,35 @@ pub fn dock(theme: u8, hidden: bool, auto_hide: bool, follow_monitor: bool) -> V
         submenu("主题", Some("Theme"), themes),
         Item::Separator,
         icon("任务管理器", "TaskManager", Action::TaskManager),
-        icon(
-            if auto_hide {
-                "取消自动隐藏 Dock"
-            } else {
-                "自动隐藏 Dock"
-            },
-            "Pin",
-            Action::AutoHide,
-        ),
-        icon(
-            if follow_monitor {
-                "固定在主显示器"
-            } else {
-                "跟随鼠标所在屏幕"
-            },
-            "Taskbar",
-            Action::FollowMonitor,
-        ),
-        icon(
-            if hidden {
-                "恢复 Windows 任务栏"
-            } else {
-                "隐藏 Windows 任务栏"
-            },
-            "Taskbar",
-            Action::Taskbar,
-        ),
-        danger("关闭 Dock", "Close", Action::CloseDock),
+        toggle("智能隐藏 Dock", "Pin", smart_hide, Action::SmartHide),
+        toggle("自动隐藏 Dock", "Pin", auto_hide, Action::AutoHide),
+        toggle("跟随鼠标所在屏幕", "Taskbar", follow_monitor, Action::FollowMonitor),
+        toggle("隐藏 Windows 任务栏", "Taskbar", hidden, Action::Taskbar),
         Item::Separator,
+        danger("关闭 Dock", "Close", Action::CloseDock),
         danger("退出 Pudding", "Exit", Action::ExitPudding),
     ]
 }
 
+pub fn overflow(tiles: &[Tile]) -> Vec<Item> {
+    let mut rows = vec![Item::Heading(format!("更多应用 ({})", tiles.len()))];
+    for tile in tiles {
+        let mut label = tile.app.name.clone();
+        match tile.indicator {
+            shell::Indicator::Active | shell::Indicator::Open => label.push_str("  · 运行中"),
+            shell::Indicator::Minimized => label.push_str("  · 已最小化"),
+            _ => {}
+        }
+        rows.push(Row::create(
+            label,
+            IconKind::App(tile.app.id.clone()),
+            Action::OpenApp(tile.app.id.clone()),
+        ));
+    }
+    rows
+}
+
+#[allow(dead_code)]
 pub fn tray_overflow(icons: &[String]) -> Vec<Item> {
     let mut rows = vec![Item::Heading("系统托盘".into())];
     if icons.is_empty() {
@@ -434,7 +456,7 @@ pub struct Menu {
     simple: bool,
 }
 
-const MENU_PADDING: f32 = 6.75;
+const MENU_PADDING: f32 = 7.;
 
 impl Menu {
     pub fn open(
@@ -448,8 +470,17 @@ impl Menu {
         parent_left: Option<i32>,
     ) -> Result<Self> {
         let normal = popup::font(13., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let heading = popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let other = if simple { 28. } else { 58. };
+        let heading = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let has_check = rows
+            .iter()
+            .any(|item| matches!(item, Item::Row(row) if row.checked));
+        let other = if simple {
+            if has_check { 50. } else { 34. }
+        } else if has_check {
+            78.
+        } else {
+            62.
+        };
         let width = rows
             .iter()
             .filter_map(|item| match item {
@@ -583,10 +614,10 @@ impl Menu {
             Some(Selection::Submenu(
                 row.submenu.clone(),
                 POINT {
-                    x: self.popup.origin.x + self.popup.pixel(self.popup.width).round() as i32,
-                    y: self.popup.origin.y + self.popup.pixel(y).round() as i32,
+                    x: self.popup.origin.x + self.popup.pixel(self.popup.width).round() as i32 - 2,
+                    y: self.popup.origin.y + self.popup.pixel(y - MENU_PADDING).round() as i32,
                 },
-                self.popup.origin.x,
+                self.popup.origin.x + 2,
             ))
         } else {
             row.action.clone().map(Selection::Action)
@@ -639,12 +670,8 @@ impl Menu {
     }
 
     fn hit(&self, point: POINT) -> Option<usize> {
-        let (x, y) = self.popup.local(point)?;
-        if x < 5.
-            || x > self.popup.width - 5.
-            || y < MENU_PADDING
-            || y > self.popup.height - MENU_PADDING
-        {
+        let (_x, y) = self.popup.local(point)?;
+        if y < MENU_PADDING || y > self.popup.height - MENU_PADDING {
             return None;
         }
         let position = y - MENU_PADDING + self.scroll;
@@ -657,6 +684,21 @@ impl Menu {
         let p = &mut self.popup;
         p.surface()?;
         let p = &self.popup;
+        let has_simple_check = self.simple
+            && self
+                .rows
+                .iter()
+                .any(|item| matches!(item, Item::Row(row) if row.checked));
+        let draw_check = |cx_dip: f32, cy_dip: f32, col: [u8; 4]| {
+            let cx = p.pixel(cx_dip);
+            let cy = p.pixel(cy_dip);
+            let s = p.pixel(1.45).max(1.3);
+            let c = rgba_color(col);
+            p.canvas
+                .line([cx - p.pixel(3.5), cy + p.pixel(0.2)], [cx - p.pixel(1.0), cy + p.pixel(2.7)], s, c);
+            p.canvas
+                .line([cx - p.pixel(1.0), cy + p.pixel(2.7)], [cx + p.pixel(3.8), cy - p.pixel(2.5)], s, c);
+        };
         let mut y = MENU_PADDING - self.scroll;
         let mut icon_pass = Vec::new();
         p.canvas
@@ -667,15 +709,21 @@ impl Menu {
                 match item {
                     Item::Separator => {
                         let ink = if p.light {
-                            [0, 0, 0, 22]
+                            [0, 0, 0, 18]
                         } else {
-                            [255, 255, 255, 29]
+                            [255, 255, 255, 22]
                         };
-                        p.tile([16.5, y + 4., p.width - 16.5, y + 5.], 0., ink);
+                        let mid = p.pixel(y + item.height() * 0.5).round() + 0.5;
+                        p.canvas.line(
+                            [p.pixel(14.), mid],
+                            [p.pixel(p.width - 14.), mid],
+                            1.,
+                            rgba_color(ink),
+                        );
                     }
                     Item::Heading(label) => p.text(
                         label,
-                        [16.5, y + 2., p.width - 16.5, bottom],
+                        [14., y + 2., p.width - 14., bottom],
                         p.muted(),
                         &self.heading,
                     ),
@@ -693,41 +741,80 @@ impl Menu {
                         } else {
                             p.ink()
                         };
+                        let mid_y = (y + bottom) * 0.5;
                         if hover {
                             let mut bg = if row.danger {
-                                [248, 113, 113, 38]
+                                [239, 68, 68, if p.light { 30 } else { 42 }]
                             } else {
                                 p.hover()
                             };
                             if self.pressed == Some(index) {
-                                bg[3] += 20;
+                                bg[3] = bg[3].saturating_add(18);
                             }
-                            p.tile([5., y, p.width - 5., bottom], 6., bg);
+                            let pill = [6., y + 1., p.width - 6., bottom - 1.];
+                            p.tile(pill, 7., bg);
+                            let rim = if row.danger {
+                                [248, 113, 113, 48]
+                            } else if p.light {
+                                [0, 0, 0, 14]
+                            } else {
+                                [255, 255, 255, 22]
+                            };
+                            p.canvas.stroke(
+                                p.rect([pill[0] + 0.5, pill[1] + 0.5, pill[2] - 0.5, pill[3] - 0.5]),
+                                p.pixel(6.5),
+                                1.,
+                                rgba_color(rim),
+                            );
                         }
-                        let label_x = if self.simple { 15. } else { 42.5 };
+                        let label_x = if self.simple {
+                            if has_simple_check { 34. } else { 15. }
+                        } else {
+                            42.
+                        };
+                        let right_pad = if !row.submenu.is_empty() || (!self.simple && row.checked) {
+                            28.
+                        } else {
+                            14.
+                        };
                         p.text(
                             &row.label,
-                            [label_x, y, p.width - 15., bottom],
+                            [label_x, y, p.width - right_pad, bottom],
                             ink,
                             &self.normal,
                         );
+                        let check_color = if p.light {
+                            [16, 185, 129, 245]
+                        } else {
+                            [52, 211, 153, 245]
+                        };
+                        if row.checked {
+                            if self.simple {
+                                draw_check(19., mid_y, check_color);
+                            } else {
+                                draw_check(p.width - 17., mid_y, check_color);
+                            }
+                        }
                         if !row.submenu.is_empty() {
-                            p.text(
-                                "›",
-                                [p.width - 18., y, p.width - 7., bottom],
-                                ink,
-                                &self.normal,
-                            );
+                            let cx = p.pixel(p.width - 15.);
+                            let cy = p.pixel(mid_y);
+                            let dx = p.pixel(2.2);
+                            let dy = p.pixel(3.6);
+                            let stroke = p.pixel(1.35).max(1.25);
+                            let arrow =
+                                rgba_color([ink[0], ink[1], ink[2], if hover { 235 } else { 150 }]);
+                            p.canvas.line([cx - dx, cy - dy], [cx + dx, cy], stroke, arrow);
+                            p.canvas.line([cx + dx, cy], [cx - dx, cy + dy], stroke, arrow);
                         }
                         if let IconKind::Glyph(name) = row.icon
                             && let Some(glyph) = self.glyphs.get(name)
                         {
                             glyph.draw(
                                 &p.canvas,
-                                [p.pixel(25.), p.pixel(y + 15.)],
-                                p.pixel(11.5),
+                                [p.pixel(24.), p.pixel(mid_y)],
+                                p.pixel(12.2),
                                 rgba_color(ink),
-                                p.pixel(1.15),
+                                p.pixel(1.2),
                             );
                         } else if y >= 3. && bottom <= p.height - 3. {
                             let handle = match &row.icon {
@@ -738,7 +825,7 @@ impl Menu {
                                 _ => None,
                             };
                             if let Some(handle) = handle {
-                                icon_pass.push((handle, y + 8.5));
+                                icon_pass.push((handle, mid_y - 7.5));
                             }
                         }
                     }
@@ -751,9 +838,9 @@ impl Menu {
         for (icon, y) in icon_pass {
             p.canvas.icon(
                 icon,
-                p.pixel(18.5).round() as i32,
+                p.pixel(16.5).round() as i32,
                 p.pixel(y).round() as i32,
-                p.pixel(13.).round() as i32,
+                p.pixel(15.).round() as i32,
             );
         }
         self.popup.show()
@@ -763,9 +850,9 @@ impl Menu {
 impl Item {
     fn height(&self) -> f32 {
         match self {
-            Self::Separator => 9.,
-            Self::Heading(_) => 25.,
-            Self::Row(_) => 30.,
+            Self::Separator => 11.,
+            Self::Heading(_) => 24.,
+            Self::Row(_) => 32.,
         }
     }
 }

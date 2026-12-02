@@ -832,6 +832,9 @@ impl AppWindow {
                 None
             }
             Hit::Section(section) => {
+                if self.state.feature != Feature::Dock {
+                    self.navigate(Feature::Dock);
+                }
                 self.state.section = section;
                 self.state.scroll = 0.;
                 self.state.focus = None;

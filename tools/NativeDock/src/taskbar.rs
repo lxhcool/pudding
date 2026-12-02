@@ -510,7 +510,7 @@ impl Hidden {
         }
         for &(window, owner) in &bars {
             let visible = unsafe { IsWindowVisible(window).as_bool() };
-            if visible {
+            if visible && !is_masked(window) {
                 let flags =
                     SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
                 let applied = unsafe { SetWindowPos(window, None, 0, 0, 0, 0, flags) };
@@ -527,6 +527,22 @@ impl Hidden {
             }
         }
         Ok(())
+    }
+}
+
+fn is_masked(window: HWND) -> bool {
+    unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+        if style & (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+            != (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)
+        {
+            return false;
+        }
+        let mut alpha = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS::default();
+        GetLayeredWindowAttributes(window, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.contains(LWA_ALPHA)
+            && alpha == 0
     }
 }
 

@@ -1,8 +1,7 @@
 use crate::appearance::Appearance;
 
 const GAP: f64 = 7.;
-const CELL_PADDING: f64 = 12.;
-const INDICATOR_RESERVE: f64 = 6.;
+const CELL_PADDING: f64 = 7.;
 
 #[derive(Clone, Copy, Default)]
 pub struct IconPlacement {
@@ -54,6 +53,13 @@ pub struct Layout {
 }
 
 impl Layout {
+    pub fn max_visible_slots(appearance: &Appearance, work_width: f64, system_width: f64) -> usize {
+        let available = (work_width - 16. - 2. * appearance.horizontal_padding - system_width).max(140.);
+        let min_icon = (appearance.controls.icon_size * 0.75).clamp(24., 32.);
+        let slot_pitch = min_icon + GAP + CELL_PADDING * 0.75;
+        ((available + GAP) / slot_pitch).floor().max(4.) as usize
+    }
+
     pub fn new(appearance: &Appearance, count: usize, work_width: f64, system_width: f64) -> Self {
         let available = work_width - 16.;
         let spaces = count.saturating_sub(1) as f64;
@@ -64,9 +70,11 @@ impl Layout {
             |size: f64| ((available - fixed) / (count * (size + CELL_PADDING))).clamp(0.2, 1.);
         let icon_size = appearance.controls.icon_size;
         let scale = density(icon_size);
-        let edge = padding + CELL_PADDING * scale / 2.;
         let gap = GAP + CELL_PADDING * scale;
         let icon = icon_size * scale;
+        let height = appearance.height();
+        // Match macOS equal padding on top, bottom, and left edges.
+        let edge = ((height - icon) / 2. + 1.).max(10.);
         let row_width = 2. * edge + count * icon + spaces * gap;
         let largest_width = fixed + count * (48. + CELL_PADDING) * density(48.);
         Self {
@@ -75,7 +83,7 @@ impl Layout {
             density: scale,
             icon,
             hover: appearance.controls.hover_scale - 1.,
-            height: appearance.height(),
+            height,
             row_width,
             width: row_width + system_width,
             host_width: largest_width.max(available.min(230.)).ceil(),
@@ -83,9 +91,7 @@ impl Layout {
     }
 
     fn icon_top(&self, growth: f64) -> f64 {
-        ((self.height - INDICATOR_RESERVE - self.icon) / 2.).max(4.)
-            - growth
-            - (growth / 2.).min(6.)
+        ((self.height - self.icon) / 2.).max(4.) - growth - (growth / 2.).min(6.)
     }
 
     pub fn menu_overhang(&self) -> f64 {
@@ -102,8 +108,8 @@ impl Layout {
 
     pub fn arrange(&self, states: &[Hover], positions: &mut Vec<IconPlacement>) {
         let spaces = states.len().saturating_sub(1) as f64;
-        let minimum_edge = self.edge.min(8.);
-        let room = 2. * (self.edge - minimum_edge) + spaces * (self.gap - 8.);
+        let minimum_edge = self.edge.min(6.);
+        let room = 2. * (self.edge - minimum_edge) + spaces * (self.gap - 5.).max(0.);
         let growth_at = |state: &Hover| self.icon * state.growth.clamp(0., self.hover);
         let total_growth: f64 = states.iter().map(growth_at).sum();
         let used = room.min(total_growth);
@@ -114,7 +120,7 @@ impl Layout {
         };
         let spacing = if room > 0. { (room - used) / room } else { 1. };
         let mut left = minimum_edge + (self.edge - minimum_edge) * spacing;
-        let gap = 8. + (self.gap - 8.) * spacing;
+        let gap = 5. + (self.gap - 5.).max(0.) * spacing;
 
         positions.clear();
         positions.extend(states.iter().map(|state| {
