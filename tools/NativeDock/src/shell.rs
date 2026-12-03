@@ -46,10 +46,23 @@ const APP_ID: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3),
     pid: 5,
 };
+const LINK_TARGET: PROPERTYKEY = PROPERTYKEY {
+    fmtid: PSGUID_LINK,
+    pid: 2,
+};
 pub const SETTINGS_ID: &str = "pudding:settings";
 pub const RECYCLE_ID: &str = "pudding:recycle-bin";
 pub const OVERFLOW_ID: &str = "pudding:overflow";
 const RECYCLE_LAUNCH: &str = "shell:RecycleBinFolder";
+
+fn shell_item_string(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let ptr = item.GetString(key).ok()?;
+        let value = ptr.to_string().ok();
+        CoTaskMemFree(Some(ptr.0.cast()));
+        value
+    }
+}
 
 pub fn installed_apps() -> Vec<App> {
     unsafe {
@@ -89,12 +102,7 @@ pub fn installed_apps() -> Vec<App> {
                 continue;
             };
             let store = row.cast::<IShellItem2>().ok();
-            let property = |key| {
-                let ptr = store.as_ref()?.GetString(key).ok()?;
-                let value = ptr.to_string().ok();
-                CoTaskMemFree(Some(ptr.0.cast()));
-                value
-            };
+            let property = |key| shell_item_string(store.as_ref()?, key);
             let prefix = "shell:AppsFolder\\";
             let id = property(&APP_ID)
                 .filter(|text| !text.trim().is_empty())
@@ -105,11 +113,7 @@ pub fn installed_apps() -> Vec<App> {
             if name.trim().is_empty() || id.trim().is_empty() || !used.insert(id.to_lowercase()) {
                 continue;
             }
-            let target = PROPERTYKEY {
-                fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25),
-                pid: 2,
-            };
-            let image_path = property(&target).filter(|path| Path::new(path).is_absolute());
+            let image_path = property(&LINK_TARGET).filter(|path| Path::new(path).is_absolute());
             apps.push(App {
                 launch_item: format!("{prefix}{id}"),
                 id,
@@ -195,6 +199,7 @@ pub fn process_image(pid: u32) -> Option<String> {
 pub struct OpenWindow {
     pub handle: HWND,
     pub owner: u32,
+    app_process: u32,
     pub title: String,
     pub app_id: Option<String>,
     pub image: Option<String>,
@@ -323,6 +328,7 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
         search.windows.push(OpenWindow {
             handle: hwnd,
             owner: pid,
+            app_process,
             title,
             app_id: explicit.or_else(|| info.app_id.clone()),
             image: info.image.clone(),
@@ -601,6 +607,131 @@ fn same_package(app: &App, window: &OpenWindow) -> bool {
                 .is_some_and(|suffix| suffix.starts_with('_') && suffix.ends_with(&tail))
         })
     })
+}
+
+pub fn app_is_running(app: &App) -> bool {
+    let item = app.launch_item.trim();
+    let apps_folder = item.strip_prefix("shell:AppsFolder\\");
+    let path = apps_folder
+        .filter(|id| Path::new(id).is_absolute())
+        .unwrap_or(item);
+    let shortcut = process_launch::Target::shortcut(path);
+    let registered_image = apps_folder
+        .filter(|id| app.image_path.is_none() && !Path::new(id).is_absolute() && !id.contains('!'))
+        .and_then(|_| {
+            let item = windows::core::HSTRING::from(item);
+            let registered = unsafe {
+                SHCreateItemFromParsingName::<_, _, IShellItem2>(
+                    &item,
+                    None::<&windows::Win32::System::Com::IBindCtx>,
+                )
+            }
+            .ok()?;
+            shell_item_string(&registered, &LINK_TARGET)
+        });
+    let images: HashSet<_> = [
+        Some(path),
+        Some(app.id.as_str()),
+        app.image_path.as_deref(),
+        registered_image.as_deref(),
+        shortcut.as_ref().map(process_launch::Target::image),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|path| {
+        let path = Path::new(path);
+        path.is_absolute()
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    })
+    .flat_map(|path| {
+        [
+            path.to_lowercase(),
+            process_launch::physical_path(path).to_lowercase(),
+        ]
+    })
+    .collect();
+    let app_ids: Vec<_> = std::iter::once(app.id.as_str())
+        .chain(apps_folder.filter(|id| !Path::new(id).is_absolute()))
+        .collect();
+    let explorer = app.id.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
+        || path.eq_ignore_ascii_case("explorer.exe")
+        || std::env::var("SystemRoot")
+            .is_ok_and(|root| images.contains(&format!("{root}\\explorer.exe").to_lowercase()));
+    if !explorer && app_process_is_running(&images, &app_ids) {
+        return true;
+    }
+    // Explorer's shell process runs even when every File Explorer window is closed.
+    snapshot(!explorer).iter().any(|window| {
+        window.valid()
+            && (matches_window(app, window)
+                || same_package(app, window)
+                || window.app_id.as_ref().is_some_and(|id| {
+                    app_ids
+                        .iter()
+                        .any(|candidate| candidate.eq_ignore_ascii_case(id))
+                })
+                || window
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| images.contains(&image.to_lowercase()))
+                || (explorer
+                    && window
+                        .image
+                        .as_deref()
+                        .and_then(file_name)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))))
+    })
+}
+
+fn app_process_is_running(images: &HashSet<String>, app_ids: &[&str]) -> bool {
+    let packaged = app_ids
+        .iter()
+        .any(|id| id.contains('!') && !Path::new(id).is_absolute());
+    if images.is_empty() && !packaged {
+        return false;
+    }
+    let names: HashSet<_> = images.iter().filter_map(|image| file_name(image)).collect();
+    let mut session = 0;
+    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+        return false;
+    }
+    let mut running = false;
+    unsafe {
+        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut next = Process32FirstW(handle, &mut entry);
+        while next.is_ok() {
+            let pid = entry.th32ProcessID;
+            let mut process_session = 0;
+            if (packaged || names.contains(string(&entry.szExeFile).to_lowercase().as_str()))
+                && ProcessIdToSessionId(pid, &mut process_session).is_ok()
+                && process_session == session
+            {
+                let process = process(pid);
+                running = process
+                    .image
+                    .is_some_and(|image| images.contains(&image.to_lowercase()))
+                    || process.app_id.is_some_and(|id| {
+                        app_ids
+                            .iter()
+                            .any(|candidate| candidate.eq_ignore_ascii_case(&id))
+                    });
+                if running {
+                    break;
+                }
+            }
+            next = Process32NextW(handle, &mut entry);
+        }
+        let _ = CloseHandle(handle);
+    }
+    running
 }
 
 #[derive(Default)]
@@ -924,7 +1055,21 @@ pub fn activate_running(tile: &Tile) -> bool {
     }
 }
 
-pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<()> {
+#[derive(Default)]
+pub struct AppLaunch {
+    pid: Option<u32>,
+    image: Option<String>,
+}
+
+impl AppLaunch {
+    pub fn matches_window(&self, app: &App, window: &OpenWindow) -> bool {
+        matches_window(app, window)
+            || self.pid == Some(window.app_process)
+            || same(self.image.as_deref(), window.image.as_deref())
+    }
+}
+
+pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<AppLaunch> {
     if reopen_background
         && let Some(window) = snapshot(true)
             .iter()
@@ -932,16 +1077,24 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<()>
         && unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool()
     {
         desktop::activate(window.handle);
-        return Ok(());
+        return Ok(AppLaunch::default());
     }
     launch_app(app)
 }
 
 #[derive(Default)]
-pub struct Launches(HashMap<String, Receiver<bool>>);
+pub struct Launches(HashMap<String, Receiver<Option<AppLaunch>>>);
 
 impl Launches {
     pub fn submit(&mut self, key: String, open: impl FnOnce() -> bool + Send + 'static) -> bool {
+        self.submit_app(key, move || open().then(AppLaunch::default))
+    }
+
+    pub fn submit_app(
+        &mut self,
+        key: String,
+        open: impl FnOnce() -> Option<AppLaunch> + Send + 'static,
+    ) -> bool {
         let Entry::Vacant(slot) = self.0.entry(key) else {
             return true;
         };
@@ -954,7 +1107,7 @@ impl Launches {
                     unsafe { RoUninitialize() };
                     started
                 } else {
-                    false
+                    None
                 };
                 let _ = send.send(started);
             })
@@ -966,16 +1119,16 @@ impl Launches {
         true
     }
 
-    pub fn take_failure(&mut self) -> bool {
-        let mut failed = false;
-        self.0.retain(|_, running| match running.try_recv() {
+    pub fn take_results(&mut self) -> Vec<(String, Option<AppLaunch>)> {
+        let mut results = Vec::new();
+        self.0.retain(|key, running| match running.try_recv() {
             Err(TryRecvError::Empty) => true,
             result => {
-                failed |= result != Ok(true);
+                results.push((key.clone(), result.unwrap_or_default()));
                 false
             }
         });
-        failed
+        results
     }
 }
 
@@ -1012,7 +1165,7 @@ pub fn launch(
     }
 }
 
-fn launch_app(app: &App) -> windows::core::Result<()> {
+fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
     // Older pins put absolute executable paths inside the AppsFolder namespace.
     let item = app.launch_item.as_str();
     let id = item.strip_prefix("shell:AppsFolder\\");
@@ -1027,11 +1180,11 @@ fn launch_app(app: &App) -> windows::core::Result<()> {
         } {
             unsafe {
                 let _ = CoAllowSetForegroundWindow(&manager, None);
-                if manager
-                    .ActivateApplication(&id, PCWSTR::null(), AO_NONE)
-                    .is_ok()
-                {
-                    return Ok(());
+                if let Ok(pid) = manager.ActivateApplication(&id, PCWSTR::null(), AO_NONE) {
+                    return Ok(AppLaunch {
+                        pid: (pid != 0).then_some(pid),
+                        image: None,
+                    });
                 }
             }
         }
@@ -1045,24 +1198,25 @@ fn launch_app(app: &App) -> windows::core::Result<()> {
                 .flatten()
                 .and_then(process_launch::Target::executable)
         });
-    if let Some(target) = target
-        && target.start().is_ok()
-    {
-        return Ok(());
+    let receipt = AppLaunch {
+        pid: target.as_ref().and_then(process_launch::Target::try_start),
+        image: target.as_ref().map(|target| target.image().to_owned()),
+    };
+    if receipt.pid.is_none() {
+        launch(path, "", "", "open", SW_SHOWNORMAL.0)?;
     }
-    launch(path, "", "", "open", SW_SHOWNORMAL.0)
+    Ok(receipt)
 }
 
 #[cfg(test)]
 mod launch_tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_waiting_launch_does_not_delay_an_unrelated_launch() {
         let (release, wait) = mpsc::channel();
         let (entered, slow) = mpsc::channel();
-        let (done, fast) = mpsc::channel();
         let mut launches = Launches::default();
         assert!(launches.submit("slow".into(), move || {
             entered.send(()).unwrap();
@@ -1070,9 +1224,20 @@ mod launch_tests {
         }));
         slow.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(launches.submit("slow".into(), || panic!("duplicate launch")));
-        assert!(launches.submit("fast".into(), move || done.send(()).is_ok()));
-        fast.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert!(!launches.take_failure());
+        assert!(launches.submit_app("fast".into(), || Some(AppLaunch {
+            pid: Some(42),
+            image: None,
+        })));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((key, receipt)) = launches.take_results().pop() {
+                assert_eq!(key, "fast");
+                assert_eq!(receipt.and_then(|receipt| receipt.pid), Some(42));
+                break;
+            }
+            assert!(Instant::now() < deadline, "unrelated launch did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
         release.send(()).unwrap();
     }
 }

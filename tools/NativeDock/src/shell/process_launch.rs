@@ -1,7 +1,7 @@
 use std::{borrow::Cow, mem::size_of, path::Path};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, E_INVALIDARG, HANDLE},
+        Foundation::{CloseHandle, HANDLE},
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ},
             Threading::*,
@@ -19,6 +19,7 @@ pub struct Target {
     arguments: String,
     directory: String,
     show: i32,
+    requires_shell: bool,
 }
 
 impl Target {
@@ -30,7 +31,7 @@ impl Target {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
             && image.is_file())
         .then(|| Self {
-            path: path.into(),
+            path: physical_path(path).into_owned(),
             arguments: String::new(),
             directory: image
                 .parent()
@@ -38,6 +39,7 @@ impl Target {
                 .unwrap_or_default()
                 .into(),
             show: SW_SHOWNORMAL.0,
+            requires_shell: false,
         })
     }
 
@@ -54,19 +56,36 @@ impl Target {
                 CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
             let file: IPersistFile = link.cast().ok()?;
             file.Load(PCWSTR(shortcut.as_ptr()), STGM_READ).ok()?;
-            let data: IShellLinkDataList = link.cast().ok()?;
-            if data.GetFlags().ok()? & SLDF_RUNAS_USER.0 as u32 != 0 {
-                return None;
-            }
             let mut text = vec![0u16; 32768];
-            link.GetPath(&mut text, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
-                .ok()?;
-            let mut target = Self::executable(&string(&text))?;
+            let direct_target = link
+                .GetPath(&mut text, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)
+                .ok()
+                .and_then(|()| Self::executable(&string(&text)));
+            let Some(mut target) = direct_target else {
+                text.fill(0);
+                link.GetPath(&mut text, std::ptr::null_mut(), 0).ok()?;
+                let mut target = Self::executable(&string(&text))?;
+                target.requires_shell = true;
+                return Some(target);
+            };
+            let flags = link
+                .cast::<IShellLinkDataList>()
+                .and_then(|data| data.GetFlags());
+            if !flags.is_ok_and(|flags| flags & SLDF_RUNAS_USER.0 as u32 == 0) {
+                target.requires_shell = true;
+                return Some(target);
+            }
             text.fill(0);
-            link.GetArguments(&mut text).ok()?;
+            if link.GetArguments(&mut text).is_err() {
+                target.requires_shell = true;
+                return Some(target);
+            }
             target.arguments = string(&text);
             text.fill(0);
-            link.GetWorkingDirectory(&mut text).ok()?;
+            if link.GetWorkingDirectory(&mut text).is_err() {
+                target.requires_shell = true;
+                return Some(target);
+            }
             let directory = string(&text);
             if !directory.is_empty() {
                 target.directory = directory;
@@ -76,21 +95,28 @@ impl Target {
         }
     }
 
-    pub fn start(&self) -> Result<()> {
+    pub fn image(&self) -> &str {
+        &self.path
+    }
+
+    pub fn try_start(&self) -> Option<u32> {
+        if self.requires_shell {
+            return None;
+        }
         let desktop = unsafe { GetShellWindow() };
         let explorer = super::owner(desktop);
         if explorer == 0 {
-            return Err(Error::new(E_INVALIDARG, "No Windows desktop shell"));
+            return None;
         }
-        let parent = unsafe { OpenProcess(PROCESS_CREATE_PROCESS, false, explorer)? };
+        let parent = unsafe { OpenProcess(PROCESS_CREATE_PROCESS, false, explorer).ok()? };
         let result = self.start_with_parent(parent);
         let _ = unsafe { CloseHandle(parent) };
-        result
+        result.ok()
     }
 
-    fn start_with_parent(&self, parent: HANDLE) -> Result<()> {
-        let path = physical_path(&self.path);
-        let image = wide(&path);
+    fn start_with_parent(&self, parent: HANDLE) -> Result<u32> {
+        let path = self.path.as_str();
+        let image = wide(path);
         let mut command = wide(&format!("\"{path}\" {}", self.arguments));
         let directory = wide(&physical_path(&self.directory));
         let directory = if self.directory.is_empty() {
@@ -143,7 +169,7 @@ impl Target {
                 let _ = AllowSetForegroundWindow(process.dwProcessId);
                 let _ = CloseHandle(process.hProcess);
                 let _ = CloseHandle(process.hThread);
-                Ok(())
+                Ok(process.dwProcessId)
             })();
             DeleteProcThreadAttributeList(list);
             started
@@ -151,7 +177,7 @@ impl Target {
     }
 }
 
-fn physical_path(path: &str) -> Cow<'_, str> {
+pub(super) fn physical_path(path: &str) -> Cow<'_, str> {
     if let Ok(resolved) = std::fs::canonicalize(path)
         && let Some(resolved) = resolved.to_str()
     {

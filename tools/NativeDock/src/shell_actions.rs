@@ -146,47 +146,113 @@ fn keystroke(keys: &[u16]) -> bool {
     unsafe { SendInput(&sequence, size_of::<INPUT>() as i32) == sequence.len() as u32 }
 }
 
-pub fn exit_application(windows: &[OpenWindow], images: Vec<String>) -> Receiver<bool> {
+pub fn exit_application(windows: &[OpenWindow], mut images: Vec<String>) -> Receiver<bool> {
     for window in windows {
         let _ = close(window);
     }
-    let priority: Vec<_> = windows.iter().map(|window| window.owner).collect();
+    let owner_pids: Vec<u32> = windows
+        .iter()
+        .map(|window| window.owner)
+        .filter(|&pid| pid != 0 && pid != std::process::id())
+        .collect();
+    for &pid in &owner_pids {
+        if let Some(path) = shell::process_image(pid)
+            && !is_protected_system_image(&path)
+            && !images.iter().any(|existing| existing.eq_ignore_ascii_case(&path))
+        {
+            images.push(path);
+        }
+    }
+    images.retain(|path| !is_protected_system_image(path));
     let (send, receive) = mpsc::sync_channel(1);
     thread::spawn(move || {
-        let processes = matching_processes(&images);
+        let mut processes = matching_processes(&images, &owner_pids);
+        // Stage 1: give the app a chance to exit gracefully after WM_CLOSE.
         let until = Instant::now() + Duration::from_millis(450);
         while Instant::now() < until && processes.iter().any(Process::running) {
             thread::sleep(Duration::from_millis(50));
         }
+        // Stage 2: ask Restart Manager to shut down all remaining root processes cleanly.
         if processes.iter().any(Process::running) {
             let alive: Vec<_> = processes
                 .iter()
                 .filter(|process| process.running())
                 .collect();
-            let mut roots = alive
+            let roots: Vec<_> = alive
                 .iter()
                 .copied()
-                .filter(|process| priority.contains(&process.pid));
-            let root = roots.next().filter(|_| roots.next().is_none()).or_else(|| {
-                let mut roots = alive
-                    .iter()
-                    .copied()
-                    .filter(|process| !alive.iter().any(|parent| parent.pid == process.parent));
-                roots.next().filter(|_| roots.next().is_none())
-            });
-            if let Some(process) = root {
-                request_exit(process);
+                .filter(|process| !alive.iter().any(|parent| parent.pid == process.parent))
+                .collect();
+            let targets = if roots.is_empty() { &alive } else { &roots };
+            if !targets.is_empty() {
+                request_exit(targets);
+            }
+            let rm_deadline = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < rm_deadline && processes.iter().any(Process::running) {
+                thread::sleep(Duration::from_millis(50));
             }
         }
-        let deadline = Instant::now() + Duration::from_millis(800);
-        while Instant::now() < deadline && processes.iter().any(Process::running) {
-            thread::sleep(Duration::from_millis(50));
+        // Stage 3: apps that intercept WM_CLOSE to minimize to system tray (e.g. WeChat,
+        // CloudMusic, Clash, Steam) ignore graceful close; terminate remaining processes cleanly.
+        if processes.iter().any(Process::running) {
+            let pids: Vec<u32> = processes
+                .iter()
+                .filter(|process| process.running())
+                .map(|process| process.pid)
+                .collect();
+            terminate_pids(&pids);
+            let term_deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < term_deadline && processes.iter().any(Process::running) {
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+        // Catch any sibling/child helper processes of the same executable that stayed alive.
+        let leftovers = matching_processes(&images, &[]);
+        if !leftovers.is_empty() {
+            let pids: Vec<u32> = leftovers.iter().map(|process| process.pid).collect();
+            terminate_pids(&pids);
+            processes = leftovers;
+            let deadline = Instant::now() + Duration::from_millis(450);
+            while Instant::now() < deadline && processes.iter().any(Process::running) {
+                thread::sleep(Duration::from_millis(40));
+            }
         }
         let gone =
-            !processes.iter().any(Process::running) && matching_processes(&images).is_empty();
+            !processes.iter().any(Process::running) && matching_processes(&images, &[]).is_empty();
         let _ = send.send(gone);
     });
     receive
+}
+
+fn is_protected_system_image(path: &str) -> bool {
+    let Some(name) = Path::new(path).file_name().and_then(|part| part.to_str()) else {
+        return false;
+    };
+    [
+        "explorer.exe",
+        "applicationframehost.exe",
+        "sihost.exe",
+        "dwm.exe",
+        "csrss.exe",
+        "winlogon.exe",
+        "svchost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+    ]
+    .iter()
+    .any(|protected| name.eq_ignore_ascii_case(protected))
+}
+
+fn terminate_pids(pids: &[u32]) {
+    for &pid in pids {
+        if pid == 0 || pid == std::process::id() {
+            continue;
+        }
+        if let Ok(handle) = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) } {
+            let _ = unsafe { TerminateProcess(handle, 0) };
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
 }
 
 struct Process {
@@ -208,7 +274,7 @@ impl Drop for Process {
     }
 }
 
-fn matching_processes(images: &[String]) -> Vec<Process> {
+fn matching_processes(images: &[String], extra_pids: &[u32]) -> Vec<Process> {
     let mut current_session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut current_session) }.is_err() {
         return Vec::new();
@@ -236,15 +302,20 @@ fn matching_processes(images: &[String]) -> Vec<Process> {
                 .position(|&b| b == 0)
                 .unwrap_or(entry.szExeFile.len());
             let image = String::from_utf16_lossy(&entry.szExeFile[..length]);
+            let direct_pid = extra_pids.contains(&pid);
+            let image_matches = filenames
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&image))
+                && shell::process_image(pid).is_some_and(|path| {
+                    images.iter().any(|image| image.eq_ignore_ascii_case(&path))
+                });
+            let safe_direct = direct_pid
+                && shell::process_image(pid)
+                    .is_none_or(|path| !is_protected_system_image(&path));
             if pid != std::process::id()
                 && ProcessIdToSessionId(pid, &mut session).is_ok()
                 && session == current_session
-                && filenames
-                    .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&image))
-                && shell::process_image(pid).is_some_and(|path| {
-                    images.iter().any(|image| image.eq_ignore_ascii_case(&path))
-                })
+                && (image_matches || safe_direct)
                 && let Ok(handle) = OpenProcess(
                     PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                     false,
@@ -278,9 +349,17 @@ fn matching_processes(images: &[String]) -> Vec<Process> {
     output
 }
 
-fn request_exit(process: &Process) {
-    let started = process.started;
-    let pid = process.pid;
+fn request_exit(processes: &[&Process]) {
+    let targets: Vec<RM_UNIQUE_PROCESS> = processes
+        .iter()
+        .map(|process| RM_UNIQUE_PROCESS {
+            dwProcessId: process.pid,
+            ProcessStartTime: process.started,
+        })
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
     let session = Arc::new(Mutex::new((false, None)));
     let shared = session.clone();
     let (send, receive) = mpsc::sync_channel(1);
@@ -299,29 +378,10 @@ fn request_exit(process: &Process) {
                 }
                 state.1 = Some(id);
             }
-            let target = RM_UNIQUE_PROCESS {
-                dwProcessId: pid,
-                ProcessStartTime: started,
-            };
-            if RmRegisterResources(id, None, Some(&[target]), None) == ERROR_SUCCESS {
-                let mut count = 1;
-                let mut needed = 0;
-                let mut affected = RM_PROCESS_INFO::default();
-                let mut reason = 0;
-                if RmGetList(
-                    id,
-                    &mut needed,
-                    &mut count,
-                    Some(&mut affected),
-                    &mut reason,
-                ) == ERROR_SUCCESS
-                    && count == 1
-                    && affected.Process.dwProcessId == pid
-                    && affected.Process.ProcessStartTime == started
-                    && !shared.lock().unwrap().0
-                {
-                    let _ = RmShutdown(id, 0, None);
-                }
+            if RmRegisterResources(id, None, Some(&targets), None) == ERROR_SUCCESS
+                && !shared.lock().unwrap().0
+            {
+                let _ = RmShutdown(id, 0, None);
             }
             let mut state = shared.lock().unwrap();
             state.1 = None;
@@ -329,7 +389,7 @@ fn request_exit(process: &Process) {
             let _ = send.send(());
         }
     });
-    if receive.recv_timeout(Duration::from_millis(1500)).is_err() {
+    if receive.recv_timeout(Duration::from_millis(900)).is_err() {
         let mut state = session.lock().unwrap();
         state.0 = true;
         if let Some(id) = state.1 {

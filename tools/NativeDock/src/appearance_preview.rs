@@ -22,7 +22,10 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -68,6 +71,7 @@ const TRAY_WIDTH: f64 = 26.;
 const SHOW_DESKTOP_WIDTH: f64 = 16.;
 const BASE_STRIP_WIDTH: f64 = 186. + TRAY_WIDTH + SHOW_DESKTOP_WIDTH;
 const BELL_WIDTH: f64 = 34.;
+const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 
 struct Visuals {
     drawing: Drawing,
@@ -594,7 +598,7 @@ struct Dock {
     context_press: Option<Option<usize>>,
     control_hover: Option<Control>,
     pressed: Option<Press>,
-    tile_motion: Option<TileMotion>,
+    launch_bounces: HashMap<String, LaunchBounce>,
     preview_slot: Option<usize>,
     preview_leave: Option<Instant>,
     wave: [f32; BANDS],
@@ -662,6 +666,7 @@ enum Section {
 }
 
 struct WindowScan {
+    started: Instant,
     pins: Vec<App>,
     wallpaper: bool,
     tiles: Vec<Tile>,
@@ -685,26 +690,206 @@ enum Press {
     Control(Control),
 }
 
-struct TileMotion {
-    index: usize,
-    started: Instant,
-    height: f64,
+struct LaunchBounce {
+    app: App,
+    previous_windows: HashSet<(usize, u32)>,
+    previous_foreground: HWND,
+    receipt: Option<shell::AppLaunch>,
+    requested_at: Instant,
+    cold_started_at: Arc<OnceLock<Instant>>,
+    landing: Option<LaunchLanding>,
+    animated: bool,
+    watch_background_process: bool,
 }
 
-impl TileMotion {
-    const DURATION: Duration = Duration::from_millis(560);
+struct LaunchLanding {
+    contact: Instant,
+    rebound: Duration,
+}
+
+impl LaunchBounce {
+    const CYCLE: Duration = Duration::from_millis(580);
+    const FLIGHT: Duration = Duration::from_millis(430);
+    const HEIGHT: f64 = 11.;
+    const REBOUND: Duration = Duration::from_millis(270);
+    const REBOUND_HEIGHT: f64 = 2.8;
+    const TIMEOUT: Duration = Duration::from_secs(60);
+
+    fn phase(&self, now: Instant) -> Duration {
+        let Some(&started) = self.cold_started_at.get() else {
+            return Duration::ZERO;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        Duration::from_nanos((elapsed.as_nanos() % Self::CYCLE.as_nanos()) as u64)
+    }
+
+    fn finish(&mut self, now: Instant, rebound: bool) {
+        if self.landing.is_none() {
+            let phase = self.phase(now);
+            let remaining = if self.animated && !phase.is_zero() {
+                Self::FLIGHT.saturating_sub(phase)
+            } else {
+                Duration::ZERO
+            };
+            self.landing = Some(LaunchLanding {
+                contact: now + remaining,
+                rebound: if rebound && !remaining.is_zero() {
+                    Self::REBOUND
+                } else {
+                    Duration::ZERO
+                },
+            });
+        }
+    }
+
+    fn observe(&mut self, scan_started: Instant, tiles: &[Tile], now: Instant) {
+        if self.landing.is_some()
+            || self
+                .cold_started_at
+                .get()
+                .is_none_or(|&started| scan_started < started)
+        {
+            return;
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        let opened = tiles.iter().any(|tile| {
+            let same_tile = tile.app.id == self.app.id;
+            (same_tile && self.watch_background_process && tile.indicator == Indicator::Background)
+                || tile.windows.iter().any(|window| {
+                    let newly_visible = !self
+                        .previous_windows
+                        .contains(&(window.handle.0 as usize, window.owner));
+                    let newly_activated = self.receipt.is_some()
+                        && window.handle == foreground
+                        && foreground != self.previous_foreground;
+                    (newly_visible || newly_activated)
+                        && (same_tile
+                            || self
+                                .receipt
+                                .as_ref()
+                                .is_some_and(|receipt| receipt.matches_window(&self.app, window)))
+                        && window.valid()
+                        && unsafe { IsWindowVisible(window.handle).as_bool() }
+                })
+        });
+        if opened {
+            self.finish(now, true);
+        }
+    }
 
     fn offset(&self, now: Instant) -> f64 {
-        let ms = now.saturating_duration_since(self.started).as_secs_f64() * 1000.;
-        if ms < 320. {
-            let t = (ms / 320.).clamp(0., 1.);
-            -self.height * (std::f64::consts::PI * t).sin().powf(0.85)
-        } else if ms < 560. {
-            let t = ((ms - 320.) / 240.).clamp(0., 1.);
-            -(self.height * 0.36) * (std::f64::consts::PI * t).sin().powf(0.9)
-        } else {
-            0.
+        if !self.animated {
+            return 0.;
         }
+        if let Some(landing) = &self.landing
+            && let Some(elapsed) = now.checked_duration_since(landing.contact)
+        {
+            if elapsed >= landing.rebound {
+                return 0.;
+            }
+            // The rebound peaks at one third of the interval and comes to rest at zero velocity.
+            let t = elapsed.div_duration_f64(landing.rebound);
+            return -Self::REBOUND_HEIGHT * (27. / 4.) * t * (1. - t).powi(2);
+        }
+        let t = self.phase(now).div_duration_f64(Self::FLIGHT).min(1.);
+        -4. * Self::HEIGHT * t * (1. - t)
+    }
+}
+
+#[cfg(test)]
+mod launch_bounce_tests {
+    use super::*;
+
+    fn pending(started: Instant) -> LaunchBounce {
+        LaunchBounce {
+            app: App::new("test.app", "Test App", "test.exe"),
+            previous_windows: HashSet::new(),
+            previous_foreground: HWND::default(),
+            receipt: None,
+            requested_at: started,
+            cold_started_at: Arc::new(OnceLock::from(started)),
+            landing: None,
+            animated: true,
+            watch_background_process: false,
+        }
+    }
+
+    #[test]
+    fn accepted_launch_keeps_bouncing_then_lands_with_a_small_rebound() {
+        let started = Instant::now();
+        let mut bounce = pending(started);
+        bounce.receipt = Some(shell::AppLaunch::default());
+        let opened = started + Duration::from_millis(1400);
+        bounce.observe(opened, &[], opened);
+        assert!(bounce.landing.is_none());
+        assert!(bounce.offset(opened) < -10.);
+
+        let offset_at_open = bounce.offset(opened);
+        bounce.finish(opened, true);
+        let contact = started + Duration::from_millis(1590);
+        assert_eq!(bounce.landing.as_ref().unwrap().contact, contact);
+        assert_eq!(bounce.offset(opened), offset_at_open);
+        assert!(bounce.offset(contact - Duration::from_millis(20)) < 0.);
+        assert_eq!(bounce.offset(contact), 0.);
+        assert!((bounce.offset(contact + Duration::from_millis(90)) + 2.8).abs() < 0.001);
+        assert!(bounce.offset(contact + Duration::from_millis(250)).abs() < 0.1);
+        assert_eq!(bounce.offset(contact + LaunchBounce::REBOUND), 0.);
+    }
+
+    #[test]
+    fn finish_only_rebounds_after_a_successful_animated_flight() {
+        let started = Instant::now();
+        let paused = started + Duration::from_millis(500);
+        let mut bounce = pending(started);
+        bounce.finish(paused, true);
+        assert_eq!(bounce.offset(paused + LaunchBounce::REBOUND), 0.);
+        assert!(bounce.landing.unwrap().rebound.is_zero());
+
+        let mut bounce = pending(started);
+        bounce.finish(started + Duration::from_millis(200), false);
+        assert_eq!(bounce.offset(started + LaunchBounce::FLIGHT), 0.);
+        assert!(bounce.landing.unwrap().rebound.is_zero());
+
+        let mut bounce = pending(started);
+        bounce.animated = false;
+        let opened = started + Duration::from_millis(200);
+        bounce.finish(opened, true);
+        assert_eq!(bounce.offset(opened), 0.);
+        let landing = bounce.landing.unwrap();
+        assert_eq!(landing.contact, opened);
+        assert!(landing.rebound.is_zero());
+    }
+
+    #[test]
+    fn stays_at_rest_until_the_launch_worker_confirms_a_cold_start() {
+        let requested = Instant::now();
+        let mut bounce = pending(requested);
+        bounce.cold_started_at = Arc::new(OnceLock::new());
+        let started = requested + Duration::from_millis(100);
+        assert_eq!(bounce.offset(started), 0.);
+        bounce.cold_started_at.set(started).unwrap();
+        assert_eq!(bounce.offset(started), 0.);
+        assert!(bounce.offset(started + Duration::from_millis(100)) < 0.);
+    }
+
+    #[test]
+    fn only_cold_background_pins_finish_on_a_fresh_process_scan() {
+        let started = Instant::now();
+        let now = started + Duration::from_millis(100);
+        let mut bounce = pending(started);
+        let tiles = [Tile {
+            app: bounce.app.clone(),
+            windows: Vec::new(),
+            indicator: Indicator::Background,
+        }];
+        bounce.observe(now, &tiles, now);
+        assert!(bounce.landing.is_none());
+
+        bounce.watch_background_process = true;
+        bounce.observe(started - Duration::from_millis(1), &tiles, now);
+        assert!(bounce.landing.is_none());
+        bounce.observe(now, &tiles, now);
+        assert!(bounce.landing.is_some());
     }
 }
 
@@ -832,7 +1017,7 @@ impl Dock {
             context_press: None,
             control_hover: None,
             pressed: None,
-            tile_motion: None,
+            launch_bounces: HashMap::new(),
             preview_slot: None,
             preview_leave: None,
             wave: [0.; BANDS],
@@ -1179,7 +1364,7 @@ impl Dock {
                 || over_dock
                 || self.popup_open()
                 || self.drag.is_some()
-                || self.tile_motion.is_some();
+                || self.visible_launch_bounce();
             self.auto_hide_revealed = keep_open;
             if keep_open { 0. } else { hide_distance }
         };
@@ -1387,10 +1572,12 @@ impl Dock {
                 RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
             };
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
+                let started = Instant::now();
                 let tiles = shell::tiles(&pins, wallpaper);
                 let status = Status::read(unsafe { GetLocalTime() });
                 unsafe { RoUninitialize() };
                 let _ = send.send(WindowScan {
+                    started,
                     pins,
                     wallpaper,
                     tiles,
@@ -1410,6 +1597,13 @@ impl Dock {
         }
         self.window_scan = None;
         let Ok(scan) = scan else { return Ok(false) };
+        let now = Instant::now();
+        for bounce in self.launch_bounces.values_mut() {
+            bounce.observe(scan.started, &scan.tiles, now);
+        }
+        if self.drag.is_some() || self.menu.is_some() {
+            return Ok(false);
+        }
         self.refresh(media, Some(scan))
     }
 
@@ -1670,23 +1864,6 @@ impl Dock {
             }
         } else if hwnd == self.surface.0 {
             let slot = self.pointer(screen_point).0;
-            if let Some(index) = slot
-                && index > 0
-                && Self::animations_enabled()
-            {
-                let tile = &self.tiles[index - 1];
-                let launching = tile.windows.is_empty()
-                    && tile.indicator == Indicator::Closed
-                    && tile.app.id != shell::SETTINGS_ID
-                    && tile.app.id != shell::OVERFLOW_ID;
-                if launching {
-                    self.tile_motion = Some(TileMotion {
-                        index,
-                        started: Instant::now(),
-                        height: 11.,
-                    });
-                }
-            }
             match slot {
                 Some(0) => self.toggle_start(),
                 Some(index)
@@ -1717,9 +1894,115 @@ impl Dock {
     }
 
     fn launch_app(&mut self, app: App, reopen_background: bool) -> bool {
-        self.launches.submit(format!("app:{}", app.id), move || {
-            shell::open_app(&app, reopen_background).is_ok()
-        })
+        let tile = self.all_tiles.iter().find(|tile| tile.app.id == app.id);
+        let track = tile.is_some_and(|tile| {
+            tile.indicator == Indicator::Closed
+                && !tile.windows.iter().any(|window| window.valid())
+                && !matches!(
+                    app.id.as_str(),
+                    shell::SETTINGS_ID | shell::RECYCLE_ID | shell::OVERFLOW_ID
+                )
+                && !std::path::Path::new(&app.launch_item)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("url"))
+        });
+        let requested_at = Instant::now();
+        if let Some(bounce) = self.launch_bounces.get_mut(&app.id) {
+            if track && bounce.landing.is_none() {
+                return true;
+            }
+            if !track {
+                bounce.finish(requested_at, false);
+            }
+        }
+        let cold_started_at = track.then(|| Arc::new(OnceLock::new()));
+        let cold_signal = cold_started_at.clone();
+        let previous_foreground = unsafe { GetForegroundWindow() };
+        let launching = app.clone();
+        if !self
+            .launches
+            .submit_app(format!("app:{}", app.id), move || {
+                if let Some(signal) = cold_signal
+                    && !shell::app_is_running(&launching)
+                {
+                    let _ = signal.set(Instant::now());
+                }
+                shell::open_app(&launching, reopen_background).ok()
+            })
+        {
+            return false;
+        }
+        if let Some(cold_started_at) = cold_started_at {
+            let previous_windows = self
+                .all_tiles
+                .iter()
+                .flat_map(|tile| &tile.windows)
+                .map(|window| (window.handle.0 as usize, window.owner))
+                .collect();
+            self.launch_bounces.insert(
+                app.id.clone(),
+                LaunchBounce {
+                    watch_background_process: app.background,
+                    app,
+                    previous_windows,
+                    previous_foreground,
+                    receipt: None,
+                    requested_at,
+                    cold_started_at,
+                    landing: None,
+                    animated: Self::animations_enabled(),
+                },
+            );
+        }
+        true
+    }
+
+    fn waiting_for_launch_window(&self) -> bool {
+        self.launch_bounces
+            .values()
+            .any(|bounce| bounce.cold_started_at.get().is_some() && bounce.landing.is_none())
+    }
+
+    fn visible_launch_bounce(&self) -> bool {
+        !self.launch_bounces.is_empty()
+            && self.tiles.iter().any(|tile| {
+                self.launch_bounces
+                    .get(&tile.app.id)
+                    .is_some_and(|bounce| bounce.animated && bounce.cold_started_at.get().is_some())
+            })
+    }
+
+    fn tick_launch_bounces(&mut self, now: Instant) -> bool {
+        let repaint = self.visible_launch_bounce();
+        self.launch_bounces.retain(|id, bounce| {
+            if now.saturating_duration_since(bounce.requested_at) >= LaunchBounce::TIMEOUT {
+                bounce.finish(now, false);
+            }
+            bounce
+                .landing
+                .as_ref()
+                .is_none_or(|landing| now < landing.contact + landing.rebound)
+                && self.all_tiles.iter().any(|tile| tile.app.id == *id)
+        });
+        repaint
+    }
+
+    fn poll_launch_results(&mut self, now: Instant) -> bool {
+        let mut failed = false;
+        for (key, result) in self.launches.take_results() {
+            failed |= result.is_none();
+            if let Some(bounce) = key
+                .strip_prefix("app:")
+                .and_then(|id| self.launch_bounces.get_mut(id))
+            {
+                if result.is_some() && bounce.cold_started_at.get().is_some() {
+                    bounce.receipt = result;
+                } else {
+                    bounce.finish(now, false);
+                }
+            }
+        }
+        failed
     }
 
     fn begin_native_popup(&mut self) {
@@ -2344,7 +2627,7 @@ impl Dock {
                     ok
                 }),
             MenuAction::ExitApp(id) => {
-                if let Some(tile) = self.tiles.iter().find(|tile| tile.app.id == id) {
+                if let Some(tile) = self.all_tiles.iter().find(|tile| tile.app.id == id) {
                     self.exiting.insert(
                         id,
                         shell_actions::exit_application(&tile.windows, shell::exit_images(tile)),
@@ -3161,18 +3444,13 @@ impl Dock {
             )?;
         }
         let now = Instant::now();
-        let offset = |index| {
-            self.tile_motion
-                .as_ref()
-                .filter(|motion| motion.index == index)
-                .map_or(0., |motion| motion.offset(now))
-        };
-        let face = |index, slot: &IconPlacement| {
-            (
-                left + slot.left,
-                top + slot.top + offset(index),
-                slot.size,
-            )
+        let face = |index: usize, slot: &IconPlacement| {
+            let offset = index
+                .checked_sub(1)
+                .and_then(|index| self.tiles.get(index))
+                .and_then(|tile| self.launch_bounces.get(&tile.app.id))
+                .map_or(0., |bounce| bounce.offset(now));
+            (left + slot.left, top + slot.top + offset, slot.size)
         };
         for (index, slot) in self.slots.iter().enumerate() {
             let (x, y, size) = face(index, slot);
@@ -4551,7 +4829,7 @@ pub fn run(options: &Options) -> Result<String> {
     }
     let start = Instant::now();
     let mut last_frame = start;
-    let mut next_model = start + Duration::from_secs(1);
+    let mut last_window_scan = start;
     let mut next_media = start + Duration::from_millis(250);
     let mut last_wave = start;
     let mut message = MSG::default();
@@ -4569,13 +4847,23 @@ pub fn run(options: &Options) -> Result<String> {
         if shell_hook != 0 && message.message == shell_hook {
             let code = message.wParam.0 as u32;
             let hwnd = message.lParam.0 as usize;
+            if matches!(
+                code,
+                HSHELL_WINDOWCREATED | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED
+            ) && dock.waiting_for_launch_window()
+            {
+                dock.queue_window_scan();
+            }
             if code == 0x8006 && hwnd != 0 {
                 // HSHELL_FLASH: app requests attention (e.g. WeChat / QQ / DingTalk new message)
                 if dock.flashing.insert(hwnd) {
                     dock.paint(&media)?;
                 }
-            } else if matches!(code, 4 | 0x8004 | 2) && dock.flashing.remove(&hwnd) {
-                // HSHELL_WINDOWACTIVATED / HSHELL_RUDEAPPACTIVATED / HSHELL_WINDOWDESTROYED
+            } else if matches!(
+                code,
+                HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED
+            ) && dock.flashing.remove(&hwnd)
+            {
                 dock.paint(&media)?;
             }
             continue;
@@ -4647,14 +4935,8 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.next_luma_sample = now + Duration::from_millis(1200);
                 dirty |= dock.update_surface_light();
             }
-            if dock.launches.take_failure() {
+            if dock.poll_launch_results(now) {
                 dock.tip("无法打开应用");
-                dirty = true;
-            }
-            if let Some(motion) = &dock.tile_motion {
-                if now.saturating_duration_since(motion.started) >= TileMotion::DURATION {
-                    dock.tile_motion = None;
-                }
                 dirty = true;
             }
             if dock.pressed.is_some() && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
@@ -4727,15 +5009,22 @@ pub fn run(options: &Options) -> Result<String> {
                     Err(TryRecvError::Empty) => {}
                 }
             }
-            if dock.drag.is_none() && dock.menu.is_none() {
-                let changed = dock.poll_window_scan(&media)?;
-                if changed {
-                    dock.sync_main();
-                }
-                dirty |= changed;
-                if now >= next_model {
+            let changed = dock.poll_window_scan(&media)?;
+            if changed {
+                dock.sync_main();
+            }
+            dirty |= changed;
+            dirty |= dock.tick_launch_bounces(now);
+            let waiting = dock.waiting_for_launch_window();
+            if waiting || (dock.drag.is_none() && dock.menu.is_none()) {
+                let scan_interval = if waiting {
+                    Duration::from_millis(200)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if now.duration_since(last_window_scan) >= scan_interval {
                     dock.queue_window_scan();
-                    next_model = now + Duration::from_secs(1);
+                    last_window_scan = now;
                 }
             }
             let wave_changed = if now.duration_since(last_wave) >= Duration::from_millis(16) {
