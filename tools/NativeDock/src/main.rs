@@ -12,6 +12,7 @@ mod jump_list;
 mod layout;
 mod lighting;
 mod media_control;
+mod media_preview;
 mod menus;
 mod pins;
 mod popup;

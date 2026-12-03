@@ -23,17 +23,42 @@ if ([Diagnostics.FileVersionInfo]::GetVersionInfo($source).ProductVersion -ne $V
 if (-not ('PuddingDeploymentWindow' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class PuddingDeploymentWindow {
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr FindWindowW(string cls, string title);
+    private delegate bool WindowVisitor(IntPtr window, IntPtr state);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowVisitor visitor, IntPtr state);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int size);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-    public static uint VisibleOwner(string cls, string title) {
-        IntPtr window = FindWindowW(cls, title);
-        if (window == IntPtr.Zero || !IsWindowVisible(window)) return 0;
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
+    public static IntPtr[] Find(string title, bool visibleOnly) {
+        var matches = new List<IntPtr>();
+        var text = new StringBuilder(128);
+        EnumWindows(delegate(IntPtr window, IntPtr state) {
+            if (visibleOnly && !IsWindowVisible(window)) return true;
+            GetClassName(window, text, text.Capacity);
+            if (text.ToString() != "PuddingNativeDockPrototype") return true;
+            GetWindowText(window, text, text.Capacity);
+            if (text.ToString() == title) matches.Add(window);
+            return true;
+        }, IntPtr.Zero);
+        return matches.ToArray();
+    }
+    public static uint Owner(IntPtr window) {
         uint process;
         GetWindowThreadProcessId(window, out process);
         return process;
+    }
+    public static bool Ready(IntPtr window, uint process) {
+        UIntPtr result;
+        return Owner(window) == process && SendMessageTimeout(window, 0, UIntPtr.Zero, IntPtr.Zero, 2, 250, out result) != IntPtr.Zero;
+    }
+    public static bool Close(IntPtr window, uint process) {
+        return Owner(window) == process && PostMessage(window, 0x10, UIntPtr.Zero, IntPtr.Zero);
     }
 }
 '@
@@ -69,22 +94,43 @@ function Same-Executable([string]$first, [string]$second) {
     return (Get-FileHash -LiteralPath $first).Hash -eq (Get-FileHash -LiteralPath $second).Hash
 }
 
-$oldProcesses = @()
-if ($priorTarget) {
-    $oldProcesses = @(Get-Process -Name 'Pudding' -ErrorAction SilentlyContinue |
-        Where-Object { Same-Executable $_.Path $priorTarget })
+function Get-PuddingRuntime {
+    foreach ($window in [PuddingDeploymentWindow]::Find('Pudding Rust Runtime', $false)) {
+        $owner = [PuddingDeploymentWindow]::Owner($window)
+        if (!$owner) { continue }
+        $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
+        if ($process) { [pscustomobject]@{ Window = $window; Process = $process } }
+    }
 }
-if ($oldProcesses.Count) {
-    $quit = Start-PuddingCommand $priorTarget '--quit'
-    [void]$quit.WaitForExit(5000)
-    $remaining = @($oldProcesses | Where-Object { !$_.WaitForExit(5000) })
-    if ($remaining.Count) {
-        $restore = Start-PuddingCommand $source '--restore-taskbar'
-        [void]$restore.WaitForExit(3000)
-        foreach ($process in $remaining) {
-            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-        }
-        Start-Sleep -Milliseconds 300
+
+function Stop-PuddingRuntime($runtime) {
+    $process = $runtime.Process
+    foreach ($window in [PuddingDeploymentWindow]::Find('Pudding Dock', $false)) {
+        if ([PuddingDeploymentWindow]::Close($window, $process.Id)) { break }
+    }
+    if (!$process.WaitForExit(8000)) {
+        throw "Pudding did not exit after a close request (PID $($process.Id), $($process.Path))."
+    }
+}
+
+$previous = Get-PuddingRuntime | Select-Object -First 1
+$previousPath = if ($previous) { $previous.Process.Path }
+if ($previous) {
+    $installPattern = '^' + [regex]::Escape($product) + '\\app-rust-\d+\.\d+\.\d+\\Pudding\.exe$'
+    if (!$previousPath -or ($previousPath -ne $priorTarget -and $previousPath -notmatch $installPattern)) {
+        throw "A different Pudding instance owns the runtime (PID $($previous.Process.Id), $previousPath)."
+    }
+    Stop-PuddingRuntime $previous
+}
+
+$dockExpected = $true
+$preferences = Join-Path $product 'preferences.json'
+if (Test-Path -LiteralPath $preferences) {
+    try {
+        $prefs = Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json
+        if ($prefs.DockEnabled -is [bool]) { $dockExpected = $prefs.DockEnabled }
+    } catch {
+        Write-Verbose 'Could not read the saved Dock enabled state. Using the application default.'
     }
 }
 
@@ -105,37 +151,34 @@ try {
     if ($startupEnabled) {
         Set-ItemProperty -LiteralPath $runKey -Name $runName -Value ('"' + $target + '" --background')
     }
-    if (!(Same-Executable ($shell.CreateShortcut($shortcut).TargetPath) $target)) {
+    if ($shell.CreateShortcut($shortcut).TargetPath -ne $target) {
         throw 'The desktop shortcut did not save the installed target.'
     }
 
     $launch = [Diagnostics.ProcessStartInfo]::new($shortcut)
     $launch.UseShellExecute = $true
-    [void][Diagnostics.Process]::Start($launch)
+    $launcher = [Diagnostics.Process]::Start($launch)
     $native = $null
-    for ($attempt = 0; $attempt -lt 80; $attempt++) {
-        $owner = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeDockPrototype', 'Pudding Dock')
-        if ($owner -le 0) {
-            $owner = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeMainWindow', 'Pudding')
-        }
-        if ($owner -gt 0) {
-            $native = Get-Process -Id $owner -ErrorAction SilentlyContinue
-            if ($native -and (Same-Executable $native.Path $target)) { break }
-            $native = $null
+    $dockVisible = $false
+    $deadline = [DateTime]::UtcNow.AddSeconds(20)
+    do {
+        $native = Get-PuddingRuntime | Where-Object { $_.Process.Path -eq $target -and
+            [PuddingDeploymentWindow]::Ready($_.Window, $_.Process.Id) } | Select-Object -First 1
+        if ($native) {
+            $dockVisible = $null -ne ([PuddingDeploymentWindow]::Find('Pudding Dock', $true) |
+                Where-Object { [PuddingDeploymentWindow]::Owner($_) -eq $native.Process.Id } | Select-Object -First 1)
+            if ($dockExpected -eq $dockVisible) { break }
+        } elseif ($launcher -and $launcher.HasExited -and $launcher.ExitCode -ne 0) {
+            throw "The desktop shortcut process exited with code $($launcher.ExitCode)."
         }
         Start-Sleep -Milliseconds 125
-    }
-    if (!$native) { throw 'The desktop shortcut did not launch the installed Rust Dock.' }
-    $preferences = Join-Path $product 'preferences.json'
-    $prefs = if (Test-Path -LiteralPath $preferences) {
-        Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json
-    }
-    $dockExpected = $null -eq $prefs -or $prefs.DockEnabled -ne $false
-    $dockVisible = [PuddingDeploymentWindow]::VisibleOwner($null, 'Pudding Dock') -eq $native.Id
-    $deadline = [DateTime]::UtcNow.AddSeconds(4)
-    while ($dockExpected -and !$dockVisible -and [DateTime]::UtcNow -lt $deadline) {
-        Start-Sleep -Milliseconds 150
-        $dockVisible = [PuddingDeploymentWindow]::VisibleOwner('PuddingNativeDockPrototype', 'Pudding Dock') -eq $native.Id
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (!$native) {
+        $active = Get-PuddingRuntime | Select-Object -First 1
+        if ($active -and $active.Process.Path -ne $target) {
+            throw "The shortcut reached a different running Pudding: $($active.Process.Path)."
+        }
+        throw "The desktop shortcut did not start a responsive Pudding runtime at $target."
     }
     if ($dockExpected -ne $dockVisible) { throw 'The installed Dock did not match the saved enabled state.' }
     [pscustomobject]@{
@@ -149,9 +192,9 @@ try {
     }
 } catch {
     if ($modified) {
-        if (Test-Path -LiteralPath $target) {
-            $quitNew = Start-PuddingCommand $target '--quit'
-            [void]$quitNew.WaitForExit(5000)
+        $newRuntime = Get-PuddingRuntime | Where-Object { $_.Process.Path -eq $target } | Select-Object -First 1
+        if ($newRuntime) {
+            try { Stop-PuddingRuntime $newRuntime } catch { Write-Warning $_ }
         }
         if (Test-Path -LiteralPath $backupLink) {
             Copy-Item -LiteralPath $backupLink -Destination $shortcut -Force
@@ -160,8 +203,8 @@ try {
         }
         if ($startupEnabled) { Set-ItemProperty -LiteralPath $runKey -Name $runName -Value $startup }
     }
-    if ($oldProcesses.Count -and $priorTarget -and (Test-Path -LiteralPath $priorTarget)) {
-        [void](Start-PuddingCommand $priorTarget '--background')
+    if ($previousPath -and (Test-Path -LiteralPath $previousPath) -and !(Get-PuddingRuntime)) {
+        [void](Start-PuddingCommand $previousPath '--background')
     }
     throw
 }

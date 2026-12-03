@@ -8,6 +8,7 @@ use crate::{
     graphics::{Drawing, Glass, color, rgba_color},
     layout::{Hover, IconPlacement, Layout},
     media_control::{self, Command as MusicCommand},
+    media_preview::{self, MediaPreview},
     menus::{self, Action as MenuAction, Menu, Selection},
     pins,
     quick_controls::{
@@ -67,7 +68,11 @@ use windows_numerics::Vector2;
 const HEIGHT: f64 = 132.;
 const BACKDROP_BOTTOM: f64 = 130.;
 const MUSIC_WIDTH: f64 = 227.;
-const TRAY_WIDTH: f64 = 26.;
+const STATUS_BUTTON_SIZE: f64 = 30.;
+const TRAY_BUTTON_LEFT: f64 = 4.;
+const TRAY_WIDTH: f64 = 35.;
+const INPUT_BUTTON_LEFT: f64 = 3.;
+const INPUT_BUTTON_RIGHT: f64 = INPUT_BUTTON_LEFT + STATUS_BUTTON_SIZE;
 const SHOW_DESKTOP_WIDTH: f64 = 16.;
 const BASE_STRIP_WIDTH: f64 = 186. + TRAY_WIDTH + SHOW_DESKTOP_WIDTH;
 const BELL_WIDTH: f64 = 34.;
@@ -101,7 +106,7 @@ impl Visuals {
     fn new(size: (i32, i32), scale: f64) -> Result<Self> {
         let drawing = Drawing::new(size.0, size.1)?;
         let fonts: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        let format = |size: f64, trailing: bool, weight| -> Result<IDWriteTextFormat> {
+        let format = |size: f64, centered: bool, weight| -> Result<IDWriteTextFormat> {
             unsafe {
                 let font = fonts.CreateTextFormat(
                     w!("Segoe UI"),
@@ -112,7 +117,7 @@ impl Visuals {
                     (size * scale) as f32,
                     w!("zh-CN"),
                 )?;
-                if trailing {
+                if centered {
                     font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 }
                 font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
@@ -147,7 +152,7 @@ impl Visuals {
             date_font: format(10.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
             title_font: format(12., false, DWRITE_FONT_WEIGHT_NORMAL)?,
             artist_font: format(10., false, DWRITE_FONT_WEIGHT_NORMAL)?,
-            input_font: format(13.25, false, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            input_font: format(13.25, true, DWRITE_FONT_WEIGHT_MEDIUM)?,
             drawing,
         })
     }
@@ -603,6 +608,9 @@ struct Dock {
     launch_bounces: HashMap<String, LaunchBounce>,
     preview_slot: Option<usize>,
     preview_leave: Option<Instant>,
+    preview_suppressed_slot: Option<usize>,
+    media_preview: Option<(u32, MediaPreview)>,
+    cached_media_preview: Option<MediaPreview>,
     wave: [f32; BANDS],
     wave_smoothed: [f32; BANDS],
     wave_peaks: [f32; BANDS],
@@ -1023,6 +1031,9 @@ impl Dock {
             launch_bounces: HashMap::new(),
             preview_slot: None,
             preview_leave: None,
+            preview_suppressed_slot: None,
+            media_preview: None,
+            cached_media_preview: None,
             wave: [0.; BANDS],
             wave_smoothed: [0.; BANDS],
             wave_peaks: [0.; BANDS],
@@ -1672,20 +1683,35 @@ impl Dock {
         let structure_changed = !tiles
             .iter()
             .map(|tile| &tile.app.id)
-            .eq(self.tiles.iter().map(|tile| &tile.app.id));
-        let tiles_changed = tiles != self.tiles;
+            .eq(self.all_tiles.iter().map(|tile| &tile.app.id));
+        let tiles_changed = tiles != self.all_tiles;
+        let preview_app = self.preview_slot.and_then(|index| {
+            self.tiles.get(index - 1).map(|tile| (index, tile.app.id.clone()))
+        });
+        let preview_windows_changed = self.media_preview.is_none()
+            && self.preview_slot.is_some_and(|index| {
+                self.tiles.get(index - 1).is_some_and(|old| {
+                    tiles
+                        .iter()
+                        .find(|tile| tile.app.id == old.app.id)
+                        .is_none_or(|new| {
+                            old.windows.len() != new.windows.len()
+                                || old.windows.iter().any(|window| {
+                                    !new.windows.iter().any(|new| {
+                                        new.handle == window.handle && new.owner == window.owner
+                                    })
+                                })
+                        })
+                })
+            });
         if structure_changed {
             self.preview.hide();
             self.hovered = None;
-            self.preview_slot = None;
+            self.preview_suppressed_slot = None;
         }
-        self.all_tiles = tiles;
-        let system = strip_width(
-            self.settings.preferences.show_notification_bell,
-            media.window.is_some(),
-        );
-        self.partition_overflow((self.work.right - self.work.left) as f64 / self.scale, system);
-        self.refresh_icons();
+        if tiles_changed {
+            self.all_tiles = tiles;
+        }
         let has_music = media.window.is_some();
         let music_changed = self.has_music != has_music;
         self.has_music = has_music;
@@ -1697,15 +1723,24 @@ impl Dock {
         }
         let status_changed = self.status != status;
         self.status = status;
-        if structure_changed || settings_changed || music_changed || theme_changed {
-            self.reflow()?;
+        let layout_changed = structure_changed || settings_changed || music_changed || theme_changed;
+        if layout_changed || preview_windows_changed {
+            self.dismiss_preview();
         }
-        Ok(structure_changed
-            || settings_changed
-            || tiles_changed
-            || music_changed
-            || theme_changed
-            || status_changed)
+        self.refresh_icons();
+        if layout_changed {
+            self.reflow()?;
+        } else if tiles_changed {
+            let system = strip_width(self.settings.preferences.show_notification_bell, has_music);
+            self.partition_overflow((self.work.right - self.work.left) as f64 / self.scale, system);
+        }
+        if preview_app.is_some_and(|(index, id)| {
+            self.tiles.get(index - 1).is_none_or(|tile| tile.app.id != id)
+        }) {
+            self.dismiss_preview();
+            self.hovered = None;
+        }
+        Ok(layout_changed || tiles_changed || status_changed || preview_windows_changed)
     }
 
     fn pointer(&self, point: POINT) -> (Option<usize>, f64) {
@@ -1742,12 +1777,15 @@ impl Dock {
         )
     }
 
-    fn hover(&mut self, now: Instant, elapsed: f64) -> bool {
+    fn hover(&mut self, now: Instant, elapsed: f64, media: &Media) -> bool {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&mut cursor) }.is_err() {
             return false;
         }
         let (slot, pointer) = self.pointer(cursor);
+        if self.preview_suppressed_slot != slot {
+            self.preview_suppressed_slot = None;
+        }
         let mut changed = slot != self.hovered.map(|(i, _)| i);
         if changed {
             self.hovered = slot.map(|index| (index, now));
@@ -1755,35 +1793,44 @@ impl Dock {
         let control = self.control_at(cursor);
         changed |= self.control_hover != control;
         self.control_hover = control;
-        if self.preview.is_open() {
+        let over_preview = if let Some((_, panel)) = &mut self.media_preview {
+            panel.hover(cursor).unwrap_or(false)
+        } else if self.preview.is_open() {
             let _ = self.preview.feedback(cursor, false);
-        }
-        let multi = self
-            .hovered
-            .filter(|(index, _)| *index > 0 && self.tiles[*index - 1].windows.len() > 1);
-        if let Some((index, since)) = multi {
+            self.preview.contains(cursor)
+        } else {
+            false
+        };
+        let open = self.preview_open();
+        let candidate = self.hovered.filter(|(index, _)| {
+            *index > 0
+                && self.preview_suppressed_slot != Some(*index)
+                && self.can_preview(*index, media)
+        });
+        if over_preview {
             self.preview_leave = None;
-            let delay = if self.preview.is_open() { 170 } else { 320 };
+        } else if let Some((index, since)) = candidate {
+            self.preview_leave = None;
+            let delay = if open { 110 } else { 240 };
             if self.preview_slot != Some(index)
                 && now.duration_since(since) >= Duration::from_millis(delay)
             {
-                self.open_preview(index);
+                self.open_hover_preview(index, media);
+                if !self.preview_open() {
+                    self.preview_suppressed_slot = Some(index);
+                }
                 changed = true;
             }
-        } else if self.preview.contains(cursor)
-            || (self.preview.is_open() && slot.is_some() && self.preview_slot == slot)
-        {
+        } else if open && slot.is_some() && self.preview_slot == slot {
             self.preview_leave = None;
-        } else if self.preview.is_open()
+        } else if open
             && now.duration_since(*self.preview_leave.get_or_insert(now))
                 >= Duration::from_millis(300)
         {
-            self.preview.begin_hide();
-            self.preview_slot = None;
+            self.dismiss_preview();
             changed = true;
         }
-        if !self.preview.is_open()
-            || multi.is_some_and(|(index, _)| self.preview_slot != Some(index))
+        if !self.preview_open() || candidate.is_some_and(|(index, _)| self.preview_slot != Some(index))
         {
             for (index, state) in self.hover.iter_mut().enumerate() {
                 changed |= state.advance(self.layout.target(index, pointer), elapsed);
@@ -1816,22 +1863,137 @@ impl Dock {
         changed
     }
 
+    fn preview_open(&self) -> bool {
+        self.media_preview.is_some() || self.preview.is_open()
+    }
+
+    fn dismiss_preview(&mut self) {
+        self.preview.begin_hide();
+        self.park_media_preview();
+        self.preview_slot = None;
+        self.preview_leave = None;
+    }
+
+    fn park_media_preview(&mut self) {
+        if let Some((_, mut panel)) = self.media_preview.take() {
+            panel.hide();
+            self.cached_media_preview = Some(panel);
+        }
+    }
+
+    fn player_tile(&self, index: usize, media: &Media) -> bool {
+        media.window.is_some()
+            && self.tiles.get(index - 1).is_some_and(|tile| {
+                tile.windows.iter().any(|window| window.owner == media.pid)
+                    || tile
+                        .app
+                        .image_path
+                        .as_deref()
+                        .is_some_and(media_control::is_netease)
+            })
+    }
+
+    fn settings_preview_window(&self) -> Option<HWND> {
+        let window = self.main_window.as_ref()?.hwnd();
+        unsafe { IsWindowVisible(window).as_bool() }.then_some(window)
+    }
+
+    fn can_preview(&self, index: usize, media: &Media) -> bool {
+        self.tiles.get(index - 1).is_some_and(|tile| {
+            if tile.app.id == shell::SETTINGS_ID {
+                self.settings_preview_window().is_some()
+            } else {
+                !tile.windows.is_empty() || self.player_tile(index, media)
+            }
+        })
+    }
+
+    fn media_preview_content<'a>(
+        &'a self,
+        index: usize,
+        caption: &'a str,
+    ) -> media_preview::Content<'a> {
+        let tile = &self.tiles[index - 1];
+        let track = self.music_track.as_ref();
+        media_preview::Content {
+            title: track
+                .map(|track| track.title.as_str())
+                .filter(|title| !title.is_empty())
+                .or_else(|| (!caption.is_empty()).then_some(caption))
+                .unwrap_or(&tile.app.name),
+            artist: track.map_or("", |track| track.artist.as_str()),
+            cover: track.map(|track| &track.cover),
+            playing: self.music_playing(),
+            icon: self.icons.get(&tile.app.id).map(|icon| icon.icon.0),
+        }
+    }
+
+    fn preview_anchor(&self, index: usize) -> POINT {
+        let mut anchor = self.tile_anchor(index);
+        anchor.x += (self.slots[index].size * self.scale / 2.).round() as i32;
+        anchor
+    }
+
+    fn open_hover_preview(&mut self, index: usize, media: &Media) {
+        if self.player_tile(index, media) {
+            self.park_media_preview();
+            let cached = self.cached_media_preview.take();
+            let mut anchor = self.preview_anchor(index);
+            anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
+            let caption = String::from_utf16_lossy(&media.title);
+            let content = self.media_preview_content(index, &caption);
+            if let Ok(panel) =
+                MediaPreview::show(anchor, self.work, self.scale, self.light, &content, cached)
+            {
+                self.hide_caption();
+                self.preview.hide();
+                self.close_preview = None;
+                self.preview_slot = Some(index);
+                self.media_preview = Some((media.pid, panel));
+                return;
+            }
+        }
+        self.open_preview(index);
+    }
+
+    fn refresh_media_preview(&mut self, media: &Media) {
+        let Some((pid, mut panel)) = self.media_preview.take() else {
+            return;
+        };
+        if pid == media.pid
+            && let Some(index) = self.preview_slot
+            && self.player_tile(index, media)
+        {
+            let caption = String::from_utf16_lossy(&media.title);
+            let content = self.media_preview_content(index, &caption);
+            if panel.update(self.light, &content).is_ok() {
+                self.media_preview = Some((pid, panel));
+                return;
+            }
+        }
+        self.dismiss_preview();
+    }
+
     fn open_preview(&mut self, index: usize) {
         self.hide_caption();
+        self.park_media_preview();
         self.close_preview = None;
-        let position = self.slots[index];
-        let windows: Vec<_> = self.tiles[index - 1]
-            .windows
-            .iter()
-            .filter(|window| window.valid())
-            .map(|window| window.handle)
-            .collect();
+        let tile = &self.tiles[index - 1];
+        let windows: Vec<_> = if tile.app.id == shell::SETTINGS_ID {
+            self.settings_preview_window().into_iter().collect()
+        } else {
+            tile.windows
+                .iter()
+                .filter(|window| window.valid())
+                .map(|window| window.handle)
+                .collect()
+        };
+        let icon = self.icons.get(&tile.app.id).map(|entry| entry.icon.0);
         self.preview.set_light(self.light);
-        let mut anchor = self.tile_anchor(index);
-        anchor.x += (position.size * self.scale / 2.).round() as i32;
+        let anchor = self.preview_anchor(index);
         self.preview_slot = (self
             .preview
-            .show_in(&windows, anchor, self.work, self.scale)
+            .show_app_in(&windows, anchor, self.work, self.scale, icon, &tile.app.name)
             > 0)
         .then_some(index);
     }
@@ -1864,8 +2026,7 @@ impl Dock {
                         }
                     }
                 }
-                self.preview.begin_hide();
-                self.preview_slot = None;
+                self.dismiss_preview();
                 self.hovered = None;
             }
         } else if hwnd == self.surface.0 {
@@ -1885,6 +2046,8 @@ impl Dock {
                     let _ = self.open_context(Some(index), screen_point);
                 }
                 Some(index) => {
+                    self.dismiss_preview();
+                    self.preview_suppressed_slot = Some(index);
                     let tile = &self.tiles[index - 1];
                     if !shell::activate_running(tile)
                         && !self
@@ -2024,7 +2187,7 @@ impl Dock {
 
     fn toggle_start(&mut self) {
         self.preview.hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
         if std::mem::take(&mut self.start_mouse_down) && !shell::start_foreground() {
             return;
         }
@@ -2193,7 +2356,7 @@ impl Dock {
             self.tray_popup = None;
             self.closing_overlays.clear();
             self.preview.hide();
-            self.preview_slot = None;
+            self.dismiss_preview();
             if let Some(caption) = &mut self.caption {
                 caption.hide();
             }
@@ -2353,8 +2516,7 @@ impl Dock {
         self.dismiss_status();
         self.dismiss_tray();
         self.dismiss_menu();
-        self.preview.begin_hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
     }
 
     fn open_quick(&mut self, page: QuickPage) -> Result<()> {
@@ -2365,8 +2527,7 @@ impl Dock {
         self.dismiss_status();
         self.dismiss_tray();
         self.dismiss_menu();
-        self.preview.begin_hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
         let was_open = self
             .quick
             .as_ref()
@@ -2394,8 +2555,7 @@ impl Dock {
         self.dismiss_quick();
         self.dismiss_tray();
         self.dismiss_menu();
-        self.preview.begin_hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
         self.hovered = slot.map(|index| (index, Instant::now()));
         self.menu_slot = slot;
         let mut work = self.work;
@@ -2924,11 +3084,20 @@ impl Dock {
             }
         }
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
-        if hit(offset + 5., offset + 29., 15.) {
+        let tray_left = offset + TRAY_BUTTON_LEFT;
+        if hit(
+            tray_left,
+            tray_left + STATUS_BUTTON_SIZE,
+            STATUS_BUTTON_SIZE / 2.,
+        ) {
             return Some(Control::Tray);
         }
         let status = offset + TRAY_WIDTH;
-        if hit(status + 2., status + 34., 15.) {
+        if hit(
+            status + INPUT_BUTTON_LEFT,
+            status + INPUT_BUTTON_RIGHT,
+            STATUS_BUTTON_SIZE / 2.,
+        ) {
             return Some(Control::Input);
         }
         if hit(status + 38., status + 93., 15.) {
@@ -2945,9 +3114,9 @@ impl Dock {
         hit(clock + 84., clock + 100., 16.).then_some(Control::ShowDesktop)
     }
 
-    fn status_click(&mut self, point: POINT) -> Result<bool> {
+    fn status_click(&mut self, point: POINT, media: &Media) -> Result<bool> {
         match self.control_at(point) {
-            Some(Control::Tray) => self.open_tray_overflow()?,
+            Some(Control::Tray) => self.open_tray_overflow(media)?,
             Some(Control::Input) => {
                 self.hide_caption();
                 self.dismiss_all_popups();
@@ -2966,13 +3135,12 @@ impl Dock {
         Ok(true)
     }
 
-    fn open_tray_overflow(&mut self) -> Result<()> {
+    fn open_tray_overflow(&mut self, media: &Media) -> Result<()> {
         self.hide_caption();
         self.dismiss_quick();
         self.dismiss_status();
         self.dismiss_menu();
-        self.preview.begin_hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
         if self.tray_popup.is_some() {
             self.dismiss_tray();
             return Ok(());
@@ -2987,22 +3155,23 @@ impl Dock {
                     .map(|path| (tile.app.name.clone(), path.clone()))
             })
             .collect();
-        if let Some(track) = &self.music_track
-            && let Some(music_exe) = self
-                .all_tiles
-                .iter()
-                .find_map(|tile| {
-                    let path = tile.app.image_path.as_deref()?;
-                    path.to_ascii_lowercase()
-                        .contains("cloudmusic")
-                        .then(|| path.to_string())
-                })
+        let mut visible = crate::tray_overflow::DockApps::visible(&self.tiles);
+        if let Some(window) = media.window
+            && shell::window_owner(window) == media.pid
+            && let Some(executable) = shell::process_image(media.pid)
         {
-            if !track.title.trim().is_empty() {
-                hints.push((track.title.clone(), music_exe.clone()));
-            }
-            if !track.artist.trim().is_empty() {
-                hints.push((track.artist.clone(), music_exe));
+            let caption = String::from_utf16_lossy(&desktop::window_title(window));
+            let track = self
+                .music_track
+                .as_ref()
+                .map(|track| (track.title.as_str(), track.artist.as_str()));
+            visible.add_player_labels(&executable, &caption, track);
+            if let Some((title, artist)) = track {
+                for label in [title, artist] {
+                    if !label.trim().is_empty() {
+                        hints.push((label.to_owned(), executable.clone()));
+                    }
+                }
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -3010,7 +3179,7 @@ impl Dock {
         }
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
         let left_x = self.position.origin.x
-            + ((self.strip_left() + offset + 5.) * self.scale).round() as i32;
+            + ((self.strip_left() + offset + TRAY_BUTTON_LEFT) * self.scale).round() as i32;
         let anchor = POINT {
             x: left_x,
             y: self.dock_anchor().y,
@@ -3023,6 +3192,7 @@ impl Dock {
             self.light,
             self.settings.appearance.status_tint(self.light),
             &hints,
+            &visible,
         )?;
         self.tray_popup = Some(panel);
         Ok(())
@@ -3036,8 +3206,7 @@ impl Dock {
         self.dismiss_quick();
         self.dismiss_tray();
         self.dismiss_menu();
-        self.preview.begin_hide();
-        self.preview_slot = None;
+        self.dismiss_preview();
         let open = self
             .status_popup
             .as_ref()
@@ -3059,10 +3228,14 @@ impl Dock {
     }
 
     fn click_music(&mut self, point: POINT, media: &Media) {
-        let Some(window) = media.window else {
+        let Some(Control::Music(command)) = self.control_at(point) else {
             return;
         };
-        let Some(Control::Music(command)) = self.control_at(point) else {
+        self.command_music(command, media);
+    }
+
+    fn command_music(&mut self, command: MusicCommand, media: &Media) {
+        let Some(window) = media.window else {
             return;
         };
         let playing = self.music_playing();
@@ -3248,7 +3421,7 @@ impl Dock {
         let section = drag.section;
         if just_started {
             self.preview.hide();
-            self.preview_slot = None;
+            self.dismiss_preview();
             self.hovered = None;
             self.hover.fill(Hover::default());
             self.layout.arrange(&self.hover, &mut self.slots);
@@ -3367,6 +3540,7 @@ impl Dock {
         if !self.enabled {
             return Ok(());
         }
+        self.refresh_media_preview(media);
         let origin = self.animated_origin();
         let p = |number| (number * self.scale) as f32;
         let left = self.position.left;
@@ -3654,7 +3828,7 @@ impl Dock {
             }
         }
         canvas.show(self.surface.0, origin, None)?;
-        self.paint_caption(origin)
+        self.paint_caption(origin, media)
     }
 
     fn hide_caption(&mut self) {
@@ -3672,7 +3846,7 @@ impl Dock {
             || self.quick.is_some()
             || self.status_popup.is_some()
             || self.tray_popup.is_some()
-            || self.preview.is_open()
+            || self.preview_open()
     }
 
     fn poll_native_popup(&mut self, now: Instant) {
@@ -3711,13 +3885,16 @@ impl Dock {
         self.native_popup_visible = native;
     }
 
-    fn paint_caption(&mut self, origin: POINT) -> Result<()> {
+    fn paint_caption(&mut self, origin: POINT, media: &Media) -> Result<()> {
         let popup_open = self.popup_open();
-        let slot = self.hovered.filter(|_| {
+        let slot = self.hovered.filter(|(index, _)| {
             self.context_press.is_none()
                 && self.entrance.is_none()
                 && self.caption_resume.is_none()
                 && !popup_open
+                && (*index == 0
+                    || self.preview_suppressed_slot == Some(*index)
+                    || !self.can_preview(*index, media))
         });
         let Some((index, _)) = slot else {
             if let Some(caption) = &mut self.caption {
@@ -3822,18 +3999,23 @@ impl Dock {
                 Control::Music(MusicCommand::Previous) => (142., 166., 15.),
                 Control::Music(MusicCommand::Toggle) => (166., 194., 15.),
                 Control::Music(MusicCommand::Next) => (194., 218., 15.),
-                Control::Tray => (offset + 5., offset + 29., 15.),
-                Control::Input => (status + 2., status + 34., 15.),
+                Control::Tray => (
+                    offset + TRAY_BUTTON_LEFT,
+                    offset + TRAY_BUTTON_LEFT + STATUS_BUTTON_SIZE,
+                    STATUS_BUTTON_SIZE / 2.,
+                ),
+                Control::Input => (
+                    status + INPUT_BUTTON_LEFT,
+                    status + INPUT_BUTTON_RIGHT,
+                    STATUS_BUTTON_SIZE / 2.,
+                ),
                 Control::Quick => (status + 38., status + 93., 15.),
                 Control::Notices => (status + 97., status + 127., 15.),
                 Control::Calendar => {
                     let start = status + if bell { 134. } else { 100. };
                     (start, start + 76., 18.)
                 }
-                Control::ShowDesktop => {
-                    let start = status + if bell { 134. } else { 100. } + 84.;
-                    (start, start + 16., 16.)
-                }
+                Control::ShowDesktop => continue,
             };
             canvas.tile(
                 [
@@ -3962,22 +4144,29 @@ impl Dock {
             x += MUSIC_WIDTH;
         }
         divide(x)?;
-        let cx = p(x + 17.);
+        let cx = p(x + TRAY_BUTTON_LEFT + STATUS_BUTTON_SIZE / 2.);
         let cy = p(center_y);
-        canvas.line([cx - p(4.), cy + p(2.)], [cx, cy - p(2.)], p(1.4), ink);
-        canvas.line([cx, cy - p(2.)], [cx + p(4.), cy + p(2.)], p(1.4), ink);
-        x += TRAY_WIDTH + 8.;
+        canvas.line([cx - p(5.), cy + p(2.5)], [cx, cy - p(2.5)], p(1.4), ink);
+        canvas.line([cx, cy - p(2.5)], [cx + p(5.), cy + p(2.5)], p(1.4), ink);
+        x += TRAY_WIDTH;
+        let input_left = x + INPUT_BUTTON_LEFT;
+        let input_right = x + INPUT_BUTTON_RIGHT;
         if self.status.input.is_empty() {
-            glyph(&visuals.input, x + 15., 14.75, 0.);
+            glyph(&visuals.input, (input_left + input_right) / 2., 14.75, 0.);
         } else {
             canvas.formatted_text(
                 &utf16(self.status.input),
-                [p(x + 8.3), p(center_y - 10.), p(x + 26.), p(center_y + 10.)],
+                [
+                    p(input_left),
+                    p(center_y - 10.),
+                    p(input_right),
+                    p(center_y + 10.),
+                ],
                 ink,
                 &visuals.input_font,
             );
         }
-        x += 30.;
+        x += 38.;
         glyph(
             match self.status.network {
                 Network::Offline => &visuals.offline,
@@ -4028,7 +4217,6 @@ impl Dock {
         );
         // Far-right "Show Desktop" sliver hairline (Win+D): ultra-thin 1px feathered line.
         let desktop_cx = x + 93.;
-        let sliver_hovered = self.control_hover == Some(Control::ShowDesktop);
         draw_feathered_divider(
             canvas,
             p(desktop_cx),
@@ -4036,7 +4224,7 @@ impl Dock {
             p(center_y + 11.),
             p(1.),
             ink_light,
-            if sliver_hovered { 165 } else { 58 },
+            58,
         )?;
         Ok(())
     }
@@ -5005,6 +5193,7 @@ pub fn run(options: &Options) -> Result<String> {
             }
             if options.duration.is_none() && dock.entrance.is_none() && !dragging {
                 if dock.context_press.is_none()
+                    && dock.auto_hide_offset < 2. * dock.scale
                     && dock.menu.is_none()
                     && dock.quick.is_none()
                     && dock.status_popup.is_none()
@@ -5012,7 +5201,7 @@ pub fn run(options: &Options) -> Result<String> {
                     && dock.native_popup_pending.is_none()
                     && !dock.native_popup_visible
                 {
-                    dirty |= dock.hover(now, elapsed);
+                    dirty |= dock.hover(now, elapsed, &media);
                 } else if dock.menu.is_some()
                     || dock.quick.is_some()
                     || dock.status_popup.is_some()
@@ -5024,7 +5213,9 @@ pub fn run(options: &Options) -> Result<String> {
             }
             dirty |= dock.poll_popups(now, options.duration.is_some())?;
             if dock.popup_open() {
-                dock.hide_caption();
+                if dock.caption.as_ref().is_some_and(|caption| caption.origin.is_some()) {
+                    dock.hide_caption();
+                }
             } else if dock.caption_resume.is_some_and(|until| now >= until) {
                 dock.caption_resume = None;
                 dirty = true;
@@ -5298,12 +5489,6 @@ pub fn run(options: &Options) -> Result<String> {
                                     crate::tray_overflow::context_icon(&name)
                                 });
                             }
-                            crate::tray_overflow::Action::OpenNative => {
-                                dock.launches.submit(
-                                    "tray:native".into(),
-                                    crate::tray_overflow::open_native_overflow,
-                                );
-                            }
                         }
                         dock.paint(&media)?;
                     }
@@ -5327,6 +5512,20 @@ pub fn run(options: &Options) -> Result<String> {
                 panel.scroll(((message.wParam.0 >> 16) as i16 / 120) as i32)?;
             } else if message.message == WM_CAPTURECHANGED {
                 panel.cancel_drag()?;
+            }
+        } else if let Some((pid, panel)) = dock
+            .media_preview
+            .as_mut()
+            .filter(|(_, panel)| panel.hwnd() == message.hwnd)
+        {
+            if let Some(command) = panel.message(&message, mouse_point(&message))?
+                && *pid == media.pid
+            {
+                dock.command_music(command, &media);
+                dock.paint(&media)?;
+            }
+            if message.message == WM_PAINT {
+                continue;
             }
         } else if message.hwnd == dock.preview.window.0 && message.message == WM_PAINT {
             dock.preview.redraw();
@@ -5417,7 +5616,7 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
             } else {
                 let point = mouse_point(&message);
-                let handled = message.hwnd == dock.surface.0 && dock.status_click(point)?;
+                let handled = message.hwnd == dock.surface.0 && dock.status_click(point, &media)?;
                 if !handled {
                     dock.dismiss_menu();
                     dock.dismiss_quick();
@@ -5432,7 +5631,8 @@ pub fn run(options: &Options) -> Result<String> {
                 let _ = unsafe { ReleaseCapture() };
                 dock.paint(&media)?;
             }
-            dock.preview.begin_hide();
+            dock.dismiss_preview();
+            dock.preview_suppressed_slot = dock.hovered.map(|(index, _)| index);
             dock.dismiss_menu();
             dock.dismiss_quick();
             dock.dismiss_status();

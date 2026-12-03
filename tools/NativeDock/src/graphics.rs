@@ -45,6 +45,11 @@ pub enum IconPlate {
     Dark,
 }
 
+pub struct CroppedIcon {
+    pub bitmap: ID2D1Bitmap,
+    pub ink_area: f32,
+}
+
 pub struct Glass {
     _target: DesktopWindowTarget,
     root: ContainerVisual,
@@ -164,6 +169,86 @@ impl Glass {
 
     pub fn set_opacity(&self, opacity: f32) -> Result<()> {
         self.root.SetOpacity(opacity.clamp(0., 1.))
+    }
+}
+
+fn icon_converter(icon: HICON) -> Result<(IWICImagingFactory, IWICFormatConverter)> {
+    if icon.is_invalid() {
+        return Err(E_INVALIDARG.into());
+    }
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let image = factory.CreateBitmapFromHICON(icon)?;
+        let converter = factory.CreateFormatConverter()?;
+        converter.Initialize(
+            &image,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.,
+            WICBitmapPaletteTypeCustom,
+        )?;
+        Ok((factory, converter))
+    }
+}
+
+fn icon_ink(pixels: &[u8], width: u32, height: u32) -> Option<(WICRect, f32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+    let mut opacity = 0u64;
+    for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+        let alpha = pixel[3];
+        if alpha >= 24 {
+            let x = (index % width as usize) as u32;
+            let y = (index / width as usize) as u32;
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+            opacity += u64::from(alpha);
+        }
+    }
+    if opacity == 0 {
+        return None;
+    }
+
+    // Keep a source pixel around the artwork for its antialiased edges.
+    let left = left.saturating_sub(1);
+    let top = top.saturating_sub(1);
+    let right = (right + 1).min(width);
+    let bottom = (bottom + 1).min(height);
+    Some((
+        WICRect {
+            X: left as i32,
+            Y: top as i32,
+            Width: (right - left) as i32,
+            Height: (bottom - top) as i32,
+        },
+        opacity as f32 / 255.,
+    ))
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::icon_ink;
+
+    #[test]
+    fn icon_bounds_trim_invisible_margins_and_keep_antialiasing_room() {
+        let mut pixels = [0; 8 * 8 * 4];
+        pixels[3] = 8;
+        assert!(icon_ink(&pixels, 8, 8).is_none());
+
+        for y in 2..5 {
+            for x in 3..6 {
+                pixels[(y * 8 + x) * 4 + 3] = 255;
+            }
+        }
+        let (bounds, area) = icon_ink(&pixels, 8, 8).unwrap();
+        assert_eq!((bounds.X, bounds.Y, bounds.Width, bounds.Height), (2, 1, 5, 5));
+        assert_eq!(area, 9.);
     }
 }
 
@@ -675,27 +760,27 @@ impl Drawing {
         }
     }
 
-    pub fn bitmap_from_icon(&self, icon: HICON) -> Result<ID2D1Bitmap> {
-        self.bitmap_from_icon_classified(icon).map(|(bmp, _)| bmp)
+    pub fn cropped_icon_bitmap(&self, icon: HICON) -> Result<CroppedIcon> {
+        let (factory, converter) = icon_converter(icon)?;
+        let mut width = 0;
+        let mut height = 0;
+        unsafe { converter.GetSize(&mut width, &mut height)? };
+        let stride = width.checked_mul(4).ok_or(E_INVALIDARG)?;
+        let len = stride.checked_mul(height).ok_or(E_INVALIDARG)?;
+        let mut pixels = vec![0; len as usize];
+        unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels)? };
+        let (bounds, ink_area) = icon_ink(&pixels, width, height).ok_or(E_INVALIDARG)?;
+        let bitmap = unsafe {
+            let clipper = factory.CreateBitmapClipper()?;
+            clipper.Initialize(&converter, &bounds)?;
+            self.target.CreateBitmapFromWicBitmap(&clipper, None)?
+        };
+        Ok(CroppedIcon { bitmap, ink_area })
     }
 
     pub fn bitmap_from_icon_classified(&self, icon: HICON) -> Result<(ID2D1Bitmap, IconPlate)> {
-        if icon.is_invalid() {
-            return Err(E_INVALIDARG.into());
-        }
+        let (_, converter) = icon_converter(icon)?;
         unsafe {
-            let factory: IWICImagingFactory =
-                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-            let image = factory.CreateBitmapFromHICON(icon)?;
-            let converter = factory.CreateFormatConverter()?;
-            converter.Initialize(
-                &image,
-                &GUID_WICPixelFormat32bppPBGRA,
-                WICBitmapDitherTypeNone,
-                None,
-                0.,
-                WICBitmapPaletteTypeCustom,
-            )?;
             let bmp = self.target.CreateBitmapFromWicBitmap(&converter, None)?;
             let mut w = 0u32;
             let mut h = 0u32;

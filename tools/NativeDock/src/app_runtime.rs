@@ -29,6 +29,7 @@ const WINDOW: PCWSTR = w!("Pudding Rust Runtime");
 const INSTANCE: PCWSTR = w!("Local\\PuddingRust.App");
 const QUIT_EVENT: PCWSTR = w!("Local\\PuddingRust.Quit");
 pub const TRAY: u32 = WM_APP + 201;
+pub(crate) const TRAY_TOOLTIP: &str = "Pudding · 桌面美化";
 const STARTUP_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const STARTUP_VALUE: PCWSTR = w!("PuddingDock");
 
@@ -277,7 +278,7 @@ impl Tray {
         for (cell, code) in data
             .szTip
             .iter_mut()
-            .zip("Pudding · 桌面美化".encode_utf16())
+            .zip(TRAY_TOOLTIP.encode_utf16())
         {
             *cell = code;
         }

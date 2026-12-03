@@ -243,7 +243,7 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
     }
 }
 
-fn is_netease(image: &str) -> bool {
+pub(crate) fn is_netease(image: &str) -> bool {
     Path::new(image)
         .file_name()
         .and_then(|leaf| leaf.to_str())

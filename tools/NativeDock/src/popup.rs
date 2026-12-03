@@ -252,6 +252,20 @@ impl Popup {
         matches!(self.motion, MotionPhase::Closed)
     }
 
+    pub fn hide_for_reopen(&mut self) {
+        if self.embedded {
+            return;
+        }
+        unsafe {
+            let _ = ShowWindow(self.foreground.0, SW_HIDE);
+            if let Some(background) = &self.background {
+                let _ = ShowWindow(background.0, SW_HIDE);
+            }
+        }
+        self.motion = MotionPhase::Unshown;
+        self.shown = false;
+    }
+
     pub fn tick(&mut self, now: Instant) -> Result<bool> {
         if self.embedded {
             return Ok(false);

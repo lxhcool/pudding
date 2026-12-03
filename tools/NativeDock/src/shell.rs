@@ -263,6 +263,7 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
         unsafe { GetClassNameW(hwnd, &mut class) };
         let class = string(&class);
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        // WeChat's tray callback has a caption and a large rectangle, but is never a user window.
         if matches!(
             class.as_str(),
             "Progman"
@@ -271,7 +272,8 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
                 | "Shell_SecondaryTrayWnd"
                 | "Dwm"
                 | "Windows.UI.Core.CoreWindow"
-        ) || style & WS_EX_TOOLWINDOW.0 != 0
+        ) || class.ends_with("WxTrayIconMessageWindowClass")
+            || style & WS_EX_TOOLWINDOW.0 != 0
             || (style & WS_EX_NOACTIVATE.0 != 0 && style & WS_EX_APPWINDOW.0 == 0)
             || (style & WS_EX_APPWINDOW.0 == 0 && unsafe { GetWindow(hwnd, GW_OWNER).is_ok() })
         {
@@ -454,6 +456,13 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         .cloned()
         .map(Tile::new)
         .collect();
+    let executable_pins: HashMap<_, _> = pins
+        .iter()
+        .filter_map(|app| {
+            let launch = pin_launch_image(app)?;
+            Some((app.id.as_str(), executable_images([launch])))
+        })
+        .collect();
     let processes = background_processes(pins, wallpaper_enabled);
     if let Some(wallpaper) = processes.wallpaper.as_ref().filter(|image| {
         !pins
@@ -493,6 +502,23 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         {
             tile.windows.push(win);
             continue;
+        }
+        if let Some(image) = win.image.as_deref().filter(|_| !executable_pins.is_empty()) {
+            let image = image.to_lowercase();
+            let mut matches = background
+                .iter_mut()
+                .chain(tiles[..running_start].iter_mut())
+                .filter(|tile| {
+                    executable_pins
+                        .get(tile.app.id.as_str())
+                        .is_some_and(|images| images.contains(&image))
+                });
+            if let Some(tile) = matches.next()
+                && matches.next().is_none()
+            {
+                tile.windows.push(win);
+                continue;
+            }
         }
         let id = win
             .app_id
@@ -609,12 +635,56 @@ fn same_package(app: &App, window: &OpenWindow) -> bool {
     })
 }
 
+fn executable_launch_path(item: &str) -> &str {
+    item.strip_prefix("shell:AppsFolder\\")
+        .filter(|id| Path::new(id).is_absolute())
+        .unwrap_or(item)
+}
+
+fn absolute_executable(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn executable_images<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<String> {
+    paths
+        .into_iter()
+        .filter(|path| absolute_executable(path))
+        .flat_map(|path| {
+            [
+                path.to_lowercase(),
+                process_launch::physical_path(path).to_lowercase(),
+            ]
+        })
+        .collect()
+}
+
+fn pin_launch_image(app: &App) -> Option<&str> {
+    if app
+        .image_path
+        .as_deref()
+        .is_some_and(|path| !path.trim().is_empty())
+    {
+        return None;
+    }
+    let launch = executable_launch_path(app.launch_item.trim());
+    if absolute_executable(launch) {
+        return Some(launch);
+    }
+    // An older pin can store the full path as its ID and a bare executable as its launch item.
+    // A shortcut, shell folder, or URL may have an identity independent of its executable.
+    (absolute_executable(&app.id)
+        && file_name(&app.id).is_some_and(|name| name.eq_ignore_ascii_case(launch)))
+    .then_some(app.id.as_str())
+}
+
 pub fn app_is_running(app: &App) -> bool {
     let item = app.launch_item.trim();
     let apps_folder = item.strip_prefix("shell:AppsFolder\\");
-    let path = apps_folder
-        .filter(|id| Path::new(id).is_absolute())
-        .unwrap_or(item);
+    let path = executable_launch_path(item);
     let shortcut = process_launch::Target::shortcut(path);
     let registered_image = apps_folder
         .filter(|id| app.image_path.is_none() && !Path::new(id).is_absolute() && !id.contains('!'))
@@ -629,29 +699,17 @@ pub fn app_is_running(app: &App) -> bool {
             .ok()?;
             shell_item_string(&registered, &LINK_TARGET)
         });
-    let images: HashSet<_> = [
-        Some(path),
-        Some(app.id.as_str()),
-        app.image_path.as_deref(),
-        registered_image.as_deref(),
-        shortcut.as_ref().map(process_launch::Target::image),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|path| {
-        let path = Path::new(path);
-        path.is_absolute()
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    })
-    .flat_map(|path| {
+    let images = executable_images(
         [
-            path.to_lowercase(),
-            process_launch::physical_path(path).to_lowercase(),
+            Some(path),
+            Some(app.id.as_str()),
+            app.image_path.as_deref(),
+            registered_image.as_deref(),
+            shortcut.as_ref().map(process_launch::Target::image),
         ]
-    })
-    .collect();
+        .into_iter()
+        .flatten(),
+    );
     let app_ids: Vec<_> = std::iter::once(app.id.as_str())
         .chain(apps_folder.filter(|id| !Path::new(id).is_absolute()))
         .collect();
@@ -1212,6 +1270,35 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
 mod launch_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pin_without_image_path_uses_only_its_exact_executable() {
+        let path = r"C:\Pudding Fixtures\Preview QA.exe";
+        for pin in [
+            App::new("fixture", "Preview QA", path),
+            App::new(
+                "fixture",
+                "Preview QA",
+                &format!(r"shell:AppsFolder\{path}"),
+            ),
+            App::new(path, "Preview QA", "Preview QA.exe"),
+        ] {
+            let images = executable_images(pin_launch_image(&pin));
+            assert!(images.contains(r"c:\pudding fixtures\preview qa.exe"));
+            assert!(!images.contains(r"d:\other app\preview qa.exe"));
+            assert!(!images.contains("preview qa.exe"));
+        }
+        for launch in [
+            r"C:\Pudding Fixtures\Profile.lnk",
+            r"C:\Pudding Fixtures\Website.url",
+            "https://example.com/preview",
+            "shell:RecycleBinFolder",
+            r"shell:AppsFolder\Example.App_0000000000000!App",
+        ] {
+            let pin = App::new(path, "Preview QA", launch);
+            assert!(pin_launch_image(&pin).is_none());
+        }
+    }
 
     #[test]
     fn a_waiting_launch_does_not_delay_an_unrelated_launch() {

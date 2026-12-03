@@ -10,7 +10,10 @@ use windows::{
             COLORREF, CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
         },
         Graphics::{
-            DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, IDWriteTextFormat},
+            DirectWrite::{
+                DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
+                IDWriteTextFormat,
+            },
             Dwm::*,
             Gdi::{
                 BLACK_BRUSH, BeginPaint, EndPaint, GetStockObject, HBRUSH, InvalidateRect,
@@ -370,11 +373,25 @@ pub fn activate(window: HWND) {
     }
 }
 
-struct Thumbnail(isize);
+struct Thumbnail {
+    handle: isize,
+    source: HWND,
+    owner: u32,
+}
+
+impl Thumbnail {
+    fn hide(&self) -> bool {
+        let properties = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_VISIBLE,
+            ..Default::default()
+        };
+        unsafe { DwmUpdateThumbnailProperties(self.handle, &properties) }.is_ok()
+    }
+}
 
 impl Drop for Thumbnail {
     fn drop(&mut self) {
-        let _ = unsafe { DwmUnregisterThumbnail(self.0) };
+        let _ = unsafe { DwmUnregisterThumbnail(self.handle) };
     }
 }
 
@@ -382,6 +399,82 @@ const PREVIEW_CARD_WIDTH: f64 = 170.;
 const PREVIEW_CARD_HEIGHT: f64 = 127.;
 const PREVIEW_PADDING: f64 = 8.;
 const PREVIEW_GAP: f64 = 6.;
+const PREVIEW_HEADER_HEIGHT: f64 = 28.;
+const PREVIEW_HEADER_ICON: f64 = 14.;
+const PREVIEW_CLOSE_SIZE: f64 = 22.;
+const PREVIEW_WELL_TOP: f64 = 30.;
+const PREVIEW_WELL_INSET: f64 = 6.;
+const PREVIEW_THUMBNAIL_INSET: f64 = 2.;
+const PREVIEW_THUMBNAIL_CACHE_SIZE: usize = 10;
+
+fn preview_close_bounds(right: f64) -> [f64; 4] {
+    let top = PREVIEW_PADDING + (PREVIEW_HEADER_HEIGHT - PREVIEW_CLOSE_SIZE) / 2.;
+    [
+        right - 5. - PREVIEW_CLOSE_SIZE,
+        top,
+        right - 5.,
+        top + PREVIEW_CLOSE_SIZE,
+    ]
+}
+
+fn fitted_thumbnail_rect(area: RECT, source_width: i32, source_height: i32) -> Option<RECT> {
+    let area_width = area.right - area.left;
+    let area_height = area.bottom - area.top;
+    if area_width <= 0 || area_height <= 0 || source_width <= 0 || source_height <= 0 {
+        return None;
+    }
+    let scale = (f64::from(area_width) / f64::from(source_width))
+        .min(f64::from(area_height) / f64::from(source_height));
+    let width = (f64::from(source_width) * scale).round().max(1.) as i32;
+    let height = (f64::from(source_height) * scale).round().max(1.) as i32;
+    let left = area.left + (area_width - width) / 2;
+    let top = area.top + (area_height - height) / 2;
+    Some(RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::fitted_thumbnail_rect;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn live_thumbnail_fits_the_well_without_stretching() {
+        let well = RECT {
+            left: 10,
+            top: 20,
+            right: 170,
+            bottom: 110,
+        };
+        let wide = fitted_thumbnail_rect(well, 800, 200).unwrap();
+        assert_eq!(
+            (wide.left, wide.top, wide.right, wide.bottom),
+            (10, 45, 170, 85)
+        );
+        let tall = fitted_thumbnail_rect(well, 200, 600).unwrap();
+        assert_eq!(
+            (tall.left, tall.top, tall.right, tall.bottom),
+            (75, 20, 105, 110)
+        );
+        assert!(fitted_thumbnail_rect(well, 0, 200).is_none());
+    }
+}
+
+fn preview_icon(source: HWND) -> Option<Icon> {
+    unsafe {
+        let class_icon = HICON(GetClassLongPtrW(source, GCLP_HICON) as *mut _);
+        let icon = if class_icon.is_invalid() {
+            LoadIconW(None, IDI_APPLICATION).ok()?
+        } else {
+            class_icon
+        };
+        CopyIcon(icon).ok().map(Icon)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum PreviewHit {
@@ -399,24 +492,33 @@ pub enum PreviewClick {
 struct PreviewCard {
     source: HWND,
     title: Vec<u16>,
-    _thumbnail: Option<Thumbnail>,
-    fallback: Option<Icon>,
+    thumbnail: Option<Thumbnail>,
+    fallback_label: &'static str,
+    icon: Option<Icon>,
 }
 
 struct PreviewFrame {
     origin: POINT,
+    shown_origin: POINT,
     size: (i32, i32),
     dpi: f64,
     card_width: f64,
     canvas: Drawing,
-    font: IDWriteTextFormat,
+    title_font: IDWriteTextFormat,
+    footer_font: IDWriteTextFormat,
 }
 
 #[derive(Clone, Copy)]
 enum PreviewMotion {
-    Opening { started: Instant },
+    Opening {
+        started: Instant,
+    },
     Open,
-    Closing { started: Instant, from_offset: f32, from_alpha: f32 },
+    Closing {
+        started: Instant,
+        from_offset: f32,
+        from_alpha: f32,
+    },
 }
 
 pub struct Preview {
@@ -424,6 +526,10 @@ pub struct Preview {
     sources: Vec<HWND>,
     cards: Vec<PreviewCard>,
     frame: Option<PreviewFrame>,
+    spare_frame: Option<PreviewFrame>,
+    thumbnails: Vec<Thumbnail>,
+    app_icon: Option<Icon>,
+    app_title: Vec<u16>,
     view: Option<(POINT, RECT, f64)>,
     hovered: Option<PreviewHit>,
     pressed: Option<PreviewHit>,
@@ -443,6 +549,10 @@ impl Preview {
             sources: Vec::new(),
             cards: Vec::with_capacity(5),
             frame: None,
+            spare_frame: None,
+            thumbnails: Vec::with_capacity(PREVIEW_THUMBNAIL_CACHE_SIZE),
+            app_icon: None,
+            app_title: Vec::new(),
             view: None,
             hovered: None,
             pressed: None,
@@ -503,7 +613,7 @@ impl Preview {
             x: base_origin.x,
             y: base_origin.y + shift,
         };
-        let _ = unsafe {
+        if unsafe {
             SetWindowPos(
                 self.window.0,
                 None,
@@ -513,9 +623,16 @@ impl Preview {
                 size.1,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             )
-        };
-        let opacity = (alpha * 255.).round().clamp(0., 255.) as u8;
-        self.set_thumbnail_opacity(opacity);
+        }
+        .is_ok()
+            && let Some(frame) = &mut self.frame
+        {
+            frame.shown_origin = origin;
+        }
+        if matches!(self.motion, PreviewMotion::Closing { .. }) {
+            let opacity = (alpha * 255.).round().clamp(0., 255.) as u8;
+            self.set_thumbnail_opacity(opacity);
+        }
         !matches!(self.motion, PreviewMotion::Open)
     }
 
@@ -525,7 +642,7 @@ impl Preview {
                 let t = (now.saturating_duration_since(started).as_secs_f32()
                     / OPEN_DURATION.as_secs_f32())
                 .clamp(0., 1.);
-                (10. * (1. - ease_out_cubic(t)), ease_out_cubic((t / 0.72).min(1.)))
+                (10. * (1. - ease_out_cubic(t)), 1.)
             }
             PreviewMotion::Open => (0., 1.),
             PreviewMotion::Closing {
@@ -537,7 +654,10 @@ impl Preview {
                     / CLOSE_DURATION.as_secs_f32())
                 .clamp(0., 1.);
                 let eased = ease_out_quad(t);
-                (from_offset + (8. - from_offset) * eased, from_alpha * (1. - eased))
+                (
+                    from_offset + (8. - from_offset) * eased,
+                    from_alpha * (1. - eased),
+                )
             }
         }
     }
@@ -549,8 +669,8 @@ impl Preview {
             ..Default::default()
         };
         for card in &self.cards {
-            if let Some(thumb) = &card._thumbnail {
-                let _ = unsafe { DwmUpdateThumbnailProperties(thumb.0, &properties) };
+            if let Some(thumb) = &card.thumbnail {
+                let _ = unsafe { DwmUpdateThumbnailProperties(thumb.handle, &properties) };
             }
         }
     }
@@ -570,17 +690,39 @@ impl Preview {
     }
 
     pub fn show_in(&mut self, sources: &[HWND], anchor: POINT, work: RECT, dpi: f64) -> usize {
+        self.show_app_in(sources, anchor, work, dpi, None, "")
+    }
+
+    pub fn show_app_in(
+        &mut self,
+        sources: &[HWND],
+        anchor: POINT,
+        work: RECT,
+        dpi: f64,
+        app_icon: Option<HICON>,
+        app_title: &str,
+    ) -> usize {
         self.hide();
-        if sources.is_empty() {
+        self.sources.extend(
+            sources
+                .iter()
+                .copied()
+                .filter(|&source| unsafe { IsWindow(Some(source)).as_bool() }),
+        );
+        if self.sources.is_empty() {
             return 0;
         }
+        self.app_icon = app_icon
+            .and_then(|icon| unsafe { CopyIcon(icon) }.ok())
+            .map(Icon);
+        self.app_title.extend(app_title.trim().encode_utf16());
         let available = f64::from(work.right - work.left) / dpi - 32.;
         self.page_size =
             (((available + PREVIEW_GAP) / (PREVIEW_CARD_WIDTH + PREVIEW_GAP)) as usize).clamp(1, 5);
         self.view = Some((anchor, work, dpi));
-        self.sources.extend_from_slice(sources);
         if self.render_page().is_err() {
             self.hide();
+            self.spare_frame = None;
         }
         self.cards.len()
     }
@@ -589,11 +731,24 @@ impl Preview {
         self.sources.len().div_ceil(self.page_size)
     }
 
+    fn recycle_thumbnails(&mut self) {
+        for card in self.cards.drain(..) {
+            if let Some(thumbnail) = card.thumbnail
+                && thumbnail.hide()
+            {
+                if self.thumbnails.len() >= PREVIEW_THUMBNAIL_CACHE_SIZE {
+                    self.thumbnails.remove(0);
+                }
+                self.thumbnails.push(thumbnail);
+            }
+        }
+    }
+
     fn render_page(&mut self) -> Result<()> {
         let Some((anchor, work, monitor_dpi)) = self.view else {
             return Ok(());
         };
-        self.cards.clear();
+        self.recycle_thumbnails();
         self.hovered = None;
         self.pressed = None;
         let columns = self.sources.len().min(self.page_size);
@@ -622,91 +777,162 @@ impl Preview {
             ),
             y: (anchor.y - height - px(POPUP_GAP)).max(work.top + edge),
         };
-        self.frame = Some(PreviewFrame {
-            origin,
-            size: (width, height),
-            dpi,
-            card_width,
-            canvas: Drawing::opaque(width, height)?,
-            font: crate::popup::font(12., dpi as f32, DWRITE_FONT_WEIGHT_NORMAL)?,
-        });
-        for (index, &source) in self
-            .sources
-            .iter()
-            .skip(self.page * self.page_size)
-            .take(self.page_size)
-            .enumerate()
+        let start_origin = POINT {
+            x: origin.x,
+            y: origin.y + px(10.),
+        };
+        let previous_frame = self.frame.take().or_else(|| self.spare_frame.take());
+        let mut frame = if let Some(frame) =
+            previous_frame.filter(|frame| frame.size == (width, height) && frame.dpi == dpi)
         {
+            frame
+        } else {
+            let title_font = crate::popup::font(11.5, dpi as f32, DWRITE_FONT_WEIGHT_MEDIUM)?;
+            let footer_font = crate::popup::font(11.5, dpi as f32, DWRITE_FONT_WEIGHT_NORMAL)?;
+            unsafe { footer_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+            PreviewFrame {
+                origin,
+                shown_origin: start_origin,
+                size: (width, height),
+                dpi,
+                card_width,
+                canvas: Drawing::opaque(width, height)?,
+                title_font,
+                footer_font,
+            }
+        };
+        frame.origin = origin;
+        frame.shown_origin = start_origin;
+        frame.card_width = card_width;
+        self.frame = Some(frame);
+        let first = self.page * self.page_size;
+        for (index, source_index) in
+            (first..self.sources.len().min(first + self.page_size)).enumerate()
+        {
+            let source = self.sources[source_index];
             let left = PREVIEW_PADDING + index as f64 * (card_width + PREVIEW_GAP);
             let mut title = window_title(source);
-            if title.is_empty() {
-                title = "应用窗口".encode_utf16().collect();
+            if title
+                .last()
+                .is_some_and(|unit| (0xD800..=0xDBFF).contains(unit))
+            {
+                title.pop();
             }
-            let thumbnail = if unsafe { IsIconic(source).as_bool() } {
+            for unit in &mut title {
+                if matches!(*unit, 0x0009 | 0x000A | 0x000D | 0x2028 | 0x2029) {
+                    *unit = u16::from(b' ');
+                }
+            }
+            if title.is_empty() {
+                title = if self.app_title.is_empty() {
+                    "应用窗口".encode_utf16().collect()
+                } else {
+                    self.app_title.clone()
+                };
+            }
+            let inset = PREVIEW_WELL_INSET + PREVIEW_THUMBNAIL_INSET;
+            let thumbnail_top = PREVIEW_WELL_TOP + PREVIEW_THUMBNAIL_INSET;
+            let mut affinity = 0;
+            let protected =
+                unsafe { GetWindowDisplayAffinity(source, &mut affinity) }.is_ok() && affinity != 0;
+            let thumbnail = if protected {
                 None
             } else {
                 self.thumbnail(
                     source,
-                    px(left + 5.),
-                    px(PREVIEW_PADDING + 5.),
-                    px(card_width - 10.),
-                    px(94.),
+                    px(left + inset),
+                    px(PREVIEW_PADDING + thumbnail_top),
+                    px(card_width - 2. * inset),
+                    px(PREVIEW_CARD_HEIGHT - inset - thumbnail_top),
                 )
             };
-            let fallback = thumbnail.is_none().then(|| Icon(window_icon(source)));
+            let fallback_label = if protected {
+                "此窗口不允许预览"
+            } else if unsafe { IsIconic(source).as_bool() } {
+                "最小化窗口暂无预览"
+            } else {
+                "暂时无法显示窗口预览"
+            };
             self.cards.push(PreviewCard {
                 source,
                 title,
-                _thumbnail: thumbnail,
-                fallback,
+                thumbnail,
+                fallback_label,
+                icon: self
+                    .app_icon
+                    .is_none()
+                    .then(|| preview_icon(source))
+                    .flatten(),
             });
         }
         self.paint()?;
         self.motion = PreviewMotion::Opening {
             started: Instant::now(),
         };
-        let start_origin = POINT {
-            x: origin.x,
-            y: origin.y + px(10.),
-        };
-        self.set_thumbnail_opacity(0);
         self.window.place(start_origin, width, height, HWND_TOPMOST)
     }
 
     fn thumbnail(
-        &self,
+        &mut self,
         source: HWND,
         left: i32,
         top: i32,
         area_width: i32,
         area_height: i32,
     ) -> Option<Thumbnail> {
-        let handle = unsafe { DwmRegisterThumbnail(self.window.0, source) }.ok()?;
-        let thumbnail = Thumbnail(handle);
-        let size = unsafe { DwmQueryThumbnailSourceSize(handle) }.ok()?;
-        if size.cx <= 0 || size.cy <= 0 {
+        if area_width <= 0 || area_height <= 0 {
             return None;
         }
-        let scale = (f64::from(area_width) / f64::from(size.cx))
-            .min(f64::from(area_height) / f64::from(size.cy));
-        let width = (f64::from(size.cx) * scale).round().max(1.) as i32;
-        let height = (f64::from(size.cy) * scale).round().max(1.) as i32;
-        let x = left + (area_width - width) / 2;
-        let y = top + (area_height - height) / 2;
+        let mut owner = 0;
+        if unsafe { GetWindowThreadProcessId(source, Some(&mut owner)) } == 0 {
+            return None;
+        }
+        if let Some(index) = self
+            .thumbnails
+            .iter()
+            .position(|thumbnail| thumbnail.source == source && thumbnail.owner == owner)
+        {
+            let cached = self.thumbnails.remove(index);
+            if Self::place_thumbnail(&cached, left, top, area_width, area_height) {
+                return Some(cached);
+            }
+        }
+        let handle = unsafe { DwmRegisterThumbnail(self.window.0, source) }.ok()?;
+        let thumbnail = Thumbnail {
+            handle,
+            source,
+            owner,
+        };
+        Self::place_thumbnail(&thumbnail, left, top, area_width, area_height).then_some(thumbnail)
+    }
+
+    fn place_thumbnail(
+        thumbnail: &Thumbnail,
+        left: i32,
+        top: i32,
+        area_width: i32,
+        area_height: i32,
+    ) -> bool {
+        let Ok(size) = (unsafe { DwmQueryThumbnailSourceSize(thumbnail.handle) }) else {
+            return false;
+        };
+        let area = RECT {
+            left,
+            top,
+            right: left + area_width,
+            bottom: top + area_height,
+        };
+        let Some(destination) = fitted_thumbnail_rect(area, size.cx, size.cy) else {
+            return false;
+        };
         let properties = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: RECT {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + height,
-            },
+            rcDestination: destination,
             opacity: 255,
             fVisible: true.into(),
             ..Default::default()
         };
-        unsafe { DwmUpdateThumbnailProperties(handle, &properties) }.ok()?;
-        Some(thumbnail)
+        unsafe { DwmUpdateThumbnailProperties(thumbnail.handle, &properties) }.is_ok()
     }
 
     fn paint(&mut self) -> Result<()> {
@@ -720,9 +946,14 @@ impl Preview {
         let top = PREVIEW_PADDING;
         let light = self.light;
         let bg = if light {
-            color(246, 248, 252, 255)
+            color(239, 245, 244, 255)
         } else {
-            color(32, 34, 38, 255)
+            color(28, 33, 36, 255)
+        };
+        let title_ink = if light {
+            [21, 34, 32, 255]
+        } else {
+            [236, 244, 241, 255]
         };
         canvas.begin(None, bg)?;
         let border_stops = if light {
@@ -750,14 +981,15 @@ impl Preview {
             let right = left + frame.card_width;
             let hover = matches!(self.hovered, Some(PreviewHit::Card(i) | PreviewHit::Close(i)) if i == index);
             let close_hover = self.hovered == Some(PreviewHit::Close(index));
-            let down = self.hovered == Some(PreviewHit::Card(index)) && self.pressed == self.hovered;
+            let down =
+                self.hovered == Some(PreviewHit::Card(index)) && self.pressed == self.hovered;
             let (fill, edge) = match (light, down, hover) {
-                (true, true, _) => ([221, 226, 236, 255], [16, 185, 129, 200]),
-                (true, false, true) => ([232, 236, 243, 255], [16, 185, 129, 180]),
-                (true, false, false) => ([255, 255, 255, 255], [0, 0, 0, 22]),
-                (false, true, _) => ([61, 72, 73, 255], [52, 211, 153, 168]),
-                (false, false, true) => ([52, 57, 64, 255], [52, 211, 153, 168]),
-                (false, false, false) => ([40, 42, 47, 255], [255, 255, 255, 22]),
+                (true, true, _) => ([221, 239, 233, 255], [24, 146, 113, 170]),
+                (true, false, true) => ([246, 252, 249, 255], [24, 146, 113, 138]),
+                (true, false, false) => ([252, 254, 253, 255], [26, 59, 47, 28]),
+                (false, true, _) => ([51, 70, 64, 255], [107, 218, 176, 170]),
+                (false, false, true) => ([43, 55, 54, 255], [107, 218, 176, 138]),
+                (false, false, false) => ([38, 44, 47, 255], [199, 225, 215, 34]),
             };
             let bounds = [p(left), p(top), p(right), p(top + PREVIEW_CARD_HEIGHT)];
             canvas.tile(bounds, p(7.), rgba_color(fill));
@@ -774,40 +1006,55 @@ impl Preview {
                 &edge,
             );
             let slot_bg = if light {
-                color(236, 239, 245, 255)
+                color(225, 234, 232, 255)
             } else {
-                color(17, 19, 22, 255)
+                color(16, 22, 24, 255)
             };
             canvas.tile(
-                [p(left + 5.), p(top + 5.), p(right - 5.), p(top + 99.)],
-                0.,
+                [
+                    p(left + PREVIEW_WELL_INSET),
+                    p(top + PREVIEW_WELL_TOP),
+                    p(right - PREVIEW_WELL_INSET),
+                    p(top + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET),
+                ],
+                p(4.),
                 slot_bg,
             );
-            let title_color = if light {
-                color(24, 26, 31, 255)
-            } else {
-                color(244, 245, 249, 255)
-            };
-            let title_right = if hover { right - 26. } else { right - 8. };
+            if card.thumbnail.is_none() {
+                let center_y =
+                    top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET) / 2.;
+                canvas.formatted_text(
+                    &card.fallback_label.encode_utf16().collect::<Vec<_>>(),
+                    [
+                        p(left + 9.),
+                        p(center_y + 12.),
+                        p(right - 9.),
+                        p(center_y + 28.),
+                    ],
+                    color(title_ink[0], title_ink[1], title_ink[2], 178),
+                    &frame.footer_font,
+                );
+            }
+            let close_bounds = preview_close_bounds(right).map(p);
             canvas.formatted_text(
                 &card.title,
-                [p(left + 8.), p(top + 103.), p(title_right), p(top + 123.)],
-                title_color,
-                &frame.font,
+                [
+                    p(left + 28.),
+                    p(top),
+                    close_bounds[0] - p(3.),
+                    p(top + PREVIEW_HEADER_HEIGHT),
+                ],
+                rgba_color(title_ink),
+                &frame.title_font,
             );
             if hover {
-                let close_bounds = [p(right - 24.), p(top + 103.), p(right - 4.), p(top + 123.)];
-                let close_bg = if close_hover {
-                    if light {
-                        color(220, 38, 38, 34)
-                    } else {
-                        color(248, 113, 113, 52)
-                    }
-                } else {
-                    color(0, 0, 0, 0)
-                };
                 if close_hover {
-                    canvas.tile(close_bounds, p(5.), close_bg);
+                    let close_bg = if light {
+                        color(220, 38, 38, 27)
+                    } else {
+                        color(248, 113, 113, 46)
+                    };
+                    canvas.tile(close_bounds, p(6.), close_bg);
                 }
                 let close_ink = if close_hover {
                     if light {
@@ -820,8 +1067,8 @@ impl Preview {
                 } else {
                     color(178, 183, 194, 230)
                 };
-                let cx = p(right - 14.);
-                let cy = p(top + 113.);
+                let cx = (close_bounds[0] + close_bounds[2]) / 2.;
+                let cy = (close_bounds[1] + close_bounds[3]) / 2.;
                 let r = p(3.5);
                 canvas.line([cx - r, cy - r], [cx + r, cy + r], p(1.4), close_ink);
                 canvas.line([cx + r, cy - r], [cx - r, cy + r], p(1.4), close_ink);
@@ -839,41 +1086,55 @@ impl Preview {
                 ),
             ] {
                 if enabled && self.hovered == Some(PreviewHit::Page(step)) {
-                    canvas.tile(
-                        [x, y, x + p(30.), y + p(22.)],
-                        p(6.),
-                        color(255, 255, 255, 24),
-                    );
+                    let feedback = if light {
+                        color(24, 146, 113, 19)
+                    } else {
+                        color(107, 218, 176, 26)
+                    };
+                    canvas.tile([x, y, x + p(30.), y + p(22.)], p(6.), feedback);
                 }
                 canvas.formatted_text(
                     &text.encode_utf16().collect::<Vec<_>>(),
-                    [x + p(12.), y, x + p(30.), y + p(22.)],
-                    color(244, 245, 247, if enabled { 255 } else { 95 }),
-                    &frame.font,
+                    [x, y, x + p(30.), y + p(22.)],
+                    color(
+                        title_ink[0],
+                        title_ink[1],
+                        title_ink[2],
+                        if enabled { 255 } else { 95 },
+                    ),
+                    &frame.footer_font,
                 );
             }
             let page = format!("{} / {pages}", self.page + 1);
             canvas.formatted_text(
                 &page.encode_utf16().collect::<Vec<_>>(),
-                [width / 2. - p(14.), y, width / 2. + p(28.), y + p(22.)],
-                color(173, 179, 190, 255),
-                &frame.font,
+                [width / 2. - p(30.), y, width / 2. + p(30.), y + p(22.)],
+                color(title_ink[0], title_ink[1], title_ink[2], 178),
+                &frame.footer_font,
             );
         }
         canvas.finish()?;
         for (index, card) in self.cards.iter().enumerate() {
-            if let Some(icon) = &card.fallback {
-                if !icon.0.is_invalid() {
-                    let center = PREVIEW_PADDING
-                        + index as f64 * (frame.card_width + PREVIEW_GAP)
-                        + frame.card_width / 2.;
-                    canvas.icon(
-                        icon.0,
-                        p(center - 14.).round() as i32,
-                        p(top + 38.).round() as i32,
-                        p(28.).round() as i32,
-                    );
-                }
+            let Some(icon) = self.app_icon.as_ref().or(card.icon.as_ref()) else {
+                continue;
+            };
+            let left = PREVIEW_PADDING + index as f64 * (frame.card_width + PREVIEW_GAP);
+            canvas.icon(
+                icon.0,
+                p(left + 8.).round() as i32,
+                p(top + (PREVIEW_HEADER_HEIGHT - PREVIEW_HEADER_ICON) / 2.).round() as i32,
+                p(PREVIEW_HEADER_ICON).round() as i32,
+            );
+            if card.thumbnail.is_none() {
+                let center_x = left + frame.card_width / 2.;
+                let center_y =
+                    top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET) / 2. - 8.;
+                canvas.icon(
+                    icon.0,
+                    p(center_x - 14.).round() as i32,
+                    p(center_y - 14.).round() as i32,
+                    p(28.).round() as i32,
+                );
             }
         }
         let _ = unsafe { InvalidateRect(Some(self.window.0), None, false) };
@@ -882,23 +1143,23 @@ impl Preview {
 
     pub fn contains(&self, pt: POINT) -> bool {
         self.frame.as_ref().is_some_and(|frame| {
-            (frame.origin.x..frame.origin.x + frame.size.0).contains(&pt.x)
-                && (frame.origin.y..frame.origin.y + frame.size.1).contains(&pt.y)
+            (frame.shown_origin.x..frame.shown_origin.x + frame.size.0).contains(&pt.x)
+                && (frame.shown_origin.y..frame.shown_origin.y + frame.size.1).contains(&pt.y)
         })
     }
 
     fn hit(&self, point: POINT) -> Option<PreviewHit> {
         let frame = self.frame.as_ref()?;
-        let x = f64::from(point.x - frame.origin.x) / frame.dpi;
-        let y = f64::from(point.y - frame.origin.y) / frame.dpi;
+        let local_x = point.x - frame.shown_origin.x;
+        let x = f64::from(local_x) / frame.dpi;
+        let y = f64::from(point.y - frame.shown_origin.y) / frame.dpi;
         if (PREVIEW_PADDING..PREVIEW_PADDING + PREVIEW_CARD_HEIGHT).contains(&y) {
-            if let Some(index) = self.card_at(point.x - frame.origin.x) {
+            if let Some(index) = self.card_at(local_x) {
                 let right = PREVIEW_PADDING
                     + index as f64 * (frame.card_width + PREVIEW_GAP)
                     + frame.card_width;
-                if (right - 24. ..right - 4.).contains(&x)
-                    && (PREVIEW_PADDING + 103. ..PREVIEW_PADDING + 123.).contains(&y)
-                {
+                let [left, top, right, bottom] = preview_close_bounds(right);
+                if (left..right).contains(&x) && (top..bottom).contains(&y) {
                     return Some(PreviewHit::Close(index));
                 }
                 return Some(PreviewHit::Card(index));
@@ -952,8 +1213,12 @@ impl Preview {
 
     pub fn click_at(&mut self, point: POINT) -> Result<Option<PreviewClick>> {
         match self.hit(point) {
-            Some(PreviewHit::Card(index)) => Ok(Some(PreviewClick::Activate(self.cards[index].source))),
-            Some(PreviewHit::Close(index)) => Ok(Some(PreviewClick::Close(self.cards[index].source))),
+            Some(PreviewHit::Card(index)) => {
+                Ok(Some(PreviewClick::Activate(self.cards[index].source)))
+            }
+            Some(PreviewHit::Close(index)) => {
+                Ok(Some(PreviewClick::Close(self.cards[index].source)))
+            }
             Some(PreviewHit::Page(step)) => {
                 self.turn_page(step)?;
                 Ok(None)
@@ -981,11 +1246,14 @@ impl Preview {
     }
 
     pub fn hide(&mut self) {
-        if self.frame.take().is_some() {
+        if let Some(frame) = self.frame.take() {
             let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
+            self.spare_frame = Some(frame);
         }
-        self.cards.clear();
+        self.recycle_thumbnails();
         self.sources.clear();
+        self.app_icon = None;
+        self.app_title.clear();
         self.view = None;
         self.page = 0;
         self.hovered = None;

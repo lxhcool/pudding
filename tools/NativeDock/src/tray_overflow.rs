@@ -1,7 +1,10 @@
 use crate::{
+    app_runtime::TRAY_TOOLTIP,
     desktop::WindowMask,
+    graphics::CroppedIcon,
+    media_control,
     popup::{self, Popup},
-    shell::{self, Icon},
+    shell::{self, Icon, Tile},
     shell_actions,
 };
 use std::{
@@ -42,46 +45,46 @@ use windows::{
     core::{Interface, PCWSTR, PWSTR, Result, w},
 };
 
-#[derive(Clone, Debug)]
-pub struct TrayEntry {
-    pub raw_name: String,
-    pub display_name: String,
-    pub exe_path: Option<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hit {
-    Icon(usize),
-    Native,
+struct TrayEntry {
+    raw_name: String,
+    display_name: String,
+    exe_path: Option<String>,
 }
 
 pub enum Action {
     LeftClick(String),
     RightClick(String),
-    OpenNative,
+}
+
+enum TrayIcon {
+    Artwork(CroppedIcon),
+    Native(Icon),
 }
 
 pub struct Panel {
     popup: Popup,
     entries: Vec<TrayEntry>,
-    icons: HashMap<usize, Icon>,
+    icons: HashMap<usize, TrayIcon>,
     title_font: IDWriteTextFormat,
-    hint_font: IDWriteTextFormat,
+    empty_font: IDWriteTextFormat,
     badge_font: IDWriteTextFormat,
-    native_font: IDWriteTextFormat,
-    hovered: Option<Hit>,
-    pressed: Option<Hit>,
-    cells: Vec<([f32; 4], Hit)>,
+    hovered: Option<usize>,
+    pressed: Option<usize>,
+    cells: Vec<[f32; 4]>,
 }
 
 const COLS: usize = 4;
 const CELL_W: f32 = 48.;
 const CELL_H: f32 = 46.;
+const ICON_SIZE: f32 = 22.;
+const ICON_MAX_SIZE: f32 = 24.;
+const ICON_INK_SIZE: f32 = 20.;
 const GAP: f32 = 6.;
 const PAD_X: f32 = 11.;
 const HEADER_H: f32 = 34.;
-const FOOTER_H: f32 = 32.;
+const BOTTOM_PADDING: f32 = 10.;
 const PANEL_W: f32 = PAD_X * 2. + COLS as f32 * CELL_W + (COLS - 1) as f32 * GAP;
+const CLOUD_MUSIC_TRAY_NAME: &str = "网易云音乐";
 
 impl Panel {
     pub fn open(
@@ -92,15 +95,16 @@ impl Panel {
         light: bool,
         tint: [u8; 4],
         hints: &[(String, String)],
+        visible: &DockApps,
     ) -> Result<Self> {
-        let entries = list_entries(hints);
+        let entries = list_entries(hints, visible);
         let rows = entries.len().max(1).div_ceil(COLS).min(5);
         let grid_h = if entries.is_empty() {
             48.
         } else {
             rows as f32 * CELL_H + (rows - 1) as f32 * GAP
         };
-        let height = HEADER_H + grid_h + 10. + FOOTER_H;
+        let height = HEADER_H + grid_h + BOTTOM_PADDING;
         let mut popup = Popup::new(
             instance,
             w!("Pudding Rust Tray Overflow"),
@@ -112,19 +116,19 @@ impl Panel {
         )?;
         popup.place_above(anchor, work, false);
         let title_font = popup::font(12.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        let hint_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let empty_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let badge_font = popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        let native_font = popup::font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
-        unsafe {
-            badge_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-            native_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        }
+        unsafe { badge_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
         let mut icons = HashMap::new();
-        for (i, entry) in entries.iter().enumerate() {
+        for (i, entry) in entries.iter().take(COLS * 5).enumerate() {
             if let Some(path) = &entry.exe_path
                 && let Some(icon) = shell::file_icon(path)
             {
-                icons.insert(i, icon);
+                let artwork = match popup.canvas.cropped_icon_bitmap(icon.0) {
+                    Ok(bitmap) => TrayIcon::Artwork(bitmap),
+                    Err(_) => TrayIcon::Native(icon),
+                };
+                icons.insert(i, artwork);
             }
         }
         let mut panel = Self {
@@ -132,9 +136,8 @@ impl Panel {
             entries,
             icons,
             title_font,
-            hint_font,
+            empty_font,
             badge_font,
-            native_font,
             hovered: None,
             pressed: None,
             cells: Vec::new(),
@@ -163,12 +166,11 @@ impl Panel {
         self.popup.is_closed()
     }
 
-    fn hit(&self, point: POINT) -> Option<Hit> {
+    fn hit(&self, point: POINT) -> Option<usize> {
         let (x, y) = self.popup.local(point)?;
         self.cells
             .iter()
-            .find(|(b, _)| x >= b[0] && x < b[2] && y >= b[1] && y < b[3])
-            .map(|(_, h)| *h)
+            .position(|bounds| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
     }
 
     pub fn hover(&mut self, point: POINT) -> Result<()> {
@@ -194,16 +196,11 @@ impl Panel {
             let _ = self.paint();
             return None;
         }
-        match hit? {
-            Hit::Native => Some(Action::OpenNative),
-            Hit::Icon(i) => {
-                let name = self.entries.get(i)?.raw_name.clone();
-                if right_click {
-                    Some(Action::RightClick(name))
-                } else {
-                    Some(Action::LeftClick(name))
-                }
-            }
+        let name = self.entries.get(hit?)?.raw_name.clone();
+        if right_click {
+            Some(Action::RightClick(name))
+        } else {
+            Some(Action::LeftClick(name))
         }
     }
 
@@ -215,28 +212,20 @@ impl Panel {
         let muted = p.muted();
         let shade = if p.light { 0 } else { 255 };
 
-        p.text("系统托盘", [PAD_X + 2., 10., PANEL_W - 64., 28.], ink, &self.title_font);
-
-        // Top-right "原生 ↗" button
-        let native_rect = [PANEL_W - 58., 9., PANEL_W - PAD_X, 28.];
-        let native_bg = if self.pressed == Some(Hit::Native) {
-            [shade, shade, shade, if p.light { 30 } else { 38 }]
-        } else if self.hovered == Some(Hit::Native) {
-            [shade, shade, shade, if p.light { 18 } else { 26 }]
-        } else {
-            [shade, shade, shade, if p.light { 8 } else { 12 }]
-        };
-        p.tile(native_rect, 6., native_bg);
-        p.text("原生 ↗", native_rect, muted, &self.native_font);
-        self.cells.push((native_rect, Hit::Native));
+        p.text(
+            "系统托盘",
+            [PAD_X + 2., 10., PANEL_W - PAD_X, 28.],
+            ink,
+            &self.title_font,
+        );
 
         let mut icon_pass = Vec::new();
         if self.entries.is_empty() {
             p.text(
-                "暂无可读取的托盘图标",
+                "暂无其他托盘应用",
                 [PAD_X, HEADER_H + 8., PANEL_W - PAD_X, HEADER_H + 38.],
                 muted,
-                &self.hint_font,
+                &self.empty_font,
             );
         } else {
             for (index, entry) in self.entries.iter().take(COLS * 5).enumerate() {
@@ -245,58 +234,48 @@ impl Panel {
                 let x = PAD_X + col as f32 * (CELL_W + GAP);
                 let y = HEADER_H + row as f32 * (CELL_H + GAP);
                 let rect = [x, y, x + CELL_W, y + CELL_H];
-                let hit = Hit::Icon(index);
-                let bg = if self.pressed == Some(hit) {
+                let bg = if self.pressed == Some(index) {
                     [shade, shade, shade, if p.light { 34 } else { 42 }]
-                } else if self.hovered == Some(hit) {
+                } else if self.hovered == Some(index) {
                     [shade, shade, shade, if p.light { 20 } else { 28 }]
                 } else {
                     [shade, shade, shade, if p.light { 8 } else { 11 }]
                 };
                 p.tile(rect, 9., bg);
-                if let Some(icon) = self.icons.get(&index) {
-                    icon_pass.push((icon.0, x + (CELL_W - 22.) * 0.5, y + (CELL_H - 22.) * 0.5));
-                } else {
-                    let initial = entry
-                        .display_name
-                        .chars()
-                        .next()
-                        .map(|c| c.to_uppercase().to_string())
-                        .unwrap_or_else(|| "•".into());
-                    let badge = [x + 12., y + 11., x + 36., y + 35.];
-                    p.tile(badge, 12., [shade, shade, shade, if p.light { 16 } else { 22 }]);
-                    p.text(&initial, badge, ink, &self.badge_font);
+                let center = [x + CELL_W / 2., y + CELL_H / 2.];
+                let badge = centered_bounds(center, [ICON_SIZE; 2]);
+                match self.icons.get(&index) {
+                    Some(TrayIcon::Artwork(image)) => {
+                        let size = unsafe { image.bitmap.GetPixelSize() };
+                        let width = size.width as f32;
+                        let height = size.height as f32;
+                        let longest = width.max(height);
+                        // A small lift for sparse artwork keeps it legible beside solid icons.
+                        let scale = (ICON_INK_SIZE / image.ink_area.sqrt())
+                            .clamp(ICON_SIZE / longest, ICON_MAX_SIZE / longest);
+                        let bounds = centered_bounds(center, [width * scale, height * scale]);
+                        p.canvas
+                            .bitmap(&image.bitmap, bounds.map(|value| p.pixel(value)));
+                    }
+                    Some(TrayIcon::Native(icon)) => icon_pass.push((icon.0, badge[0], badge[1])),
+                    None => {
+                        let initial = entry
+                            .display_name
+                            .chars()
+                            .next()
+                            .map(|c| c.to_uppercase().to_string())
+                            .unwrap_or_else(|| "•".into());
+                        p.tile(
+                            badge,
+                            ICON_SIZE / 2.,
+                            [shade, shade, shade, if p.light { 16 } else { 22 }],
+                        );
+                        p.text(&initial, badge, ink, &self.badge_font);
+                    }
                 }
-                self.cells.push((rect, hit));
+                self.cells.push(rect);
             }
         }
-
-        // Bottom divider + live hovered item name or hint
-        let footer_y = p.height - FOOTER_H;
-        p.tile(
-            [PAD_X, footer_y, PANEL_W - PAD_X, footer_y + 1.],
-            0.,
-            [shade, shade, shade, if p.light { 18 } else { 24 }],
-        );
-        let footer_text = match self.hovered {
-            Some(Hit::Icon(i)) => self
-                .entries
-                .get(i)
-                .map(|e| e.display_name.as_str())
-                .unwrap_or("左键打开 · 右键菜单"),
-            Some(Hit::Native) => "展开 Windows 原生托盘",
-            None => "左键打开 · 右键唤起菜单",
-        };
-        p.text(
-            footer_text,
-            [PAD_X + 2., footer_y + 2., PANEL_W - PAD_X - 2., p.height - 2.],
-            if matches!(self.hovered, Some(Hit::Icon(_))) {
-                ink
-            } else {
-                muted
-            },
-            &self.hint_font,
-        );
 
         p.canvas.finish()?;
         for (hicon, x, y) in icon_pass {
@@ -304,11 +283,16 @@ impl Panel {
                 hicon,
                 p.pixel(x).round() as i32,
                 p.pixel(y).round() as i32,
-                p.pixel(22.).round() as i32,
+                p.pixel(ICON_SIZE).round() as i32,
             );
         }
         self.popup.show()
     }
+}
+
+fn centered_bounds([cx, cy]: [f32; 2], [width, height]: [f32; 2]) -> [f32; 4] {
+    let (half_w, half_h) = (width / 2., height / 2.);
+    [cx - half_w, cy - half_h, cx + half_w, cy + half_h]
 }
 
 fn clean_tooltip(raw: &str) -> String {
@@ -318,6 +302,210 @@ fn clean_tooltip(raw: &str) -> String {
         .find(|s| !s.is_empty())
         .unwrap_or("");
     first_line.trim_end_matches('#').trim().to_string()
+}
+
+fn executable_key(path: &str) -> Option<String> {
+    let path = path.trim().replace('/', "\\").to_lowercase();
+    let path = path.strip_prefix("shell:appsfolder\\").unwrap_or(&path);
+    let normalized = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{unc}")
+    } else {
+        path.strip_prefix(r"\\?\")
+            .filter(|absolute| absolute.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(path)
+            .to_owned()
+    };
+    let path = Path::new(&normalized);
+    (path.is_absolute() && path.extension().is_some_and(|extension| extension == "exe"))
+        .then_some(normalized)
+}
+
+#[derive(Default)]
+pub(crate) struct DockApps {
+    executables: HashSet<String>,
+    names: HashSet<String>,
+}
+
+impl DockApps {
+    pub(crate) fn visible(tiles: &[Tile]) -> Self {
+        let mut apps = Self::default();
+        for tile in tiles {
+            let app = &tile.app;
+            match app.id.as_str() {
+                shell::SETTINGS_ID => {
+                    apps.names.extend(["pudding".into(), TRAY_TOOLTIP.to_lowercase()]);
+                    if let Ok(exe) = std::env::current_exe()
+                        && let Some(key) = exe.to_str().and_then(executable_key)
+                    {
+                        apps.executables.insert(key);
+                    }
+                }
+                shell::RECYCLE_ID | shell::OVERFLOW_ID => {}
+                _ => {
+                    apps.names.insert(clean_tooltip(&app.name).to_lowercase());
+                    // Explorer's shell process also owns system controls that are not File Explorer.
+                    if !app.id.eq_ignore_ascii_case("Microsoft.Windows.Explorer") {
+                        let paths = [
+                            app.image_path.as_deref(),
+                            Some(app.launch_item.as_str()),
+                            Some(app.id.as_str()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .chain(tile.windows.iter().filter_map(|window| window.image.as_deref()));
+                        apps.executables.extend(paths.filter_map(executable_key));
+                    }
+                }
+            }
+        }
+        apps
+    }
+
+    pub(crate) fn add_player_labels(
+        &mut self,
+        executable: &str,
+        caption: &str,
+        track: Option<(&str, &str)>,
+    ) {
+        if !executable_key(executable).is_some_and(|path| self.executables.contains(&path)) {
+            return;
+        }
+
+        let caption = clean_tooltip(caption);
+        if !caption.is_empty() {
+            self.names.insert(caption.to_lowercase());
+        }
+        if let Some((title, artist)) = track {
+            let title = clean_tooltip(title).to_lowercase();
+            let artist = clean_tooltip(artist).to_lowercase();
+            if !title.is_empty() {
+                if !artist.is_empty() {
+                    self.names.insert(format!("{title} - {artist}"));
+                }
+                self.names.insert(title);
+            }
+        }
+    }
+
+    fn contains(&self, display_name: &str, registry: &[(String, String)]) -> bool {
+        let name = display_name.to_lowercase();
+        if name.is_empty() {
+            return false;
+        }
+        if display_name.eq_ignore_ascii_case(TRAY_TOOLTIP) {
+            return self.names.contains(&name);
+        }
+        let exact_paths = registry
+            .iter()
+            .filter(|(tooltip, _)| clean_tooltip(tooltip).to_lowercase() == name)
+            .filter_map(|(_, path)| executable_key(path));
+        if let Some(visible) = self.includes_registered_paths(exact_paths) {
+            return visible;
+        }
+        // Cloud Music prefixes the live song tooltip with its registered app name.
+        if name
+            .strip_prefix(CLOUD_MUSIC_TRAY_NAME)
+            .is_some_and(|suffix| suffix.starts_with(char::is_whitespace))
+        {
+            let player_paths = registry
+                .iter()
+                .filter(|(tooltip, path)| {
+                    clean_tooltip(tooltip) == CLOUD_MUSIC_TRAY_NAME && media_control::is_netease(path)
+                })
+                .filter_map(|(_, path)| executable_key(path));
+            if let Some(visible) = self.includes_registered_paths(player_paths) {
+                return visible;
+            }
+        }
+        self.names.contains(&name)
+    }
+
+    fn includes_registered_paths(&self, mut paths: impl Iterator<Item = String>) -> Option<bool> {
+        let path = paths.next()?;
+        Some(self.executables.contains(&path) && paths.all(|other| other == path))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{appearance::App, shell::Indicator};
+
+    fn tile(id: &str, title: &str, path: &str) -> Tile {
+        Tile {
+            app: App::new(id, title, path),
+            windows: Vec::new(),
+            indicator: Indicator::Background,
+        }
+    }
+
+    #[test]
+    fn tray_excludes_exact_dock_matches_and_keeps_unrelated_entries() {
+        let visible = DockApps::visible(&[tile("app.id", "聊天", r"C:\Apps\Chat.exe")]);
+        let registry = [
+            ("聊天后台\n已连接".into(), r"\\?\c:\APPS\CHAT.EXE".into()),
+            ("聊天".into(), r"D:\Tools\Chat.exe".into()),
+        ];
+        assert!(visible.contains("聊天后台", &registry));
+        assert!(!visible.contains("聊天", &registry));
+        assert!(visible.contains("聊天", &[]));
+        assert!(!visible.contains("聊天助手", &[]));
+        assert!(!visible.contains("", &[]));
+    }
+
+    #[test]
+    fn tray_keeps_ambiguous_rows_and_hides_puddings_own_entry() {
+        let visible = DockApps::visible(&[
+            tile("app.id", "聊天", r"C:\Apps\Chat.exe"),
+            tile(shell::SETTINGS_ID, "Pudding · Dock 设置", ""),
+            tile(shell::OVERFLOW_ID, "更多应用", ""),
+        ]);
+        let registry = [
+            ("聊天".into(), r"C:\Apps\Chat.exe".into()),
+            ("聊天".into(), r"D:\Tools\Chat.exe".into()),
+            (TRAY_TOOLTIP.into(), r"C:\Previous\Pudding.exe".into()),
+        ];
+        assert!(!visible.contains("聊天", &registry));
+        assert!(visible.contains(TRAY_TOOLTIP, &registry));
+        assert!(!visible.contains("更多应用", &[]));
+    }
+
+    #[test]
+    fn tray_filters_live_player_titles_only_for_the_visible_executable() {
+        let path = r"D:\Program Files\NetEase\CloudMusic\cloudmusic.exe";
+        let mut visible = DockApps::visible(&[tile("music", "网易云音乐", path)]);
+        let registry = [("网易云音乐".into(), path.into())];
+        visible.add_player_labels(path, "Valley - 第六回声", Some(("Valley", "第六回声")));
+
+        assert!(visible.contains("Valley - 第六回声", &registry));
+        assert!(visible.contains("Valley", &registry));
+        assert!(!visible.contains("第六回声", &registry));
+        assert!(!visible.contains("Valley Mixer", &registry));
+        let other_app = [("Valley".into(), r"C:\Tools\Valley.exe".into())];
+        assert!(!visible.contains("Valley", &other_app));
+
+        let mut unlisted = DockApps::default();
+        unlisted.add_player_labels(path, "Valley - 第六回声", Some(("Valley", "第六回声")));
+        assert!(!unlisted.contains("Valley - 第六回声", &registry));
+    }
+
+    #[test]
+    fn tray_matches_the_cloud_music_application_prefix_in_live_playback_tooltips() {
+        let path = r"D:\Program Files\NetEase\CloudMusic\cloudmusic.exe";
+        let visible = DockApps::visible(&[tile("music", "网易云音乐", path)]);
+        let registry = [("网易云音乐".into(), path.into())];
+        let label = "网易云音乐 恢弘的大梦 - 鲸鱼马戏团";
+        assert!(visible.contains(label, &registry));
+        assert!(!visible.contains("网易云音乐助手", &registry));
+        assert!(!visible.contains(label, &[]));
+        assert!(!DockApps::default().contains(label, &registry));
+
+        let conflicting_registry = [
+            registry[0].clone(),
+            (label.into(), r"C:\Tools\Other.exe".into()),
+        ];
+        assert!(!visible.contains(label, &conflicting_registry));
+    }
 }
 
 fn expand_known_folder(path: &str) -> String {
@@ -585,7 +773,7 @@ fn collect_tray_names(automation: &IUIAutomation, require_enabled: bool) -> Vec<
     names
 }
 
-pub fn list_entries(hints: &[(String, String)]) -> Vec<TrayEntry> {
+fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Vec<TrayEntry> {
     let bridge = TrayBridge::acquire(true);
     let attempts = if bridge.is_some() { 5 } else { 1 };
     let names = with_automation(|automation| {
@@ -607,14 +795,17 @@ pub fn list_entries(hints: &[(String, String)]) -> Vec<TrayEntry> {
     let reg = registry_tray_paths();
     names
         .into_iter()
-        .map(|raw_name| {
+        .filter_map(|raw_name| {
             let display_name = clean_tooltip(&raw_name);
+            if visible.contains(&display_name, &reg) {
+                return None;
+            }
             let exe_path = match_exe(&display_name, &reg, hints);
-            TrayEntry {
+            Some(TrayEntry {
                 raw_name,
                 display_name,
                 exe_path,
-            }
+            })
         })
         .collect()
 }
