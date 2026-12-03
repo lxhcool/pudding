@@ -72,6 +72,7 @@ const SHOW_DESKTOP_WIDTH: f64 = 16.;
 const BASE_STRIP_WIDTH: f64 = 186. + TRAY_WIDTH + SHOW_DESKTOP_WIDTH;
 const BELL_WIDTH: f64 = 34.;
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
+const BACKDROP_SAMPLE_STOPS: [f32; 5] = [0.08, 0.29, 0.50, 0.71, 0.92];
 
 struct Visuals {
     drawing: Drawing,
@@ -583,7 +584,8 @@ struct Dock {
     screen: RECT,
     light: bool,
     surface_light: bool,
-    next_luma_sample: Instant,
+    backdrop_samples: [[u8; 3]; BACKDROP_SAMPLE_STOPS.len()],
+    next_backdrop_sample: Instant,
     auto_hide_offset: f64,
     auto_hide_revealed: bool,
     status: Status,
@@ -964,7 +966,7 @@ impl Dock {
             (layout.width * scale).round() as i32,
             (layout.height * scale).round() as i32,
             (settings.appearance.corner_radius * scale) as f32,
-            settings.appearance.tint(light),
+            [0; 4],
         )
         .ok();
         if glass.is_some() {
@@ -1002,7 +1004,8 @@ impl Dock {
             screen,
             light,
             surface_light: light,
-            next_luma_sample: Instant::now(),
+            backdrop_samples: [[115, 122, 125]; BACKDROP_SAMPLE_STOPS.len()],
+            next_backdrop_sample: Instant::now(),
             auto_hide_offset: 0.,
             auto_hide_revealed: true,
             status: Status::read(unsafe { GetLocalTime() }),
@@ -1084,6 +1087,7 @@ impl Dock {
         dock.refresh_icons();
         dock.layout.arrange(&dock.hover, &mut dock.slots);
         dock.resting_slots.extend_from_slice(&dock.slots);
+        dock.sample_backdrop();
         dock.place()?;
         Ok(dock)
     }
@@ -1100,7 +1104,7 @@ impl Dock {
                 width,
                 height,
                 (self.settings.appearance.corner_radius * self.scale) as f32,
-                self.settings.appearance.tint(self.light),
+                [0; 4],
             )?;
             let where_at = POINT {
                 x: origin.x + (self.position.left * self.scale).round() as i32,
@@ -1238,50 +1242,52 @@ impl Dock {
         self.place()
     }
 
-    fn update_surface_light(&mut self) -> bool {
-        if !self.light {
-            let changed = self.surface_light;
-            self.surface_light = false;
-            return changed;
-        }
-        let y = (self.position.origin.y + (self.position.top * self.scale).round() as i32 - 5)
-            .clamp(self.screen.top, (self.screen.bottom - 1).max(self.screen.top));
+    fn sample_backdrop(&mut self) -> bool {
+        let dock_top = self.position.origin.y + (self.position.top * self.scale).round() as i32;
         let dock_left =
             self.position.origin.x + (self.position.left * self.scale).round() as i32;
         let dock_w = (self.layout.width * self.scale).round().max(1.) as i32;
-        let mut sum = 0.0f32;
-        let mut count = 0u32;
+        let mut samples = self.backdrop_samples;
         unsafe {
             let dc = GetDC(None);
             if !dc.is_invalid() {
-                for frac in [0.12f32, 0.30, 0.50, 0.72, 0.88] {
+                for (sample, frac) in samples.iter_mut().zip(BACKDROP_SAMPLE_STOPS) {
                     let x = (dock_left + (dock_w as f32 * frac) as i32)
                         .clamp(self.screen.left, (self.screen.right - 1).max(self.screen.left));
-                    let pixel = GetPixel(dc, x, y).0;
-                    if pixel != 0xFFFF_FFFF {
-                        let r = (pixel & 0xFF) as f32;
-                        let g = ((pixel >> 8) & 0xFF) as f32;
-                        let b = ((pixel >> 16) & 0xFF) as f32;
-                        sum += 0.299 * r + 0.587 * g + 0.114 * b;
-                        count += 1;
+                    let mut sum = [0u16; 3];
+                    let mut count = 0;
+                    for offset in [8., 14.] {
+                        let y = (dock_top - (offset * self.scale).round() as i32)
+                            .clamp(self.screen.top, (self.screen.bottom - 1).max(self.screen.top));
+                        let pixel = GetPixel(dc, x, y).0;
+                        if pixel != 0xFFFF_FFFF {
+                            let [r, g, b, _] = pixel.to_le_bytes();
+                            sum[0] += u16::from(r);
+                            sum[1] += u16::from(g);
+                            sum[2] += u16::from(b);
+                            count += 1;
+                        }
+                    }
+                    if count != 0 {
+                        *sample = sum.map(|channel| (channel / count) as u8);
                     }
                 }
                 let _ = ReleaseDC(None, dc);
             }
         }
-        let next = if count == 0 {
-            true
+        let tint = if self.glass.is_some() {
+            self.settings.appearance.tint(self.light)
         } else {
-            let bg_luma = sum / count as f32;
-            let eff = bg_luma * 0.84 + 255. * 0.16;
-            if self.surface_light {
-                eff >= 126.
-            } else {
-                eff >= 142.
-            }
+            self.settings.appearance.fallback(self.light)
         };
-        let changed = self.surface_light != next;
+        let bg_luma = samples.iter().copied().map(luma).sum::<f32>() / samples.len() as f32;
+        let [r, g, b, a] = tint;
+        let alpha = f32::from(a) / 255.;
+        let surface_luma = bg_luma * (1. - alpha) + luma([r, g, b]) * alpha;
+        let next = surface_luma >= if self.surface_light { 126. } else { 142. };
+        let changed = self.surface_light != next || self.backdrop_samples != samples;
         self.surface_light = next;
+        self.backdrop_samples = samples;
         changed
     }
 
@@ -1687,7 +1693,7 @@ impl Dock {
         let theme_changed = self.light != light;
         self.light = light;
         if theme_changed {
-            self.update_surface_light();
+            self.sample_backdrop();
         }
         let status_changed = self.status != status;
         self.status = status;
@@ -2093,7 +2099,7 @@ impl Dock {
                 let saved = self.settings.set_preference("Theme", theme.into()).is_ok();
                 self.settings_message = (!saved).then_some(("未能保存主题设置。", true));
                 self.light = light_theme(self.settings.preferences.theme);
-                self.update_surface_light();
+                self.sample_backdrop();
                 self.reflow()?;
             }
             Action::WaveStyle(style) => {
@@ -2497,7 +2503,7 @@ impl Dock {
             }
             MenuAction::Theme(theme) => {
                 self.light = light_theme(theme);
-                self.update_surface_light();
+                self.sample_backdrop();
                 let _ = self.place();
                 if self.editable {
                     self.settings.set_preference("Theme", theme.into()).is_ok()
@@ -2904,7 +2910,7 @@ impl Dock {
         let (x, y) = self.position.point(point, self.scale);
         let x = x - (self.strip_left() - self.position.left);
         let hit = |left, right, half_height| {
-            (left..right).contains(&x) && (y - self.layout.height / 2.).abs() <= half_height
+            (left..right).contains(&x) && (y - self.layout.content_center()).abs() <= half_height
         };
         if self.has_music {
             for (command, left, right) in [
@@ -3368,60 +3374,44 @@ impl Dock {
         let bottom = BACKDROP_BOTTOM;
         let right = left + self.layout.width;
         let radius = self.settings.appearance.corner_radius;
+        let indicator_y = p(top + self.layout.indicator_center());
+        let dark_indicators = self.surface_light
+            || (self.light
+                && self.backdrop_samples.iter().copied().map(luma).sum::<f32>()
+                    >= 72. * self.backdrop_samples.len() as f32);
         let (wave_x, wave_w) = self.wave_span();
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
-        let brush = if self.glass.is_some() {
-            [26, 28, 32, 1]
+        // Paint the tint over the live blur so the theme also applies to windows behind the Dock.
+        let tint = if self.glass.is_some() {
+            self.settings.appearance.tint(self.light)
         } else {
             self.settings.appearance.fallback(self.light)
         };
-        canvas.tile(
-            [p(left), p(top), p(right), p(bottom)],
-            p(radius),
-            rgba_color(brush),
-        );
-        // Subtle vertical glass sheen: ultra-sheer macOS glass refraction so wallpaper vibrancy shines through.
+        let bounds = [p(left), p(top), p(right), p(bottom)];
+        canvas.tile(bounds, p(radius), rgba_color(tint));
         let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 16]),
-                (0.5, [255, 255, 255, 4]),
-                (1., [255, 255, 255, 8]),
+                (0., [240, 255, 248, 8]),
+                (0.32, [240, 255, 248, 0]),
+                (1., [240, 255, 248, 4]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 20]),
-                (0.45, [255, 255, 255, 5]),
-                (1., [0, 0, 0, 24]),
+                (0., [228, 248, 238, 5]),
+                (0.45, [0, 0, 0, 0]),
+                (1., [0, 0, 0, 10]),
             ]
         };
         let sheen = canvas.gradient(p(top), p(bottom), &sheen_stops)?;
-        canvas.fill_gradient(
-            [p(left), p(top), p(right), p(bottom)],
+        canvas.fill_gradient(bounds, p(radius), &sheen);
+        draw_dock_rim(
+            canvas,
+            bounds,
             p(radius),
-            &sheen,
-        );
-        // macOS-style single-hairline glass edge flush with the backdrop clip (no double-border gap).
-        let rim = if self.light {
-            [
-                (0., [255, 255, 255, 68]),
-                (0.5, [255, 255, 255, 34]),
-                (1., [255, 255, 255, 48]),
-            ]
-        } else {
-            [
-                (0., [255, 255, 255, 42]),
-                (0.5, [255, 255, 255, 20]),
-                (1., [255, 255, 255, 26]),
-            ]
-        };
-        let rim = canvas.gradient(p(top), p(bottom), &rim)?;
-        canvas.outline(
-            [p(left) + 0.5, p(top) + 0.5, p(right) - 0.5, p(bottom) - 0.5],
-            (p(radius) - 0.5).max(0.),
-            1.,
-            &rim,
-        );
+            self.backdrop_samples,
+            self.light,
+        )?;
         if self.has_music {
             let accent = self
                 .settings
@@ -3478,15 +3468,15 @@ impl Dock {
                     if before_utility {
                         let prev_slot = self.slots[index - 1];
                         let mid_x = left + (prev_slot.left + prev_slot.size + slot.left) * 0.5;
-                        let cy = top + self.layout.height * 0.5;
+                        let cy = top + self.layout.content_center();
                         draw_feathered_divider(
                             canvas,
                             p(mid_x),
                             p(cy - 11.),
                             p(cy + 11.),
                             p(1.),
-                            self.surface_light,
-                            46,
+                            dark_indicators,
+                            if self.light { 94 } else { 102 },
                         )?;
                     }
                 }
@@ -3595,19 +3585,18 @@ impl Dock {
                     let w = 3.5 * p(1.);
                     let h = 1.5 * p(1.);
                     let cx = p(x + size / 2.);
-                    let cy = p(bottom - 5.5);
                     canvas.tile(
-                        [cx - w, cy - h, cx + w, cy + h],
+                        [cx - w, indicator_y - h, cx + w, indicator_y + h],
                         h,
                         rgba_color([251, 146, 60, 245]),
                     );
                 } else {
                     draw_indicator(
                         canvas,
-                        self.surface_light,
+                        dark_indicators,
                         tile.indicator,
                         p(x + size / 2.),
-                        p(bottom - 5.5),
+                        indicator_y,
                         p(1.),
                     );
                 }
@@ -3807,7 +3796,7 @@ impl Dock {
         let p = |number| (number * self.scale) as f32;
         let visuals = &self.visuals;
         let canvas = &visuals.drawing;
-        let center_y = self.position.top + self.layout.height / 2.;
+        let center_y = self.position.top + self.layout.content_center();
         let mut x = self.strip_left();
         let selected = if self.quick.is_some() {
             Some(Control::Quick)
@@ -4194,6 +4183,77 @@ fn draw_icon_plate(
     Ok(())
 }
 
+fn luma([r, g, b]: [u8; 3]) -> f32 {
+    0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
+}
+
+fn rim_highlight(rgb: [u8; 3], light: bool) -> [u8; 4] {
+    let (gain, lift, chroma, alpha) = if light {
+        (1.43, 43., 2.12, 220)
+    } else {
+        (1.13, 26., 1.72, 190)
+    };
+    let average = luma(rgb);
+    let brightness = average * gain + lift;
+    let [r, g, b] = rgb.map(|channel| {
+        (brightness + (f32::from(channel) - average) * chroma)
+            .round()
+            .clamp(0., 255.) as u8
+    });
+    [r, g, b, alpha]
+}
+
+fn draw_dock_rim(
+    canvas: &Drawing,
+    [left, top, right, bottom]: [f32; 4],
+    radius: f32,
+    samples: [[u8; 3]; BACKDROP_SAMPLE_STOPS.len()],
+    light: bool,
+) -> Result<()> {
+    let side = if light { 95 } else { 115 };
+    let outline = canvas.gradient(
+        top,
+        bottom,
+        &[
+            (0., [243, 255, 249, 20]),
+            (0.29, [0, 5, 4, side]),
+            (0.71, [0, 5, 4, side]),
+            (1., [230, 250, 240, 15]),
+        ],
+    )?;
+    canvas.outline(
+        [left + 0.5, top + 0.5, right - 0.5, bottom - 0.5],
+        (radius - 0.5).max(0.),
+        1.,
+        &outline,
+    );
+
+    // The two straight edges catch the surrounding colors, with dimmer curved ends.
+    let highlights = samples.map(|rgb| rim_highlight(rgb, light));
+    let start = left + radius;
+    let end = right - radius;
+    if start < end {
+        let first = highlights[0];
+        let last = highlights[highlights.len() - 1];
+        let mut stops = Vec::with_capacity(highlights.len() + 2);
+        stops.push((0., [first[0], first[1], first[2], 0]));
+        stops.extend(BACKDROP_SAMPLE_STOPS.into_iter().zip(highlights));
+        stops.push((1., [last[0], last[1], last[2], 0]));
+        let highlight = canvas.gradient_between([start, top], [end, top], &stops)?;
+        let edge = 1.15;
+        canvas.fill_gradient([start, top, end, top + edge], 0., &highlight);
+        canvas.fill_gradient([start, bottom - edge, end, bottom], 0., &highlight);
+        unsafe { highlight.SetOpacity(0.24) };
+        canvas.fill_gradient([start, top + edge, end, top + edge + 1.], 0., &highlight);
+        canvas.fill_gradient(
+            [start, bottom - edge - 1., end, bottom - edge],
+            0.,
+            &highlight,
+        );
+    }
+    Ok(())
+}
+
 fn draw_feathered_divider(
     canvas: &Drawing,
     x: f32,
@@ -4222,14 +4282,14 @@ fn draw_feathered_divider(
 fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y: f32, scale: f32) {
     let (width, height, color) = match (indicator, light) {
         (Indicator::Closed, _) => return,
-        (Indicator::Background, false) => (3., 3., [190, 200, 216, 135]),
-        (Indicator::Background, true) => (3., 3., [50, 58, 74, 140]),
-        (Indicator::Minimized, false) => (3.5, 3.5, [218, 224, 234, 150]),
-        (Indicator::Minimized, true) => (3.5, 3.5, [42, 48, 62, 155]),
-        (Indicator::Open, false) => (4., 4., [242, 246, 252, 235]),
-        (Indicator::Open, true) => (4., 4., [22, 26, 36, 225]),
-        (Indicator::Active, false) => (8., 3., [52, 211, 153, 255]),
-        (Indicator::Active, true) => (8., 3., [16, 185, 129, 255]),
+        (Indicator::Background, false) => (3., 3., [199, 219, 208, 155]),
+        (Indicator::Background, true) => (3., 3., [23, 32, 28, 155]),
+        (Indicator::Minimized, false) => (3.5, 3.5, [213, 236, 222, 170]),
+        (Indicator::Minimized, true) => (3.5, 3.5, [17, 26, 22, 180]),
+        (Indicator::Open, false) => (4., 4., [225, 246, 234, 235]),
+        (Indicator::Open, true) => (4., 4., [6, 17, 12, 240]),
+        (Indicator::Active, false) => (8., 3., [234, 251, 241, 255]),
+        (Indicator::Active, true) => (8., 3., [5, 16, 11, 255]),
     };
     let width = width * scale / 2.;
     let height = height * scale / 2.;
@@ -4931,9 +4991,9 @@ pub fn run(options: &Options) -> Result<String> {
             if dock.enabled && now.duration_since(start).as_millis() % 500 < 20 {
                 dirty |= dock.sync_display()?;
             }
-            if dock.enabled && now >= dock.next_luma_sample {
-                dock.next_luma_sample = now + Duration::from_millis(1200);
-                dirty |= dock.update_surface_light();
+            if now >= dock.next_backdrop_sample {
+                dock.next_backdrop_sample = now + Duration::from_millis(1200);
+                dirty |= dock.sample_backdrop();
             }
             if dock.poll_launch_results(now) {
                 dock.tip("无法打开应用");

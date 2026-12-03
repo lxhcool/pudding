@@ -1,4 +1,4 @@
-use crate::appearance::Appearance;
+use crate::appearance::{Appearance, DOCK_LOWER_PADDING};
 
 const GAP: f64 = 7.;
 const CELL_PADDING: f64 = 7.;
@@ -73,8 +73,7 @@ impl Layout {
         let gap = GAP + CELL_PADDING * scale;
         let icon = icon_size * scale;
         let height = appearance.height();
-        // Match macOS equal padding on top, bottom, and left edges.
-        let edge = ((height - icon) / 2. + 1.).max(10.);
+        let edge = ((height - DOCK_LOWER_PADDING - icon) / 2. + 1.).max(10.);
         let row_width = 2. * edge + count * icon + spaces * gap;
         let largest_width = fixed + count * (48. + CELL_PADDING) * density(48.);
         Self {
@@ -90,8 +89,16 @@ impl Layout {
         }
     }
 
+    pub fn content_center(&self) -> f64 {
+        (self.height - DOCK_LOWER_PADDING) / 2.
+    }
+
+    pub fn indicator_center(&self) -> f64 {
+        self.height - 5.5 - DOCK_LOWER_PADDING / 2.
+    }
+
     fn icon_top(&self, growth: f64) -> f64 {
-        ((self.height - self.icon) / 2.).max(4.) - growth - (growth / 2.).min(6.)
+        (self.content_center() - self.icon / 2.).max(4.) - growth - (growth / 2.).min(6.)
     }
 
     pub fn menu_overhang(&self) -> f64 {
@@ -173,8 +180,10 @@ mod tests {
             let mut positions = Vec::new();
             layout.arrange(&states, &mut positions);
             let rest_top = positions[2].top;
-            let expected_top = ((layout.height - INDICATOR_RESERVE - size) / 2.).max(4.);
+            let expected_top = (((size + 22.).max(48.) - size) / 2.).max(4.);
             assert!((rest_top - expected_top).abs() < 0.001);
+            assert!((layout.height - (2. * rest_top + size) - DOCK_LOWER_PADDING).abs() < 0.001);
+            assert!((layout.height - layout.indicator_center() - 6.5).abs() < 0.001);
             for (index, state) in states.iter_mut().enumerate() {
                 for _ in 0..30 {
                     state.advance(layout.target(index, center), 0.016);

@@ -5,6 +5,8 @@ use std::{
 };
 use windows::Win32::System::Com::CoCreateGuid;
 
+pub const DOCK_LOWER_PADDING: f64 = 2.;
+
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Appearance {
@@ -34,16 +36,15 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn height(&self) -> f64 {
-        (self.controls.icon_size + 22.).max(48.)
+        (self.controls.icon_size + 22.).max(48.) + DOCK_LOWER_PADDING
     }
 
     pub fn tint(&self, light: bool) -> [u8; 4] {
         if light {
-            return [255, 255, 255, 34];
+            return [236, 249, 242, 12];
         }
         let [r, g, b, _] = self.color().unwrap_or([10, 14, 20, 196]);
-        // Deep smoked dark glass matching macOS Dark Mode Dock contrast.
-        [r.min(18), g.min(20), b.min(26), 118]
+        [r.min(12), g.min(16), b.min(18), 54]
     }
 
     pub fn fallback(&self, light: bool) -> [u8; 4] {
