@@ -17,7 +17,7 @@ use windows::{
         Foundation::{ERROR_SUCCESS, HWND, POINT, RECT},
         Graphics::DirectWrite::{
             DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-            IDWriteTextFormat,
+            DWRITE_TEXT_ALIGNMENT_TRAILING, IDWriteTextFormat,
         },
         System::{
             Com::{
@@ -37,7 +37,7 @@ use windows::{
                 SendInput, VIRTUAL_KEY, VK_APPS,
             },
             WindowsAndMessaging::{
-                FindWindowW, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+                FindWindowExW, FindWindowW, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
             },
         },
@@ -66,25 +66,50 @@ pub struct Panel {
     entries: Vec<TrayEntry>,
     icons: HashMap<usize, TrayIcon>,
     title_font: IDWriteTextFormat,
+    count_font: IDWriteTextFormat,
     empty_font: IDWriteTextFormat,
     badge_font: IDWriteTextFormat,
     hovered: Option<usize>,
     pressed: Option<usize>,
+    width: f32,
     cells: Vec<[f32; 4]>,
 }
 
-const COLS: usize = 4;
-const CELL_W: f32 = 48.;
-const CELL_H: f32 = 46.;
-const ICON_SIZE: f32 = 22.;
-const ICON_MAX_SIZE: f32 = 24.;
-const ICON_INK_SIZE: f32 = 20.;
-const GAP: f32 = 6.;
-const PAD_X: f32 = 11.;
-const HEADER_H: f32 = 34.;
-const BOTTOM_PADDING: f32 = 10.;
-const PANEL_W: f32 = PAD_X * 2. + COLS as f32 * CELL_W + (COLS - 1) as f32 * GAP;
+const MAX_COLS: usize = 4;
+const MAX_ROWS: usize = 5;
+const CELL_W: f32 = 40.;
+const CELL_H: f32 = 40.;
+const ICON_SIZE: f32 = 20.;
+const ICON_MAX_SIZE: f32 = 22.;
+const ICON_INK_SIZE: f32 = 18.5;
+const GAP: f32 = 7.;
+const PAD_X: f32 = 12.;
+const HEADER_H: f32 = 35.;
+const BOTTOM_PADDING: f32 = 12.;
+const MIN_WIDTH: f32 = 108.;
+const EMPTY_WIDTH: f32 = 148.;
 const CLOUD_MUSIC_TRAY_NAME: &str = "网易云音乐";
+
+fn tray_grid(count: usize) -> (f32, f32, Vec<[f32; 4]>) {
+    if count == 0 {
+        return (EMPTY_WIDTH, HEADER_H + 32. + BOTTOM_PADDING, Vec::new());
+    }
+    let count = count.min(MAX_COLS * MAX_ROWS);
+    let cols = count.min(MAX_COLS);
+    let rows = count.div_ceil(cols);
+    let grid_width = cols as f32 * CELL_W + (cols - 1) as f32 * GAP;
+    let width = (2. * PAD_X + grid_width).max(MIN_WIDTH);
+    let height = HEADER_H + rows as f32 * CELL_H + (rows - 1) as f32 * GAP + BOTTOM_PADDING;
+    let left = (width - grid_width) / 2.;
+    let cells = (0..count)
+        .map(|index| {
+            let x = left + (index % cols) as f32 * (CELL_W + GAP);
+            let y = HEADER_H + (index / cols) as f32 * (CELL_H + GAP);
+            [x, y, x + CELL_W, y + CELL_H]
+        })
+        .collect();
+    (width, height, cells)
+}
 
 impl Panel {
     pub fn open(
@@ -98,29 +123,26 @@ impl Panel {
         visible: &DockApps,
     ) -> Result<Self> {
         let entries = list_entries(hints, visible);
-        let rows = entries.len().max(1).div_ceil(COLS).min(5);
-        let grid_h = if entries.is_empty() {
-            48.
-        } else {
-            rows as f32 * CELL_H + (rows - 1) as f32 * GAP
-        };
-        let height = HEADER_H + grid_h + BOTTOM_PADDING;
+        let (width, height, cells) = tray_grid(entries.len());
         let mut popup = Popup::new(
             instance,
             w!("Pudding Rust Tray Overflow"),
-            PANEL_W,
+            width,
             height,
             scale,
             light,
             Some(tint),
         )?;
         popup.place_above(anchor, work, false);
-        let title_font = popup::font(12.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let title_font = popup::font(11., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let count_font = popup::font(10.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        unsafe { count_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
         let empty_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
-        let badge_font = popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        unsafe { empty_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+        let badge_font = popup::font(12., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
         unsafe { badge_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
         let mut icons = HashMap::new();
-        for (i, entry) in entries.iter().take(COLS * 5).enumerate() {
+        for (i, entry) in entries.iter().take(cells.len()).enumerate() {
             if let Some(path) = &entry.exe_path
                 && let Some(icon) = shell::file_icon(path)
             {
@@ -136,11 +158,13 @@ impl Panel {
             entries,
             icons,
             title_font,
+            count_font,
             empty_font,
             badge_font,
             hovered: None,
             pressed: None,
-            cells: Vec::new(),
+            width,
+            cells,
         };
         panel.paint()?;
         Ok(panel)
@@ -205,44 +229,92 @@ impl Panel {
     }
 
     pub fn paint(&mut self) -> Result<()> {
-        self.cells.clear();
         self.popup.surface()?;
         let p = &self.popup;
         let ink = p.ink();
         let muted = p.muted();
         let shade = if p.light { 0 } else { 255 };
 
-        p.text(
-            "系统托盘",
-            [PAD_X + 2., 10., PANEL_W - PAD_X, 28.],
-            ink,
-            &self.title_font,
+        let header_color = if p.light {
+            [78, 86, 100, 230]
+        } else {
+            [190, 195, 206, 225]
+        };
+        if let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) {
+            let label = if entry.display_name.is_empty() {
+                "系统托盘"
+            } else {
+                entry.display_name.as_str()
+            };
+            p.text(
+                label,
+                [PAD_X, 9., self.width - PAD_X, 25.],
+                ink,
+                &self.title_font,
+            );
+        } else {
+            let show_count = !self.cells.is_empty();
+            let title_right = if show_count {
+                self.width - PAD_X - 24.
+            } else {
+                self.width - PAD_X
+            };
+            p.text(
+                "系统托盘",
+                [PAD_X, 9., title_right, 25.],
+                header_color,
+                &self.title_font,
+            );
+            if show_count {
+                let count = self.cells.len().to_string();
+                let count_color = if p.light {
+                    [102, 110, 124, 200]
+                } else {
+                    [156, 162, 174, 200]
+                };
+                p.text(
+                    &count,
+                    [self.width - PAD_X - 24., 9., self.width - PAD_X, 25.],
+                    count_color,
+                    &self.count_font,
+                );
+            }
+        }
+        p.tile(
+            [PAD_X, 28., self.width - PAD_X, 29.],
+            0.5,
+            [shade, shade, shade, if p.light { 14 } else { 16 }],
         );
 
         let mut icon_pass = Vec::new();
         if self.entries.is_empty() {
             p.text(
                 "暂无其他托盘应用",
-                [PAD_X, HEADER_H + 8., PANEL_W - PAD_X, HEADER_H + 38.],
+                [PAD_X, HEADER_H + 2., self.width - PAD_X, HEADER_H + 30.],
                 muted,
                 &self.empty_font,
             );
         } else {
-            for (index, entry) in self.entries.iter().take(COLS * 5).enumerate() {
-                let col = index % COLS;
-                let row = index / COLS;
-                let x = PAD_X + col as f32 * (CELL_W + GAP);
-                let y = HEADER_H + row as f32 * (CELL_H + GAP);
-                let rect = [x, y, x + CELL_W, y + CELL_H];
-                let bg = if self.pressed == Some(index) {
-                    [shade, shade, shade, if p.light { 34 } else { 42 }]
+            for (index, (entry, &rect)) in self.entries.iter().zip(&self.cells).enumerate() {
+                let (bg, border) = if self.pressed == Some(index) {
+                    (
+                        [shade, shade, shade, if p.light { 32 } else { 40 }],
+                        [shade, shade, shade, if p.light { 34 } else { 48 }],
+                    )
                 } else if self.hovered == Some(index) {
-                    [shade, shade, shade, if p.light { 20 } else { 28 }]
+                    (
+                        [shade, shade, shade, if p.light { 20 } else { 28 }],
+                        [shade, shade, shade, if p.light { 28 } else { 42 }],
+                    )
                 } else {
-                    [shade, shade, shade, if p.light { 8 } else { 11 }]
+                    (
+                        [shade, shade, shade, if p.light { 8 } else { 12 }],
+                        [shade, shade, shade, if p.light { 12 } else { 16 }],
+                    )
                 };
-                p.tile(rect, 9., bg);
-                let center = [x + CELL_W / 2., y + CELL_H / 2.];
+                p.tile(rect, 10., bg);
+                p.stroke(rect, 10., border);
+                let center = [rect[0] + CELL_W / 2., rect[1] + CELL_H / 2.];
                 let badge = centered_bounds(center, [ICON_SIZE; 2]);
                 match self.icons.get(&index) {
                     Some(TrayIcon::Artwork(image)) => {
@@ -273,7 +345,6 @@ impl Panel {
                         p.text(&initial, badge, ink, &self.badge_font);
                     }
                 }
-                self.cells.push(rect);
             }
         }
 
@@ -429,6 +500,44 @@ impl DockApps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_tray_labels_allow_account_details_but_exclude_other_apps() {
+        assert!(chat_tooltip_matches("QQ：在线\n帐号", &["QQ"]));
+        assert!(chat_tooltip_matches("微信", &["微信", "WeChat"]));
+        assert!(chat_tooltip_matches("wechat (2)", &["微信", "WeChat"]));
+        assert!(!chat_tooltip_matches("QQ音乐", &["QQ"]));
+        assert!(!chat_tooltip_matches("微信输入法", &["微信"]));
+        assert!(!chat_tooltip_matches("", &["微信"]));
+    }
+
+    #[test]
+    fn taskbar_status_distinguishes_attention_from_window_text() {
+        assert!(taskbar_requested_attention("已请求注意"));
+        assert!(taskbar_requested_attention("Attention requested"));
+        assert!(!taskbar_requested_attention("微信 - 1 个运行窗口"));
+        assert!(!taskbar_requested_attention(""));
+    }
+
+    #[test]
+    fn tray_grid_fits_visible_cells_and_wraps_after_four_columns() {
+        let (width, height, empty) = tray_grid(0);
+        assert_eq!((width, height), (148., 79.));
+        assert!(empty.is_empty());
+
+        let (width, height, one) = tray_grid(1);
+        assert_eq!((width, height), (108., 87.));
+        assert_eq!(one, [[34., 35., 74., 75.]]);
+
+        let (width, height, two) = tray_grid(2);
+        assert_eq!((width, height), (111., 87.));
+        assert_eq!(two, [[12., 35., 52., 75.], [59., 35., 99., 75.]]);
+
+        let (width, height, five) = tray_grid(5);
+        assert_eq!((width, height), (205., 134.));
+        assert_eq!(five[4], [12., 82., 52., 122.]);
+        assert_eq!(tray_grid(100).2.len(), MAX_COLS * MAX_ROWS);
+    }
     use crate::{appearance::App, shell::Indicator};
 
     fn tile(id: &str, title: &str, path: &str) -> Tile {
@@ -686,20 +795,89 @@ fn with_automation<T>(f: impl FnOnce(&IUIAutomation) -> Option<T>) -> Option<T> 
     result
 }
 
-fn tray_roots() -> Vec<HWND> {
+fn automation_roots(classes: &[PCWSTR]) -> Vec<HWND> {
     let mut roots = Vec::new();
-    for class in [
-        w!("Shell_TrayWnd"),
-        w!("TopLevelWindowForOverflowXamlIsland"),
-        w!("NotifyIconOverflowWindow"),
-    ] {
+    for &class in classes {
         if let Ok(hwnd) = unsafe { FindWindowW(class, None) }
             && !hwnd.0.is_null()
         {
+            // On Windows 11 the hidden taskbar has an empty UIA tree. Its XAML
+            // child still exposes the actual tray buttons and their Invoke action.
+            if !unsafe { IsWindowVisible(hwnd).as_bool() }
+                && let Ok(bridge) = unsafe {
+                    FindWindowExW(Some(hwnd), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
+                }
+            {
+                roots.push(bridge);
+            }
             roots.push(hwnd);
         }
     }
     roots
+}
+
+fn tray_roots() -> Vec<HWND> {
+    automation_roots(&[w!("Shell_TrayWnd"), w!("TopLevelWindowForOverflowXamlIsland"), w!("NotifyIconOverflowWindow")])
+}
+
+pub(crate) fn taskbar_attention(app_id: &str) -> Option<bool> {
+    with_automation(|automation| {
+        let id = format!("Appid: {app_id}");
+        let condition = unsafe {
+            automation
+                .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id.as_str()))
+        }
+        .ok()?;
+        let buttons = unsafe {
+            automation.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &VARIANT::from(UIA_ButtonControlTypeId.0),
+            )
+        }
+        .ok()?;
+        for window in automation_roots(&[w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")]) {
+            let Ok(root) = (unsafe { automation.ElementFromHandle(window) }) else {
+                continue;
+            };
+            if let Ok(button) = unsafe { root.FindFirst(TreeScope_Descendants, &condition) }
+                && let Ok(help) = unsafe { button.CurrentHelpText() }
+            {
+                return Some(taskbar_requested_attention(&help.to_string()));
+            }
+            let Ok(elements) = (unsafe { root.FindAll(TreeScope_Descendants, &buttons) }) else {
+                continue;
+            };
+            for index in 0..unsafe { elements.Length() }.unwrap_or_default() {
+                let Ok(button) = (unsafe { elements.GetElement(index) }) else {
+                    continue;
+                };
+                let Ok(name) = (unsafe { button.CurrentName() }) else {
+                    continue;
+                };
+                let name = name.to_string();
+                if unsafe { button.CurrentAutomationId() }
+                    .is_ok_and(|value| value.to_string().starts_with("Appid: "))
+                    && ["微信", "WeChat", "Weixin"].iter().any(|prefix| {
+                        name == *prefix
+                            || name.strip_prefix(prefix)
+                                .is_some_and(|suffix| suffix.starts_with(" - "))
+                    })
+                    && let Ok(help) = unsafe { button.CurrentHelpText() }
+                {
+                    return Some(taskbar_requested_attention(&help.to_string()));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn taskbar_requested_attention(help: &str) -> bool {
+    let help = help.trim();
+    matches!(help, "已请求注意" | "已要求注意" | "已要求關注")
+        || ["attention requested", "requested attention", "requires attention"]
+            .iter()
+            .any(|label| help.eq_ignore_ascii_case(label))
 }
 
 struct TrayBridge {
@@ -810,7 +988,7 @@ fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Vec<TrayEntry
         .collect()
 }
 
-fn find_item(automation: &IUIAutomation, target: &str) -> Option<IUIAutomationElement> {
+fn find_item(automation: &IUIAutomation, matches: impl Fn(&str) -> bool) -> Option<IUIAutomationElement> {
     let condition = unsafe {
         automation.CreatePropertyCondition(
             UIA_AutomationIdPropertyId,
@@ -833,7 +1011,7 @@ fn find_item(automation: &IUIAutomation, target: &str) -> Option<IUIAutomationEl
             let Ok(name) = (unsafe { item.CurrentName() }) else {
                 continue;
             };
-            if name.to_string().trim().eq_ignore_ascii_case(target) {
+            if matches(name.to_string().trim()) {
                 return Some(item);
             }
         }
@@ -851,11 +1029,26 @@ fn find_item_retry(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(35));
         }
-        if let Some(item) = find_item(automation, target) {
+        if let Some(item) = find_item(automation, |name| name.eq_ignore_ascii_case(target)) {
             return Some(item);
         }
     }
     None
+}
+
+pub(crate) fn invoke_chat(labels: &[&str]) -> bool {
+    with_automation(|automation| {
+        let item = find_item(automation, |name| chat_tooltip_matches(name, labels))?;
+        let pattern = unsafe { item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.ok()?;
+        unsafe { pattern.Invoke() }.ok()
+    }).is_some()
+}
+
+fn chat_tooltip_matches(tooltip: &str, labels: &[&str]) -> bool {
+    labels.iter().any(|label| {
+        tooltip.get(..label.len()).is_some_and(|head| head.eq_ignore_ascii_case(label))
+            && tooltip[label.len()..].chars().next().is_none_or(|c| c.is_whitespace() || matches!(c, ':' | '：' | '(' | '（'))
+    })
 }
 
 pub fn invoke_icon(target: &str) -> bool {

@@ -20,6 +20,7 @@ use windows::{
             Gdi::*,
             Imaging::*,
         },
+        Storage::Xps::{PRINT_WINDOW_FLAGS, PW_CLIENTONLY, PrintWindow},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         System::WinRT::{
             Composition::ICompositorDesktopInterop, CreateDispatcherQueueController, DQTAT_COM_STA,
@@ -30,7 +31,7 @@ use windows::{
             Shell::SHCreateMemStream,
             WindowsAndMessaging::{
                 DI_NORMAL, DrawIconEx, HICON, ULW_ALPHA, UPDATELAYEREDWINDOWINFO,
-                UpdateLayeredWindowIndirect,
+                PW_RENDERFULLCONTENT, UpdateLayeredWindowIndirect,
             },
         },
     },
@@ -256,6 +257,7 @@ struct Dib {
     dc: HDC,
     bitmap: HBITMAP,
     previous: HGDIOBJ,
+    pixels: *mut u32,
 }
 
 impl Dib {
@@ -295,8 +297,38 @@ impl Dib {
                 dc,
                 bitmap,
                 previous,
+                pixels: pixels.cast(),
             })
         }
+    }
+
+    fn show(
+        &self,
+        hwnd: HWND,
+        origin: POINT,
+        size: &SIZE,
+        region: Option<&RECT>,
+        alpha: u8,
+    ) -> Result<()> {
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let source = POINT::default();
+        let info = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            pptDst: &origin,
+            psize: size,
+            hdcSrc: self.dc,
+            pptSrc: &source,
+            pblend: &blend,
+            dwFlags: ULW_ALPHA,
+            prcDirty: region.map_or(std::ptr::null(), std::ptr::from_ref),
+            ..Default::default()
+        };
+        unsafe { UpdateLayeredWindowIndirect(hwnd, &info).ok() }
     }
 }
 
@@ -307,6 +339,51 @@ impl Drop for Dib {
             let _ = DeleteObject(self.bitmap.into());
             let _ = DeleteDC(self.dc);
         }
+    }
+}
+
+pub struct LayerBuffer {
+    dib: Dib,
+    size: SIZE,
+}
+
+impl LayerBuffer {
+    pub fn new((width, height): (i32, i32)) -> Result<Self> {
+        Ok(Self {
+            dib: Dib::new(width, height)?,
+            size: SIZE {
+                cx: width,
+                cy: height,
+            },
+        })
+    }
+
+    pub fn size(&self) -> (i32, i32) {
+        (self.size.cx, self.size.cy)
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        let len = self.size.cx as usize * self.size.cy as usize;
+        // The top-down 32-bit DIB is owned exclusively by this buffer.
+        unsafe { std::slice::from_raw_parts_mut(self.dib.pixels, len) }
+    }
+
+    pub fn copy_to(&self, bitmap: &ID2D1Bitmap) -> Result<()> {
+        unsafe { bitmap.CopyFromMemory(None, self.dib.pixels.cast(), self.size.cx as u32 * 4) }
+    }
+
+    pub fn capture_client_corner(&mut self, hwnd: HWND) -> bool {
+        self.pixels_mut().fill(0);
+        let flags = PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT);
+        unsafe {
+            let captured = PrintWindow(hwnd, self.dib.dc, flags).as_bool();
+            let _ = GdiFlush();
+            captured
+        }
+    }
+
+    pub fn show(&self, hwnd: HWND, origin: POINT) -> Result<()> {
+        self.dib.show(hwnd, origin, &self.size, None, 255)
     }
 }
 
@@ -859,6 +936,28 @@ impl Drawing {
         }
     }
 
+    pub fn empty_alpha_bitmap(&self, (width, height): (i32, i32)) -> Result<ID2D1Bitmap> {
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.,
+            dpiY: 96.,
+        };
+        unsafe {
+            self.target.CreateBitmap(
+                D2D_SIZE_U {
+                    width: width as u32,
+                    height: height as u32,
+                },
+                None,
+                0,
+                &properties,
+            )
+        }
+    }
+
     pub fn rounded_bitmap(&self, bitmap: &ID2D1Bitmap, bounds: [f32; 4], radius: f32) {
         use windows_numerics::Matrix3x2;
         let size = unsafe { bitmap.GetSize() };
@@ -1003,25 +1102,7 @@ impl Drawing {
         region: Option<&RECT>,
         alpha: u8,
     ) -> Result<()> {
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: alpha,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-        let source = POINT::default();
-        let info = UPDATELAYEREDWINDOWINFO {
-            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
-            pptDst: &origin,
-            psize: &self.size,
-            hdcSrc: self.dib.dc,
-            pptSrc: &source,
-            pblend: &blend,
-            dwFlags: ULW_ALPHA,
-            prcDirty: region.map_or(std::ptr::null(), std::ptr::from_ref),
-            ..Default::default()
-        };
-        unsafe { UpdateLayeredWindowIndirect(hwnd, &info).ok() }
+        self.dib.show(hwnd, origin, &self.size, region, alpha)
     }
 }
 

@@ -2,7 +2,7 @@ mod view;
 
 use crate::{
     app_runtime::Feature,
-    appearance::{App, Controls, Settings},
+    appearance::{App, Controls, Season, Settings},
     desktop::Window,
     quick_controls::Panel,
     shell::{self, Icon},
@@ -56,6 +56,7 @@ enum Hit {
     Bell,
     Startup,
     Theme(u8),
+    DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
     Exit,
@@ -88,6 +89,7 @@ pub enum Action {
     Bell,
     Startup,
     Theme(u8),
+    DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
     Appearance(Controls, bool),
@@ -347,6 +349,14 @@ impl AppWindow {
     }
 
     pub fn poll(&mut self, now: Instant, model: &Model<'_>) -> Result<()> {
+        if model.enabled
+            && model.settings.preferences.dock_season() != Season::Off
+            && self.state.feature == Feature::Dock
+            && self.state.section == Section::Appearance
+            && !unsafe { IsIconic(self.hwnd()).as_bool() }
+        {
+            self.invalidate();
+        }
         if let Some(lighting) = &mut self.lighting {
             if lighting.poll(now).is_err() {
                 self.lighting = None;
@@ -386,7 +396,7 @@ impl AppWindow {
     }
 
     fn scan_catalog(&mut self) {
-        if self.catalog_job.is_some() || !self.state.catalog.is_empty() {
+        if self.catalog_job.is_some() {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(1);
@@ -849,6 +859,7 @@ impl AppWindow {
             Hit::Bell => Some(Action::Bell),
             Hit::Startup => Some(Action::Startup),
             Hit::Theme(theme) => Some(Action::Theme(theme)),
+            Hit::DockSeason(season) => Some(Action::DockSeason(season)),
             Hit::WaveStyle(style) => Some(Action::WaveStyle(style)),
             Hit::WaveColorFromCover => Some(Action::WaveColorFromCover),
             Hit::Exit => Some(Action::Exit),

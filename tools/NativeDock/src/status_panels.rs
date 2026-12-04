@@ -2,7 +2,9 @@ use crate::{
     popup::{self, Popup},
     shell, shell_actions,
 };
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         mpsc::{self, Receiver, TryRecvError},
@@ -93,13 +95,103 @@ pub(crate) struct NoticeStatus {
     loaded: bool,
 }
 
+pub(crate) const SEEN_FILE: &str = "dock-notices-seen.json";
+
+#[derive(Clone, Copy, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub(crate) struct NoticeKey {
+    id: u32,
+    created: i64,
+}
+
+impl NoticeStatus {
+    fn matching<'a, 'b>(
+        &'a self,
+        tile: &'b shell::Tile,
+        match_name: bool,
+    ) -> impl Iterator<Item = &'a Notice> + use<'a, 'b> {
+        let launch_id = tile.app.launch_item.strip_prefix("shell:AppsFolder\\");
+        self.rows.iter().filter(move |notice| {
+            notice.app_id.as_deref().is_some_and(|id| {
+                id.eq_ignore_ascii_case(&tile.app.id)
+                    || launch_id.is_some_and(|launch_id| launch_id.eq_ignore_ascii_case(id))
+                    || tile.windows.iter().any(|window| {
+                        window
+                            .app_id
+                            .as_deref()
+                            .is_some_and(|window_id| window_id.eq_ignore_ascii_case(id))
+                    })
+                    || (id.eq_ignore_ascii_case("Tencent.QQMusic")
+                        && crate::unread_badge::tile_matches(tile, &["qqmusic"]))
+            }) || (match_name && notice.app.trim().eq_ignore_ascii_case(tile.app.name.trim()))
+        })
+    }
+
+    pub fn for_tile<'a>(
+        &'a self,
+        tile: &shell::Tile,
+        match_name: bool,
+        seen: &HashSet<NoticeKey>,
+    ) -> (usize, Option<&'a str>) {
+        let mut matching = self
+            .matching(tile, match_name)
+            .filter(|notice| !seen.contains(&notice.key()));
+        let Some(latest) = matching.next() else {
+            return (0, None);
+        };
+        let title = latest.preview_title.as_deref().or_else(|| {
+            (!(is_wechat_label(&latest.app) && is_wechat_label(&latest.title)))
+                .then_some(latest.title.as_str())
+        });
+        (1 + matching.count(), title)
+    }
+
+    pub(crate) fn acknowledge(
+        &self,
+        tile: &shell::Tile,
+        before: i64,
+        seen: &mut HashSet<NoticeKey>,
+    ) -> bool {
+        let count = seen.len();
+        seen.extend(
+            self.matching(tile, crate::unread_badge::is_messenger(tile))
+                .filter(|notice| notice.created <= before)
+                .map(Notice::key),
+        );
+        seen.len() != count
+    }
+
+    pub(crate) fn prune_seen(&self, seen: &mut HashSet<NoticeKey>) -> bool {
+        if !self.loaded
+            || self.access != Some(Access::Allowed)
+            || self.rows.is_empty()
+            || seen.is_empty()
+        {
+            return false;
+        }
+        let count = seen.len();
+        seen.retain(|key| self.rows.iter().any(|notice| notice.key() == *key));
+        seen.len() != count
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Notice {
     id: u32,
     created: i64,
     app: String,
+    app_id: Option<String>,
     title: String,
     body: String,
+    preview_title: Option<String>,
+}
+
+impl Notice {
+    fn key(&self) -> NoticeKey {
+        NoticeKey {
+            id: self.id,
+            created: self.created,
+        }
+    }
 }
 
 struct NoticeCard {
@@ -777,8 +869,13 @@ fn read_notifications() -> NoticeStatus {
 fn read_notice(notice: UserNotification) -> Option<Notice> {
     let id = notice.Id().ok()?;
     let created = notice.CreationTime().ok()?.UniversalTime;
-    let app = notice
-        .AppInfo()
+    let app_info = notice.AppInfo();
+    let app_id = app_info
+        .as_ref()
+        .ok()
+        .and_then(|app| app.AppUserModelId().ok())
+        .map(|id| id.to_string_lossy());
+    let app = app_info
         .and_then(|app| app.DisplayInfo())
         .and_then(|info| info.DisplayName())
         .ok()
@@ -796,13 +893,163 @@ fn read_notice(notice: UserNotification) -> Option<Notice> {
         .map(|element| element.to_string_lossy().trim().to_string())
         .filter(|element| !element.is_empty());
     let title = elements.next().unwrap_or_else(|| "通知".into());
+    let body = elements.collect::<Vec<_>>();
+    let preview_title = wechat_preview_title(&app, &title, &body);
     Some(Notice {
         id,
         created,
         app,
+        app_id,
         title,
-        body: elements.collect::<Vec<_>>().join(" "),
+        body: body.join(" "),
+        preview_title,
     })
+}
+
+fn is_wechat_label(name: &str) -> bool {
+    let name = name.trim();
+    name == "微信" || name.eq_ignore_ascii_case("WeChat") || name.eq_ignore_ascii_case("Weixin")
+}
+
+fn wechat_preview_title(app: &str, title: &str, rows: &[String]) -> Option<String> {
+    if !is_wechat_label(app) || !is_wechat_label(title) {
+        return None;
+    }
+    let conversation = rows.first()?;
+    if is_wechat_label(conversation)
+        || matches!(
+            conversation.as_str(),
+            "新消息" | "你有一条新消息" | "收到一条新消息" | "New message"
+        )
+    {
+        return None;
+    }
+    let sender = rows
+        .get(1)
+        .and_then(|message| {
+            message
+                .split_once(" : ")
+                .or_else(|| message.split_once("： "))
+        })
+        .map(|(sender, _)| sender.trim())
+        .filter(|sender| !sender.is_empty() && sender.chars().count() <= 24)
+        .filter(|sender| *sender != conversation);
+    Some(sender.map_or_else(
+        || conversation.clone(),
+        |sender| format!("{conversation} · {sender}"),
+    ))
+}
+
+#[cfg(test)]
+mod notification_tests {
+    use super::*;
+    use crate::appearance::App;
+
+    #[test]
+    fn wechat_preview_uses_conversation_and_sender_without_the_message() {
+        let group = ["项目群".into(), "小林 : 见附件".into()];
+        let direct = ["小林".into(), "见附件".into()];
+        let hidden = ["你有一条新消息".into()];
+        assert_eq!(
+            wechat_preview_title("微信", "微信", &group).as_deref(),
+            Some("项目群 · 小林")
+        );
+        assert_eq!(
+            wechat_preview_title("微信", "微信", &direct).as_deref(),
+            Some("小林")
+        );
+        assert_eq!(
+            wechat_preview_title("微信", "微信", &direct[..1]).as_deref(),
+            Some("小林")
+        );
+        assert_eq!(wechat_preview_title("微信", "微信", &hidden), None);
+        assert_eq!(wechat_preview_title("QQ", "微信", &group), None);
+    }
+
+    #[test]
+    fn qq_music_notifications_match_both_pins_and_running_executables() {
+        let toast = |app_id: &str, title: &str| Notice {
+            id: 0,
+            created: 0,
+            app: "Tencent".into(),
+            app_id: Some(app_id.into()),
+            title: title.into(),
+            body: String::new(),
+            preview_title: None,
+        };
+        let status = NoticeStatus {
+            rows: [
+                toast("QQ", "Chat"),
+                toast("Tencent.QQMusic", "Latest music notification"),
+                toast("Tencent.QQMusic", "Earlier music notification"),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let tile = |id, name, launch| shell::Tile {
+            app: App::new(id, name, launch),
+            windows: Vec::new(),
+            indicator: shell::Indicator::Closed,
+        };
+        let pinned = tile(
+            "Tencent.QQMusic",
+            "QQ音乐",
+            r"shell:AppsFolder\Tencent.QQMusic",
+        );
+        let path = r"C:\Tencent\QQMusic\QQMusic.exe";
+        let running = tile(path, "QQ音乐", path);
+        let chat = tile("QQ", "QQ", r"shell:AppsFolder\QQ");
+
+        for tile in [&pinned, &running] {
+            assert_eq!(
+                status.for_tile(tile, false, &HashSet::new()),
+                (2, Some("Latest music notification"))
+            );
+        }
+        assert_eq!(
+            status.for_tile(&chat, true, &HashSet::new()),
+            (1, Some("Chat"))
+        );
+    }
+
+    #[test]
+    fn acknowledging_a_visit_keeps_newer_notifications_and_other_apps() {
+        let toast = |app: &str, created, title: &str| Notice {
+            id: 1,
+            created,
+            app: app.into(),
+            app_id: Some(app.into()),
+            title: title.into(),
+            body: String::new(),
+            preview_title: None,
+        };
+        let status = NoticeStatus {
+            rows: [
+                toast("QQ", 30, "New QQ"),
+                toast("Other", 20, "Other app"),
+                toast("QQ", 10, "Old QQ"),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let tile = |id| shell::Tile {
+            app: App::new(id, id, id),
+            windows: Vec::new(),
+            indicator: shell::Indicator::Closed,
+        };
+        let mut seen = HashSet::new();
+        assert!(status.acknowledge(&tile("QQ"), 15, &mut seen));
+        assert_eq!(
+            status.for_tile(&tile("QQ"), false, &seen),
+            (1, Some("New QQ"))
+        );
+        assert_eq!(
+            status.for_tile(&tile("Other"), false, &seen),
+            (1, Some("Other app"))
+        );
+        assert!(status.acknowledge(&tile("QQ"), 30, &mut seen));
+        assert_eq!(status.for_tile(&tile("QQ"), false, &seen), (0, None));
+    }
 }
 
 fn notice_time(created: i64, today: SYSTEMTIME) -> String {

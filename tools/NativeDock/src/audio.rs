@@ -4,7 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WasapiError, WaveFormat};
 
@@ -19,14 +19,13 @@ struct CaptureState {
 
 pub struct Audio {
     state: Arc<CaptureState>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl Audio {
     pub fn start(player: u32) -> Self {
         let state = Arc::new(CaptureState::default());
         let shared = state.clone();
-        let worker = thread::spawn(move || {
+        thread::spawn(move || {
             if let Err(error) = capture(player, &shared) {
                 let code = match error {
                     WasapiError::Windows(error) => error.code().0,
@@ -35,10 +34,7 @@ impl Audio {
                 *shared.error.lock().unwrap() = Some(code);
             }
         });
-        Self {
-            state,
-            worker: Some(worker),
-        }
+        Self { state }
     }
 
     pub fn spectrum(&self) -> [f32; BANDS] {
@@ -63,9 +59,6 @@ impl Audio {
 impl Drop for Audio {
     fn drop(&mut self) {
         self.state.stop.store(true, Relaxed);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
     }
 }
 

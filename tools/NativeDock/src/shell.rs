@@ -10,7 +10,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, SIZE},
+        Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, PROPERTYKEY, RECT, SIZE},
         Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringEx, NORM_IGNORECASE},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
@@ -32,6 +32,7 @@ use windows::{
             WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
         },
         UI::{
+            Input::KeyboardAndMouse::IsWindowEnabled,
             Shell::{
                 PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
                 *,
@@ -212,6 +213,14 @@ impl OpenWindow {
     pub fn valid(&self) -> bool {
         owner(self.handle) == self.owner
     }
+
+    pub fn visible(&self) -> bool {
+        self.valid() && unsafe { IsWindowVisible(self.handle).as_bool() }
+    }
+
+    pub fn app_process(&self) -> u32 {
+        self.app_process
+    }
 }
 
 fn app_id(hwnd: HWND) -> Option<String> {
@@ -246,23 +255,44 @@ fn same(a: Option<&str>, b: Option<&str>) -> bool {
     a.zip(b).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
-fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
+fn dock_dialog(hwnd: HWND, class: &str, ex_style: u32, minimized: bool) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    if ex_style & (WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0
+        || style & WS_CAPTION.0 != WS_CAPTION.0
+        || !(class == "#32770"
+            || ex_style & WS_EX_DLGMODALFRAME.0 != 0
+            || style & WS_SYSMENU.0 != 0)
+    {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    minimized
+        || (unsafe { GetWindowRect(hwnd, &mut bounds) }.is_ok()
+            && bounds.right - bounds.left >= 160
+            && bounds.bottom - bounds.top >= 72)
+}
+
+fn snapshot(include_hidden: bool, recover_dialogs: bool) -> Vec<OpenWindow> {
     struct Search {
         windows: Vec<OpenWindow>,
+        dialogs: Vec<(OpenWindow, Option<HWND>)>,
         processes: HashMap<u32, Process>,
         include_hidden: bool,
+        recover_dialogs: bool,
         own: u32,
     }
     unsafe extern "system" fn visit(hwnd: HWND, arg: LPARAM) -> BOOL {
         let search = unsafe { &mut *(arg.0 as *mut Search) };
         let minimized = unsafe { IsIconic(hwnd).as_bool() };
-        if !search.include_hidden && !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+        if !search.include_hidden && !visible {
             return true.into();
         }
         let mut class = [0u16; 64];
         unsafe { GetClassNameW(hwnd, &mut class) };
         let class = string(&class);
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let ex_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        let app_window = ex_style & WS_EX_APPWINDOW.0 != 0;
         // WeChat's tray callback has a caption and a large rectangle, but is never a user window.
         if matches!(
             class.as_str(),
@@ -273,11 +303,25 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
                 | "Dwm"
                 | "Windows.UI.Core.CoreWindow"
         ) || class.ends_with("WxTrayIconMessageWindowClass")
-            || style & WS_EX_TOOLWINDOW.0 != 0
-            || (style & WS_EX_NOACTIVATE.0 != 0 && style & WS_EX_APPWINDOW.0 == 0)
-            || (style & WS_EX_APPWINDOW.0 == 0 && unsafe { GetWindow(hwnd, GW_OWNER).is_ok() })
+            || (ex_style & WS_EX_NOACTIVATE.0 != 0 && !app_window)
         {
             return true.into();
+        }
+        let owned = unsafe { GetWindow(hwnd, GW_OWNER) }.ok();
+        let omitted = ex_style & WS_EX_TOOLWINDOW.0 != 0 || (!app_window && owned.is_some());
+        if omitted
+            && !(search.recover_dialogs && visible && dock_dialog(hwnd, &class, ex_style, minimized))
+        {
+            return true.into();
+        }
+        if !minimized && ex_style & WS_EX_LAYERED.0 != 0 && !app_window {
+            let mut bounds = RECT::default();
+            // Some media players expose a one-pixel artwork surface with the main window's title.
+            if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_ok()
+                && (bounds.right - bounds.left <= 1 || bounds.bottom - bounds.top <= 1)
+            {
+                return true.into();
+            }
         }
         let pid = owner(hwnd);
         if pid == 0 || pid == search.own {
@@ -327,23 +371,71 @@ fn snapshot(include_hidden: bool) -> Vec<OpenWindow> {
             .processes
             .entry(app_process)
             .or_insert_with(|| process(app_process));
-        search.windows.push(OpenWindow {
+        // QQ NT also titles its small, borderless notification surfaces "QQ".
+        if !minimized && !app_window && class == "Chrome_WidgetWin_1"
+            && info.image.as_deref().and_then(file_name).is_some_and(|name| name.eq_ignore_ascii_case("QQ.exe"))
+            && unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 } & WS_CAPTION.0 == 0
+        {
+            let mut bounds = RECT::default();
+            let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as i32;
+            if unsafe { GetWindowRect(hwnd, &mut bounds) }.is_ok()
+                && (bounds.right - bounds.left) * 96 <= 96 * dpi
+                && (bounds.bottom - bounds.top) * 96 <= 64 * dpi
+            {
+                return true.into();
+            }
+        }
+        let window = OpenWindow {
             handle: hwnd,
             owner: pid,
             app_process,
             title,
             app_id: explicit.or_else(|| info.app_id.clone()),
             image: info.image.clone(),
-        });
+        };
+        if omitted {
+            let root = owned.map(|_| unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
+            search.dialogs.push((window, root));
+        } else {
+            search.windows.push(window);
+        }
         true.into()
     }
     let mut search = Search {
         windows: Vec::new(),
+        dialogs: Vec::new(),
         processes: HashMap::new(),
         include_hidden,
+        recover_dialogs,
         own: std::process::id(),
     };
     let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut search as *mut Search) as isize)) };
+    let mut replaced = HashSet::new();
+    let mut recovered = Vec::new();
+    for (dialog, root) in search.dialogs {
+        if let Some(main) =
+            root.and_then(|root| search.windows.iter().find(|window| window.handle == root))
+        {
+            if unsafe { IsWindowEnabled(main.handle).as_bool() } {
+                continue;
+            }
+            if main.owner == dialog.owner {
+                replaced.insert(main.handle.0 as usize);
+            }
+        } else if root.is_none()
+            && search
+                .windows
+                .iter()
+                .any(|window| window.owner == dialog.owner)
+        {
+            continue;
+        }
+        recovered.push(dialog);
+    }
+    search
+        .windows
+        .retain(|window| !replaced.contains(&(window.handle.0 as usize)));
+    search.windows.extend(recovered);
     search.windows
 }
 
@@ -439,7 +531,7 @@ fn pin_exists(app: &App) -> bool {
 }
 
 pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
-    let windows = snapshot(false);
+    let windows = snapshot(false, true);
     let foreground = unsafe { GetForegroundWindow() };
     let mut tiles = vec![Tile::new(App::new(SETTINGS_ID, "Pudding · Dock 设置", ""))];
     tiles[0].indicator = Indicator::Background;
@@ -721,7 +813,7 @@ pub fn app_is_running(app: &App) -> bool {
         return true;
     }
     // Explorer's shell process runs even when every File Explorer window is closed.
-    snapshot(!explorer).iter().any(|window| {
+    snapshot(!explorer, false).iter().any(|window| {
         window.valid()
             && (matches_window(app, window)
                 || same_package(app, window)
@@ -844,7 +936,7 @@ pub fn background_apps() -> Vec<App> {
     let root = std::env::var("SystemRoot")
         .unwrap_or_else(|_| "C:\\Windows".into())
         .to_lowercase();
-    let visible: HashSet<_> = snapshot(false)
+    let visible: HashSet<_> = snapshot(false, false)
         .into_iter()
         .filter_map(|window| window.image)
         .map(|name| name.to_lowercase())
@@ -1097,15 +1189,33 @@ pub fn start_foreground() -> bool {
     })
 }
 
-pub fn activate_running(tile: &Tile) -> bool {
-    let foreground = unsafe { GetForegroundWindow() };
-    for window in tile.windows.iter().filter(|window| window.valid()) {
-        if window.handle == foreground && !unsafe { IsIconic(window.handle).as_bool() } {
-            let _ = unsafe { ShowWindowAsync(window.handle, SW_MINIMIZE) };
-            return true;
-        }
+pub fn chat_tray_labels(app: &App) -> Option<&'static [&'static str]> {
+    let exe = app.image_path.as_deref().and_then(file_name)
+        .or_else(|| file_name(&app.launch_item))?;
+    if exe.eq_ignore_ascii_case("QQ.exe") {
+        Some(&["QQ"])
+    } else if exe.eq_ignore_ascii_case("Weixin.exe") || exe.eq_ignore_ascii_case("WeChat.exe") {
+        Some(&["微信", "WeChat", "Weixin"])
+    } else {
+        None
     }
-    if let Some(window) = tile.windows.iter().find(|window| window.valid()) {
+}
+
+pub fn activate_running(tile: &Tile, toggle: bool) -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    let mut windows = tile.windows.iter().filter(|window| window.visible());
+    if let Some(active) = windows.clone().find(|window| {
+        window.handle == foreground && !unsafe { IsIconic(window.handle).as_bool() }
+    }) {
+        if toggle {
+            let _ = unsafe { ShowWindowAsync(active.handle, SW_MINIMIZE) };
+        }
+        return true;
+    }
+    if chat_tray_labels(&tile.app).is_some() {
+        return false;
+    }
+    if let Some(window) = windows.next() {
         desktop::activate(window.handle);
         true
     } else {
@@ -1128,8 +1238,28 @@ impl AppLaunch {
 }
 
 pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<AppLaunch> {
+    if let Some(labels) = chat_tray_labels(app)
+        && (reopen_background || app_is_running(app))
+    {
+        if crate::tray_overflow::invoke_chat(labels) {
+            return Ok(AppLaunch::default());
+        }
+        if let Some(window) = snapshot(false, true).iter().find(|window| matches_window(app, window) && window.visible()) {
+            desktop::activate(window.handle);
+            return Ok(AppLaunch::default());
+        }
+        // A QQ process can own several large, hidden windows and a second launch
+        // can open a separate login. Only the app's tray action can choose here.
+        if !reopen_background || app_is_running(app) {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL,
+                "未找到应用的托盘入口",
+            ));
+        }
+        return launch_app(app);
+    }
     if reopen_background
-        && let Some(window) = snapshot(true)
+        && let Some(window) = snapshot(true, false)
             .iter()
             .find(|window| matches_window(app, window) && window.valid())
         && unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool()

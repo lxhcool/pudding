@@ -1,6 +1,9 @@
 mod netease;
 
-use crate::{desktop, shell};
+use crate::{
+    desktop,
+    shell::{self, Tile},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
     ffi::OsStr,
@@ -53,12 +56,96 @@ pub struct Track {
     pub cover: Arc<[u8]>,
 }
 
+#[derive(Clone)]
+pub enum Player {
+    NetEase(u32),
+    System { id: Arc<str>, session: Session },
+}
+
+impl Player {
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NetEase(a), Self::NetEase(b)) => a == b,
+            (Self::System { id: a, .. }, Self::System { id: b, .. }) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        }
+    }
+
+    pub fn matches_tile(&self, tile: &Tile) -> bool {
+        match self {
+            Self::NetEase(pid) => {
+                tile.windows.iter().any(|window| window.owner == *pid)
+                    || tile.app.image_path.as_deref().is_some_and(is_netease)
+            }
+            Self::System { id, .. } => {
+                id.eq_ignore_ascii_case(&tile.app.id)
+                    || tile
+                        .app
+                        .launch_item
+                        .strip_prefix("shell:AppsFolder\\")
+                        .is_some_and(|app_id| id.eq_ignore_ascii_case(app_id))
+                    || self.matches_image(tile.app.image_path.as_deref())
+                    || tile
+                        .windows
+                        .iter()
+                        .any(|window| self.matches_window(window))
+            }
+        }
+    }
+
+    pub fn matches_window(&self, window: &shell::OpenWindow) -> bool {
+        match self {
+            Self::NetEase(pid) => window.owner == *pid,
+            Self::System { id, .. } => {
+                window
+                    .app_id
+                    .as_deref()
+                    .is_some_and(|app_id| id.eq_ignore_ascii_case(app_id))
+                    || self.matches_image(window.image.as_deref())
+            }
+        }
+    }
+
+    fn matches_image(&self, image: Option<&str>) -> bool {
+        let Self::System { id, .. } = self else {
+            return false;
+        };
+        image.is_some_and(|image| {
+            id.eq_ignore_ascii_case(image)
+                || Path::new(image)
+                    .file_name()
+                    .and_then(|file| file.to_str())
+                    .is_some_and(|file| {
+                        id.eq_ignore_ascii_case(file)
+                            || (id.eq_ignore_ascii_case("Tencent.QQMusic")
+                                && file.eq_ignore_ascii_case("QQMusic.exe"))
+                    })
+                || Path::new(image)
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| id.eq_ignore_ascii_case(stem))
+        })
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::NetEase(_) => "网易云音乐",
+            Self::System { id, .. } => id,
+        }
+    }
+}
+
+pub struct Reading {
+    pub player: Player,
+    pub track: Option<Track>,
+}
+
 enum Request {
     Read {
-        pid: u32,
+        native_pid: u32,
     },
     Control {
-        pid: u32,
+        player: Player,
         window: isize,
         command: Command,
         playing: bool,
@@ -66,8 +153,8 @@ enum Request {
 }
 
 pub enum Reply {
-    Track(u32, Option<Track>),
-    Completed(u32, bool),
+    Read(Option<Reading>),
+    Completed(Player, bool),
 }
 
 pub struct Controller {
@@ -101,9 +188,9 @@ impl Controller {
         }
     }
 
-    pub fn read(&mut self, pid: u32) {
-        if !self.reading && pid != 0 {
-            self.reading = self.metadata.try_send(Request::Read { pid }).is_ok();
+    pub fn read(&mut self, native_pid: u32) {
+        if !self.reading {
+            self.reading = self.metadata.try_send(Request::Read { native_pid }).is_ok();
         }
     }
 
@@ -111,15 +198,18 @@ impl Controller {
         self.pending != 0
     }
 
-    pub fn dispatch(&mut self, pid: u32, window: HWND, command: Command, playing: bool) -> bool {
-        if pid == 0 {
-            return false;
-        }
+    pub fn dispatch(
+        &mut self,
+        player: &Player,
+        window: Option<HWND>,
+        command: Command,
+        playing: bool,
+    ) -> bool {
         let queued = self
             .controls
             .try_send(Request::Control {
-                pid,
-                window: window.0 as isize,
+                player: player.clone(),
+                window: window.map_or(0, |window| window.0 as isize),
                 command,
                 playing,
             })
@@ -133,7 +223,7 @@ impl Controller {
             Ok(reply) => {
                 match &reply {
                     Reply::Completed(..) => self.pending = self.pending.saturating_sub(1),
-                    Reply::Track(..) => self.reading = false,
+                    Reply::Read(..) => self.reading = false,
                 }
                 Some(reply)
             }
@@ -148,11 +238,9 @@ impl Controller {
 }
 
 fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
-    let mut manager = Manager::RequestAsync()
-        .and_then(|operation| operation.join())
-        .ok();
+    let mut manager = None;
     let mut netease = netease::Reader::default();
-    let mut last_cover = (String::new(), String::new(), Arc::default());
+    let mut last_cover = (String::new(), String::new(), String::new(), Arc::default());
     let mut presentation: Option<PresentationLease> = None;
     loop {
         if presentation
@@ -176,65 +264,44 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
         } else {
             break;
         };
-        let pid = match request {
-            Request::Read { pid } | Request::Control { pid, .. } => pid,
-        };
-        let image = shell::process_image(pid);
-        let netease_app = image.as_deref().is_some_and(is_netease);
-        if manager.is_none() {
-            manager = Manager::RequestAsync()
-                .and_then(|operation| operation.join())
-                .ok();
-        }
-        let session = manager.as_ref().and_then(|manager| {
-            image
-                .as_deref()
-                .and_then(|img| find_session(manager, img))
-                .or_else(|| manager.GetCurrentSession().ok())
-        });
         let reply = match request {
-            Request::Read { .. } => {
-                let track = if netease_app
-                    && let Some(img) = image.as_deref()
-                    && let Some(mut native) = netease.track(pid, img)
-                {
-                    native.playing = native
-                        .playing
-                        .or_else(|| session.as_ref().and_then(playback));
-                    Some(native)
-                } else {
-                    session
-                        .as_ref()
-                        .and_then(|session| read_track(session, &mut last_cover))
-                };
-                Reply::Track(pid, track)
-            }
+            Request::Read { native_pid } => Reply::Read(read_player(
+                media_manager(&mut manager),
+                native_pid,
+                &mut netease,
+                &mut last_cover,
+            )),
             Request::Control {
+                player,
                 window,
                 command,
                 playing,
-                ..
             } => {
-                let sent = session
-                    .as_ref()
-                    .is_some_and(|session| command_session(session, command, playing));
-                let hwnd = HWND(window as *mut _);
-                let sent = sent
-                    || (netease_app
-                        && (unsafe { GetForegroundWindow() == hwnd }
-                            && accessible::invoke(hwnd, command)
-                            || image.as_deref().is_some_and(|img| {
-                                fallback(
-                                    hwnd,
-                                    pid,
-                                    img,
-                                    command,
-                                    playing,
-                                    &mut netease,
-                                    &mut presentation,
-                                )
-                            })));
-                Reply::Completed(pid, sent)
+                let sent = match &player {
+                    Player::System { session, .. } => command_session(session, command, playing),
+                    Player::NetEase(pid) => {
+                        let hwnd = HWND(window as *mut _);
+                        let image = shell::process_image(*pid);
+                        media_manager(&mut manager)
+                            .and_then(|manager| netease_session(manager, image.as_deref()))
+                            .is_some_and(|session| command_session(&session, command, playing))
+                            || (shell::window_owner(hwnd) == *pid
+                                && (unsafe { GetForegroundWindow() == hwnd }
+                                    && accessible::invoke(hwnd, command)
+                                    || image.as_deref().is_some_and(|img| {
+                                        fallback(
+                                            hwnd,
+                                            *pid,
+                                            img,
+                                            command,
+                                            playing,
+                                            &mut netease,
+                                            &mut presentation,
+                                        )
+                                    })))
+                    }
+                };
+                Reply::Completed(player, sent)
             }
         };
         if output.send(reply).is_err() {
@@ -250,62 +317,151 @@ pub(crate) fn is_netease(image: &str) -> bool {
         .is_some_and(|leaf| leaf.eq_ignore_ascii_case("cloudmusic.exe"))
 }
 
-fn find_session(manager: &Manager, image: &str) -> Option<Session> {
-    let sessions = manager.GetSessions().ok()?;
-    let file = Path::new(image).file_name()?.to_str()?;
-    let stem = Path::new(file).file_stem()?.to_str()?;
-    let mut exact = Vec::new();
-    let mut matched = Vec::new();
-    for session in sessions {
-        let Ok(id) = session.SourceAppUserModelId() else {
-            continue;
-        };
-        let id = id.to_string_lossy();
-        if id.eq_ignore_ascii_case(image) {
-            exact.push(session);
-        } else if id.eq_ignore_ascii_case(file)
-            || id.eq_ignore_ascii_case(stem)
-            || id.eq_ignore_ascii_case("NetEase.CloudMusic")
-            || id.to_ascii_lowercase().contains("cloudmusic")
-        {
-            matched.push(session);
+fn media_manager(manager: &mut Option<Manager>) -> Option<&Manager> {
+    if manager.is_none() {
+        *manager = Manager::RequestAsync()
+            .and_then(|operation| operation.join())
+            .ok();
+    }
+    manager.as_ref()
+}
+
+fn is_netease_source(id: &str, image: Option<&str>) -> bool {
+    id.eq_ignore_ascii_case("NetEase.CloudMusic")
+        || id.eq_ignore_ascii_case("cloudmusic")
+        || is_netease(id)
+        || image.is_some_and(|image| id.eq_ignore_ascii_case(image))
+}
+
+fn netease_session(manager: &Manager, image: Option<&str>) -> Option<Session> {
+    let mut sessions = manager.GetSessions().ok()?.into_iter().filter(|session| {
+        session
+            .SourceAppUserModelId()
+            .is_ok_and(|id| is_netease_source(&id.to_string_lossy(), image))
+    });
+    let first = sessions.next()?;
+    sessions.next().is_none().then_some(first)
+}
+
+fn current_session(manager: &Manager) -> Option<(Session, bool)> {
+    let current = manager.GetCurrentSession().ok().and_then(|session| {
+        let playing = playback(&session)?;
+        Some((session, playing))
+    });
+    if current.as_ref().is_some_and(|(_, playing)| *playing) {
+        return current;
+    }
+    let mut paused = current;
+    if let Ok(sessions) = manager.GetSessions() {
+        for session in sessions {
+            match playback(&session) {
+                Some(true) => return Some((session, true)),
+                Some(false) if paused.is_none() => paused = Some((session, false)),
+                _ => {}
+            }
         }
     }
-    if exact.is_empty() && matched.len() == 1 {
-        matched.pop()
-    } else if exact.len() == 1 {
-        exact.pop()
-    } else {
-        None
+    paused
+}
+
+fn read_player(
+    manager: Option<&Manager>,
+    native_pid: u32,
+    netease: &mut netease::Reader,
+    last_cover: &mut (String, String, String, Arc<[u8]>),
+) -> Option<Reading> {
+    let system = manager
+        .and_then(current_session)
+        .and_then(|(session, playing)| {
+            let id = session.SourceAppUserModelId().ok()?.to_string_lossy();
+            Some((id, session, playing))
+        });
+    if native_pid != 0 {
+        let image = shell::process_image(native_pid);
+        let system_is_netease = system
+            .as_ref()
+            .is_some_and(|(id, _, _)| is_netease_source(id, image.as_deref()));
+        if system_is_netease || system.as_ref().is_none_or(|(_, _, playing)| !playing) {
+            let native = image
+                .as_deref()
+                .and_then(|image| netease.track(native_pid, image));
+            if system_is_netease
+                || system.is_none()
+                || native.as_ref().and_then(|track| track.playing) == Some(true)
+            {
+                let track = native
+                    .map(|mut track| {
+                        if system_is_netease {
+                            track.playing = track
+                                .playing
+                                .or_else(|| system.as_ref().map(|(_, _, playing)| *playing));
+                        }
+                        track
+                    })
+                    .or_else(|| {
+                        let (id, session, playing) =
+                            system.as_ref().filter(|_| system_is_netease)?;
+                        Some(read_track(session, id, *playing, last_cover))
+                    });
+                return Some(Reading {
+                    player: Player::NetEase(native_pid),
+                    track,
+                });
+            }
+        }
     }
+    let (id, session, playing) = system?;
+    let track = read_track(&session, &id, playing, last_cover);
+    Some(Reading {
+        player: Player::System {
+            id: id.into(),
+            session,
+        },
+        track: Some(track),
+    })
 }
 
 fn playback(session: &Session) -> Option<bool> {
     match session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()? {
         Playback::Playing => Some(true),
-        Playback::Paused | Playback::Stopped => Some(false),
+        Playback::Paused => Some(false),
         _ => None,
     }
 }
 
-fn read_track(session: &Session, last_cover: &mut (String, String, Arc<[u8]>)) -> Option<Track> {
-    let properties = session.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
-    let title = properties.Title().ok()?.to_string_lossy();
-    let artist = properties.Artist().ok()?.to_string_lossy();
-    if title.trim().is_empty() {
-        return None;
-    }
-    if last_cover.0 != title || last_cover.1 != artist {
+fn read_track(
+    session: &Session,
+    id: &str,
+    playing: bool,
+    last_cover: &mut (String, String, String, Arc<[u8]>),
+) -> Track {
+    let mut track = Track {
+        playing: Some(playing),
+        ..Default::default()
+    };
+    let Ok(properties) = session
+        .TryGetMediaPropertiesAsync()
+        .and_then(|operation| operation.join())
+    else {
+        return track;
+    };
+    track.title = properties
+        .Title()
+        .map_or_else(|_| String::new(), |title| title.to_string_lossy());
+    track.artist = properties
+        .Artist()
+        .map_or_else(|_| String::new(), |artist| artist.to_string_lossy());
+    if last_cover.0 != id || last_cover.1 != track.title || last_cover.2 != track.artist {
         let cover = read_cover(&properties).unwrap_or_default();
-        *last_cover = (title.clone(), artist.clone(), cover.into());
+        *last_cover = (
+            id.into(),
+            track.title.clone(),
+            track.artist.clone(),
+            cover.into(),
+        );
     }
-    Some(Track {
-        id: 0,
-        title,
-        artist,
-        playing: playback(session),
-        cover: last_cover.2.clone(),
-    })
+    track.cover = last_cover.3.clone();
+    track
 }
 
 fn read_cover(

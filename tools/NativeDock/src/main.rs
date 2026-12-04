@@ -14,11 +14,13 @@ mod lighting;
 mod media_control;
 mod media_preview;
 mod menus;
+mod notice_preview;
 mod pins;
 mod popup;
 mod quick_controls;
 mod quick_devices;
 mod quick_link;
+mod seasonal;
 mod shell;
 mod shell_actions;
 mod spectrum;
@@ -26,6 +28,7 @@ mod start_placement;
 mod status_panels;
 mod taskbar;
 mod tray_overflow;
+mod unread_badge;
 
 use audio::Audio;
 use desktop::{AppTile, Preview, Window};
@@ -180,6 +183,7 @@ impl Drop for Apartment {
 }
 
 struct Media {
+    player: Option<media_control::Player>,
     window: Option<HWND>,
     pid: u32,
     audio: Option<Audio>,
@@ -190,6 +194,7 @@ struct Media {
 impl Media {
     fn new() -> Self {
         Self {
+            player: None,
             window: None,
             pid: 0,
             audio: None,
@@ -203,11 +208,21 @@ impl Media {
             .window
             .is_none_or(|window| !unsafe { IsWindow(Some(window)).as_bool() })
         {
-            let source = desktop::player();
-            self.window = source.map(|(window, _)| window);
-            self.pid = source.map_or(0, |(_, pid)| pid);
-            self.audio = source.map(|(_, pid)| Audio::start(pid));
+            self.set_window(desktop::player());
         }
+        self.refresh_title()
+    }
+
+    fn set_window(&mut self, source: Option<(HWND, u32)>) {
+        self.window = source.map(|(window, _)| window);
+        let pid = source.map_or(0, |(_, pid)| pid);
+        if pid != self.pid {
+            self.pid = pid;
+            self.audio = (pid != 0).then(|| Audio::start(pid));
+        }
+    }
+
+    fn refresh_title(&mut self) -> bool {
         let title = self.window.map(desktop::window_title).unwrap_or_default();
         if title == self.title {
             return false;

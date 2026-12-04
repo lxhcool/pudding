@@ -1,15 +1,19 @@
 use super::{Area, Hit, Model, Section, State};
 use crate::{
     app_runtime::Feature,
-    appearance::App,
+    appearance::{App, Season},
     glyphs::Glyph,
     graphics::{Drawing, rgba_color},
     layout::{Hover, Layout},
     lighting::Snapshot,
     popup,
+    seasonal,
     shell::{self, Icon},
 };
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 use windows::{
     Win32::{
         Graphics::{Direct2D::ID2D1Bitmap, DirectWrite::*},
@@ -36,6 +40,7 @@ pub struct Frame {
     brand: ID2D1Bitmap,
     fonts: [IDWriteTextFormat; 7],
     symbols: [Glyph; 9],
+    seasonal_preview: RefCell<seasonal::Preview>,
 }
 
 #[derive(Default)]
@@ -97,6 +102,7 @@ impl Frame {
             brand,
             fonts,
             symbols,
+            seasonal_preview: RefCell::new(seasonal::Preview::default()),
         })
     }
 
@@ -114,6 +120,13 @@ impl Frame {
         let (width, height, scale) = self.geometry;
         let width = (width as f32) / scale;
         let height = (height as f32) / scale;
+        if state.feature != Feature::Dock
+            || state.section != Section::Appearance
+            || !model.enabled
+            || model.settings.preferences.dock_season() == Season::Off
+        {
+            self.seasonal_preview.get_mut().clear();
+        }
         self.canvas.begin(None, rgba_color(palette.bg))?;
         self.stage.set(None);
         areas.clear();
@@ -911,11 +924,50 @@ impl Paint<'_> {
             rgb(0xc8cad4),
         );
         self.text(
-            "移动鼠标到图标上体验悬停放大",
-            [x + 95., y + 15., r - 16., y + 38.],
+            "悬停图标预览放大",
+            [x + 95., y + 15., r - 335., y + 38.],
             1,
             rgb(0x9898a4),
         );
+        let season = model.settings.preferences.dock_season();
+        let effective_season = season.effective();
+        let auto_label = match (season, effective_season) {
+            (Season::Auto, Season::Spring) => "自动·春",
+            (Season::Auto, Season::Summer) => "自动·夏",
+            (Season::Auto, Season::Autumn) => "自动·秋",
+            (Season::Auto, Season::Winter) => "自动·冬",
+            _ => "自动",
+        };
+        self.text(
+            "四季",
+            [r - 326., y + 15., r - 295., y + 38.],
+            1,
+            rgb(0xc8cad4),
+        );
+        for (index, (choice, label)) in [
+            (Season::Auto, auto_label),
+            (Season::Off, "关闭"),
+            (Season::Spring, "春季"),
+            (Season::Summer, "夏季"),
+            (Season::Autumn, "秋季"),
+            (Season::Winter, "冬季"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let left = r - 274. + 43. * index as f32;
+            let (left, width) = if choice == Season::Auto { (left - 17., 58.) } else { (left, 41.) };
+            let bounds = [left, y + 13., left + width, y + 40.];
+            let hit = Hit::DockSeason(choice);
+            if season == choice {
+                self.box_(bounds, 6., rgb(0x204b3f), rgb(0x377661));
+            } else if self.active(hit) {
+                self.tile(bounds, 6., rgb(0x282c37));
+            }
+            self.center(label, bounds, 1, rgb(0xd0d3dc));
+            self.focus(hit, bounds);
+            self.hit(hit, bounds, true);
+        }
         let appearance = &model.settings.appearance;
         let pins: Vec<_> = model.settings.pins.iter().take(5).collect();
         let layout = Layout::new(
@@ -929,17 +981,18 @@ impl Paint<'_> {
         let top = y + 153.
             - (appearance.controls.bottom_gap as f32 * 0.76).max(8.)
             - layout.height as f32 * 0.76;
-        self.box_(
-            [
-                left,
-                top,
-                left + dock_width,
-                top + layout.height as f32 * 0.76,
-            ],
-            appearance.corner_radius as f32 * 0.76,
-            rgb(0x1d1e24),
-            rgb(0x464652),
-        );
+        let bounds = [left, top, left + dock_width, top + layout.height as f32 * 0.76];
+        let radius = appearance.corner_radius as f32 * 0.76;
+        self.box_(bounds, radius, rgb(0x1d1e24), rgb(0x464652));
+        if season != Season::Off {
+            let effects_top = (top - seasonal::BAND_HEIGHT * 0.76).max(y + 42.);
+            let _ = self.frame.seasonal_preview.borrow_mut().draw(
+                &self.frame.canvas,
+                self.scale([left, effects_top, left + dock_width, top]),
+                0.76 * self.scale,
+                effective_season,
+            );
+        }
         let pointer = f64::from((self.state.preview_x - left) / 0.76);
         let mut hover = vec![Hover::default(); pins.len() + 2];
         for (i, value) in hover.iter_mut().enumerate() {

@@ -3,7 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use windows::Win32::System::Com::CoCreateGuid;
+use windows::Win32::System::{Com::CoCreateGuid, SystemInformation::GetLocalTime};
 
 pub const DOCK_LOWER_PADDING: f64 = 2.;
 
@@ -99,6 +99,38 @@ impl Controls {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Season {
+    #[default]
+    Auto,
+    Spring,
+    Summer,
+    Autumn,
+    Winter,
+    #[serde(other)]
+    Off,
+}
+
+impl Season {
+    pub fn effective(self) -> Self {
+        if self == Self::Auto {
+            Self::for_month(unsafe { GetLocalTime() }.wMonth)
+        } else {
+            self
+        }
+    }
+
+    fn for_month(month: u16) -> Self {
+        match month {
+            3..=5 => Self::Spring,
+            6..=8 => Self::Summer,
+            9..=11 => Self::Autumn,
+            _ => Self::Winter,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Preferences {
@@ -110,6 +142,10 @@ pub struct Preferences {
     pub show_notification_bell: bool,
     #[serde(alias = "theme")]
     pub theme: u8,
+    #[serde(alias = "dockSeason")]
+    dock_season: Option<Season>,
+    #[serde(rename = "ChristmasDecorations", alias = "christmasDecorations")]
+    legacy_snowfall: Option<bool>,
     #[serde(alias = "hideWindowsTaskbar")]
     pub hide_windows_taskbar: bool,
     #[serde(alias = "autoHideDock")]
@@ -133,6 +169,8 @@ impl Default for Preferences {
             show_wallpaper_engine: true,
             show_notification_bell: true,
             theme: 0,
+            dock_season: None,
+            legacy_snowfall: None,
             hide_windows_taskbar: true,
             auto_hide_dock: false,
             smart_hide_dock: false,
@@ -141,6 +179,17 @@ impl Default for Preferences {
             wave_style: 0,
             wave_color_from_cover: false,
         }
+    }
+}
+
+impl Preferences {
+    pub fn dock_season(&self) -> Season {
+        self.dock_season
+            .unwrap_or(if self.legacy_snowfall == Some(false) {
+                Season::Off
+            } else {
+                Season::Auto
+            })
     }
 }
 
@@ -274,7 +323,7 @@ impl Settings {
         Ok(())
     }
 
-    fn save_json(&self, name: &str, data: &impl Serialize) -> std::io::Result<()> {
+    pub(crate) fn save_json(&self, name: &str, data: &impl Serialize) -> std::io::Result<()> {
         use std::io::Write;
         fs::create_dir_all(&self.root)?;
         let id = unsafe { CoCreateGuid() }
@@ -341,4 +390,37 @@ fn read<T: DeserializeOwned>(path: &Path) -> Option<T> {
 
 fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Preferences, Season, parse};
+
+    #[test]
+    fn seasonal_setting_defaults_to_auto_and_respects_an_explicit_choice() {
+        assert_eq!(Preferences::default().dock_season(), Season::Auto);
+        let legacy = parse::<Preferences>(r#"{"ChristmasDecorations":true}"#).unwrap();
+        assert_eq!(legacy.dock_season(), Season::Auto);
+        let legacy_off = parse::<Preferences>(r#"{"ChristmasDecorations":false}"#).unwrap();
+        assert_eq!(legacy_off.dock_season(), Season::Off);
+        let spring =
+            parse::<Preferences>(r#"{"ChristmasDecorations":true,"DockSeason":"spring"}"#).unwrap();
+        assert_eq!(spring.dock_season(), Season::Spring);
+        let off =
+            parse::<Preferences>(r#"{"ChristmasDecorations":true,"DockSeason":"off"}"#).unwrap();
+        assert_eq!(off.dock_season(), Season::Off);
+    }
+
+    #[test]
+    fn automatic_season_changes_at_local_month_boundaries() {
+        use Season::{Autumn, Spring, Summer, Winter};
+        assert_eq!(
+            (1..=12).map(Season::for_month).collect::<Vec<_>>(),
+            [
+                Winter, Winter, Spring, Spring, Spring, Summer, Summer, Summer, Autumn, Autumn,
+                Autumn, Winter
+            ]
+        );
+        assert_eq!(Season::Summer.effective(), Summer);
+    }
 }

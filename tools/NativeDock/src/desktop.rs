@@ -397,13 +397,12 @@ impl Drop for Thumbnail {
 
 const PREVIEW_CARD_WIDTH: f64 = 170.;
 const PREVIEW_CARD_HEIGHT: f64 = 127.;
-const PREVIEW_PADDING: f64 = 8.;
+const PREVIEW_PADDING: f64 = 4.;
 const PREVIEW_GAP: f64 = 6.;
 const PREVIEW_HEADER_HEIGHT: f64 = 28.;
 const PREVIEW_HEADER_ICON: f64 = 14.;
 const PREVIEW_CLOSE_SIZE: f64 = 22.;
 const PREVIEW_WELL_TOP: f64 = 30.;
-const PREVIEW_WELL_INSET: f64 = 6.;
 const PREVIEW_THUMBNAIL_INSET: f64 = 2.;
 const PREVIEW_THUMBNAIL_CACHE_SIZE: usize = 10;
 
@@ -830,7 +829,7 @@ impl Preview {
                     self.app_title.clone()
                 };
             }
-            let inset = PREVIEW_WELL_INSET + PREVIEW_THUMBNAIL_INSET;
+            let inset = PREVIEW_THUMBNAIL_INSET;
             let thumbnail_top = PREVIEW_WELL_TOP + PREVIEW_THUMBNAIL_INSET;
             let mut affinity = 0;
             let protected =
@@ -983,28 +982,18 @@ impl Preview {
             let close_hover = self.hovered == Some(PreviewHit::Close(index));
             let down =
                 self.hovered == Some(PreviewHit::Card(index)) && self.pressed == self.hovered;
-            let (fill, edge) = match (light, down, hover) {
-                (true, true, _) => ([221, 239, 233, 255], [24, 146, 113, 170]),
-                (true, false, true) => ([246, 252, 249, 255], [24, 146, 113, 138]),
-                (true, false, false) => ([252, 254, 253, 255], [26, 59, 47, 28]),
-                (false, true, _) => ([51, 70, 64, 255], [107, 218, 176, 170]),
-                (false, false, true) => ([43, 55, 54, 255], [107, 218, 176, 138]),
-                (false, false, false) => ([38, 44, 47, 255], [199, 225, 215, 34]),
-            };
-            let bounds = [p(left), p(top), p(right), p(top + PREVIEW_CARD_HEIGHT)];
-            canvas.tile(bounds, p(7.), rgba_color(fill));
-            let edge = canvas.gradient(bounds[1], bounds[3], &[(0., edge), (1., edge)])?;
-            canvas.outline(
-                [
-                    p(left + 0.5),
-                    p(top + 0.5),
-                    p(right - 0.5),
-                    p(top + PREVIEW_CARD_HEIGHT - 0.5),
-                ],
-                p(6.5),
-                p(1.),
-                &edge,
-            );
+            if hover || self.sources.len() > 1 {
+                let fill = match (light, down, hover) {
+                    (true, true, _) => [221, 239, 233, 255],
+                    (true, false, true) => [246, 252, 249, 255],
+                    (true, false, false) => [252, 254, 253, 255],
+                    (false, true, _) => [51, 70, 64, 255],
+                    (false, false, true) => [43, 55, 54, 255],
+                    (false, false, false) => [38, 44, 47, 255],
+                };
+                let bounds = [p(left), p(top), p(right), p(top + PREVIEW_CARD_HEIGHT)];
+                canvas.tile(bounds, p(7.), rgba_color(fill));
+            }
             let slot_bg = if light {
                 color(225, 234, 232, 255)
             } else {
@@ -1012,17 +1001,16 @@ impl Preview {
             };
             canvas.tile(
                 [
-                    p(left + PREVIEW_WELL_INSET),
+                    p(left),
                     p(top + PREVIEW_WELL_TOP),
-                    p(right - PREVIEW_WELL_INSET),
-                    p(top + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET),
+                    p(right),
+                    p(top + PREVIEW_CARD_HEIGHT),
                 ],
                 p(4.),
                 slot_bg,
             );
             if card.thumbnail.is_none() {
-                let center_y =
-                    top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET) / 2.;
+                let center_y = top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT) / 2.;
                 canvas.formatted_text(
                     &card.fallback_label.encode_utf16().collect::<Vec<_>>(),
                     [
@@ -1039,7 +1027,7 @@ impl Preview {
             canvas.formatted_text(
                 &card.title,
                 [
-                    p(left + 28.),
+                    p(left + 24.),
                     p(top),
                     close_bounds[0] - p(3.),
                     p(top + PREVIEW_HEADER_HEIGHT),
@@ -1121,14 +1109,13 @@ impl Preview {
             let left = PREVIEW_PADDING + index as f64 * (frame.card_width + PREVIEW_GAP);
             canvas.icon(
                 icon.0,
-                p(left + 8.).round() as i32,
+                p(left + 4.).round() as i32,
                 p(top + (PREVIEW_HEADER_HEIGHT - PREVIEW_HEADER_ICON) / 2.).round() as i32,
                 p(PREVIEW_HEADER_ICON).round() as i32,
             );
             if card.thumbnail.is_none() {
                 let center_x = left + frame.card_width / 2.;
-                let center_y =
-                    top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT - PREVIEW_WELL_INSET) / 2. - 8.;
+                let center_y = top + (PREVIEW_WELL_TOP + PREVIEW_CARD_HEIGHT) / 2. - 8.;
                 canvas.icon(
                     icon.0,
                     p(center_x - 14.).round() as i32,

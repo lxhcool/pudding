@@ -2,7 +2,7 @@ use crate::{
     Media, Options,
     app_runtime::{self, Feature},
     app_window::{self, AppWindow},
-    appearance::{App, Controls, Settings},
+    appearance::{App, Controls, Season, Settings},
     desktop::{self, Preview, Window},
     glyphs::{self, Glyph},
     graphics::{Drawing, Glass, color, rgba_color},
@@ -10,15 +10,18 @@ use crate::{
     media_control::{self, Command as MusicCommand},
     media_preview::{self, MediaPreview},
     menus::{self, Action as MenuAction, Menu, Selection},
+    notice_preview::{self, Action as NoticeAction, NoticePreview},
     pins,
     quick_controls::{
         self, Change as QuickChange, Page as QuickPage, Panel, Snapshot as QuickSnapshot,
     },
+    seasonal::{self, SeasonalOverlay, SpectrumArea},
     shell::{self, Icon, Indicator, Tile},
     shell_actions,
     spectrum::BANDS,
-    status_panels::{self, Kind as StatusKind},
+    status_panels::{self, Kind as StatusKind, NoticeKey},
     taskbar,
+    unread_badge::WeChatBadge,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -49,7 +52,7 @@ use windows::{
         System::{
             Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-            SystemInformation::GetLocalTime,
+            SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime},
         },
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
@@ -68,6 +71,7 @@ use windows_numerics::Vector2;
 const HEIGHT: f64 = 132.;
 const BACKDROP_BOTTOM: f64 = 130.;
 const MUSIC_WIDTH: f64 = 227.;
+const MUSIC_WAVE_HEIGHT: f64 = 24.;
 const STATUS_BUTTON_SIZE: f64 = 30.;
 const TRAY_BUTTON_LEFT: f64 = 4.;
 const TRAY_WIDTH: f64 = 35.;
@@ -609,6 +613,7 @@ struct Dock {
     preview_slot: Option<usize>,
     preview_leave: Option<Instant>,
     preview_suppressed_slot: Option<usize>,
+    notice_preview: Option<NoticePreview>,
     media_preview: Option<(u32, MediaPreview)>,
     cached_media_preview: Option<MediaPreview>,
     wave: [f32; BANDS],
@@ -617,6 +622,7 @@ struct Dock {
     wave_phase: f32,
     has_music: bool,
     media_controller: Option<media_control::Controller>,
+    netease_window: Option<(HWND, u32)>,
     music_track: Option<media_control::Track>,
     music_intent: Option<(bool, Instant)>,
     music_cover: Option<ID2D1Bitmap>,
@@ -629,6 +635,7 @@ struct Dock {
     drag: Option<Drag>,
     running_order: HashMap<String, usize>,
     flashing: HashSet<usize>,
+    wechat_badge: WeChatBadge,
     menu: Option<Menu>,
     submenu: Option<Menu>,
     submenu_close_at: Option<Instant>,
@@ -639,8 +646,12 @@ struct Dock {
     tray_popup: Option<crate::tray_overflow::Panel>,
     closing_overlays: Vec<ClosingOverlay>,
     notice_snapshot: status_panels::NoticeStatus,
+    seen_notices: HashSet<NoticeKey>,
+    notice_visits: HashMap<String, i64>,
+    focused_notice_app: Option<String>,
     notice_prefetch: Option<Receiver<status_panels::NoticeStatus>>,
     next_notice_prefetch: Instant,
+    fast_notice_until: Instant,
     popup_keys: [bool; 6],
     close_preview: Option<Vec<shell::OpenWindow>>,
     exiting: HashMap<String, Receiver<bool>>,
@@ -659,6 +670,9 @@ struct Dock {
     reservation_controls: Option<Controls>,
     entrance: Option<Instant>,
     entrance_offset: i32,
+    seasonal_overlay: Option<SeasonalOverlay>,
+    seasonal_music_playing: bool,
+    next_seasonal_frame: Instant,
 }
 
 impl Drop for Dock {
@@ -924,12 +938,16 @@ impl Dock {
                 .unwrap_or_default()
                 .with_file_name("dock-style.json")
         });
+        let seen_notices = std::fs::read(local.join(status_panels::SEEN_FILE))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default();
         let settings = Settings::new(local, style);
         let (work, screen, scale) = display_info();
         let light = light_theme(settings.preferences.theme);
         let enabled = !options.native_app || settings.preferences.dock_enabled;
         let tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
-        let has_music = media.window.is_some();
+        let has_music = media.player.is_some();
         let layout = Layout::new(
             &settings.appearance,
             tiles.len() + 1,
@@ -982,7 +1000,6 @@ impl Dock {
             desktop::set_u32(backdrop.0, DWMWA_BORDER_COLOR, 0xffff_fffe);
         }
         let count = tiles.len() + 1;
-        let prefetch_notices = enabled && settings.preferences.show_notification_bell;
         let editable =
             (options.data_dir.is_some() || options.native_app) && options.duration.is_none();
         let pin_prune = (editable && !settings.pins.is_empty())
@@ -1032,6 +1049,7 @@ impl Dock {
             preview_slot: None,
             preview_leave: None,
             preview_suppressed_slot: None,
+            notice_preview: None,
             media_preview: None,
             cached_media_preview: None,
             wave: [0.; BANDS],
@@ -1039,7 +1057,8 @@ impl Dock {
             wave_peaks: [0.; BANDS],
             wave_phase: 0.,
             has_music,
-            media_controller: has_music.then(media_control::Controller::start),
+            media_controller: None,
+            netease_window: None,
             music_track: None,
             music_intent: None,
             music_cover: None,
@@ -1052,6 +1071,7 @@ impl Dock {
             drag: None,
             running_order: HashMap::new(),
             flashing: HashSet::new(),
+            wechat_badge: WeChatBadge::new(),
             menu: None,
             submenu: None,
             submenu_close_at: None,
@@ -1062,8 +1082,12 @@ impl Dock {
             tray_popup: None,
             closing_overlays: Vec::new(),
             notice_snapshot: status_panels::NoticeStatus::default(),
-            notice_prefetch: prefetch_notices.then(status_panels::prefetch_notices),
+            seen_notices,
+            notice_visits: HashMap::new(),
+            focused_notice_app: None,
+            notice_prefetch: enabled.then(status_panels::prefetch_notices),
             next_notice_prefetch: Instant::now() + Duration::from_secs(12),
+            fast_notice_until: Instant::now(),
             popup_keys: [false; 6],
             close_preview: None,
             exiting: HashMap::new(),
@@ -1082,6 +1106,9 @@ impl Dock {
             reservation_controls: None,
             entrance: None,
             entrance_offset: 0,
+            seasonal_overlay: None,
+            seasonal_music_playing: false,
+            next_seasonal_frame: Instant::now(),
         };
         if dock.editable {
             unsafe { DragAcceptFiles(dock.surface.0, true) };
@@ -1250,6 +1277,7 @@ impl Dock {
             &vec![Hover::default(); self.hover.len()],
             &mut self.resting_slots,
         );
+        self.next_seasonal_frame = Instant::now();
         self.place()
     }
 
@@ -1306,6 +1334,58 @@ impl Dock {
         POINT {
             x: self.position.origin.x,
             y: self.position.origin.y + self.entrance_offset + self.auto_hide_offset.round() as i32,
+        }
+    }
+
+    fn animate_seasonal_overlay(&mut self, now: Instant) {
+        let season = self.settings.preferences.dock_season();
+        if season == Season::Off
+            || self.entrance_offset > 0
+            || self.auto_hide_offset >= 2. * self.scale
+        {
+            self.seasonal_overlay = None;
+            return;
+        }
+        let music_playing = self.has_music && self.music_playing();
+        if now < self.next_seasonal_frame && music_playing == self.seasonal_music_playing {
+            return;
+        }
+        self.seasonal_music_playing = music_playing;
+        self.next_seasonal_frame = now + seasonal::FRAME_INTERVAL;
+        let origin = self.animated_origin();
+        let dock_left = (self.position.left * self.scale).round();
+        let left = origin.x + dock_left as i32;
+        let bottom = origin.y + (self.position.top * self.scale).round() as i32;
+        let width = (self.layout.width * self.scale).round() as i32;
+        let height = (f64::from(seasonal::BAND_HEIGHT) * self.scale).round() as i32;
+        let bounds = RECT {
+            left,
+            top: bottom - height,
+            right: left + width,
+            bottom,
+        };
+        let spectrum = music_playing.then(|| {
+            let (x, width) = self.wave_span();
+            // Include subpixel differences between full and partial spectrum repaints.
+            SpectrumArea {
+                left: ((x * self.scale).floor() - dock_left) as f32 - 1.,
+                top: (height as f64 - (MUSIC_WAVE_HEIGHT * self.scale).ceil()) as f32 - 1.,
+                right: (((x + width) * self.scale).ceil() - dock_left) as f32 + 1.,
+            }
+        });
+        let surface = self.surface.0;
+        let scale = self.scale as f32;
+        let result = match &mut self.seasonal_overlay {
+            Some(overlay) => overlay.paint(surface, bounds, scale, season, spectrum),
+            None => SeasonalOverlay::new(self.instance, (width, height)).and_then(|mut overlay| {
+                overlay.paint(surface, bounds, scale, season, spectrum)?;
+                self.seasonal_overlay = Some(overlay);
+                Ok(())
+            }),
+        };
+        if result.is_err() {
+            self.seasonal_overlay = None;
+            self.next_seasonal_frame = now + Duration::from_secs(1);
         }
     }
 
@@ -1480,6 +1560,7 @@ impl Dock {
         if keep_mid > 0 {
             for (idx, tile) in middle.iter().enumerate().skip(keep_mid) {
                 let urgent = tile.indicator == Indicator::Active
+                    || self.wechat_badge.unread_for(tile) == Some(true)
                     || tile
                         .windows
                         .iter()
@@ -1487,6 +1568,7 @@ impl Dock {
                 if urgent
                     && let Some(pos) = kept_indices.iter().rposition(|&k| {
                         middle[k].indicator != Indicator::Active
+                            && self.wechat_badge.unread_for(&middle[k]) != Some(true)
                             && !middle[k]
                                 .windows
                                 .iter()
@@ -1505,7 +1587,7 @@ impl Dock {
             }
         }
         let has_running = hidden.iter().any(|t| !t.windows.is_empty());
-        let mut overflow_tile = Tile {
+        let overflow_tile = Tile {
             app: App::new(
                 shell::OVERFLOW_ID,
                 &format!("更多应用 (+{})", hidden.len()),
@@ -1518,13 +1600,6 @@ impl Dock {
                 Indicator::Closed
             },
         };
-        if hidden.iter().any(|t| {
-            t.windows
-                .iter()
-                .any(|w| self.flashing.contains(&(w.handle.0 as usize)))
-        }) {
-            overflow_tile.indicator = Indicator::Active;
-        }
         visible.push(overflow_tile);
         visible.push(last);
         self.tiles = visible;
@@ -1712,7 +1787,8 @@ impl Dock {
         if tiles_changed {
             self.all_tiles = tiles;
         }
-        let has_music = media.window.is_some();
+        let notices_changed = self.observe_notice_focus(unsafe { GetForegroundWindow() });
+        let has_music = media.player.is_some();
         let music_changed = self.has_music != has_music;
         self.has_music = has_music;
         let light = light_theme(self.settings.preferences.theme);
@@ -1740,7 +1816,11 @@ impl Dock {
             self.dismiss_preview();
             self.hovered = None;
         }
-        Ok(layout_changed || tiles_changed || status_changed || preview_windows_changed)
+        Ok(layout_changed
+            || tiles_changed
+            || status_changed
+            || preview_windows_changed
+            || notices_changed)
     }
 
     fn pointer(&self, point: POINT) -> (Option<usize>, f64) {
@@ -1793,7 +1873,9 @@ impl Dock {
         let control = self.control_at(cursor);
         changed |= self.control_hover != control;
         self.control_hover = control;
-        let over_preview = if let Some((_, panel)) = &mut self.media_preview {
+        let over_preview = if let Some(panel) = &mut self.notice_preview {
+            panel.hover(cursor, now).unwrap_or(false)
+        } else if let Some((_, panel)) = &mut self.media_preview {
             panel.hover(cursor).unwrap_or(false)
         } else if self.preview.is_open() {
             let _ = self.preview.feedback(cursor, false);
@@ -1812,7 +1894,8 @@ impl Dock {
         } else if let Some((index, since)) = candidate {
             self.preview_leave = None;
             let delay = if open { 110 } else { 240 };
-            if self.preview_slot != Some(index)
+            let has_notice = self.tile_attention(&self.tiles[index - 1]).is_some();
+            if (self.preview_slot != Some(index) || self.notice_preview.is_some() != has_notice)
                 && now.duration_since(since) >= Duration::from_millis(delay)
             {
                 self.open_hover_preview(index, media);
@@ -1864,10 +1947,11 @@ impl Dock {
     }
 
     fn preview_open(&self) -> bool {
-        self.media_preview.is_some() || self.preview.is_open()
+        self.notice_preview.is_some() || self.media_preview.is_some() || self.preview.is_open()
     }
 
     fn dismiss_preview(&mut self) {
+        self.notice_preview = None;
         self.preview.begin_hide();
         self.park_media_preview();
         self.preview_slot = None;
@@ -1882,15 +1966,9 @@ impl Dock {
     }
 
     fn player_tile(&self, index: usize, media: &Media) -> bool {
-        media.window.is_some()
-            && self.tiles.get(index - 1).is_some_and(|tile| {
-                tile.windows.iter().any(|window| window.owner == media.pid)
-                    || tile
-                        .app
-                        .image_path
-                        .as_deref()
-                        .is_some_and(media_control::is_netease)
-            })
+        media.player.as_ref().is_some_and(|player| {
+            self.tiles.get(index - 1).is_some_and(|tile| player.matches_tile(tile))
+        })
     }
 
     fn settings_preview_window(&self) -> Option<HWND> {
@@ -1903,9 +1981,21 @@ impl Dock {
             if tile.app.id == shell::SETTINGS_ID {
                 self.settings_preview_window().is_some()
             } else {
-                !tile.windows.is_empty() || self.player_tile(index, media)
+                !tile.windows.is_empty()
+                    || self.player_tile(index, media)
+                    || self.tile_attention(tile).is_some()
             }
         })
+    }
+
+    fn tile_attention(&self, tile: &Tile) -> Option<notice_preview::Attention<'_>> {
+        notice_preview::attention(
+            tile,
+            &self.notice_snapshot,
+            &self.seen_notices,
+            &self.wechat_badge,
+            &self.flashing,
+        )
     }
 
     fn media_preview_content<'a>(
@@ -1935,6 +2025,24 @@ impl Dock {
     }
 
     fn open_hover_preview(&mut self, index: usize, media: &Media) {
+        self.notice_preview = None;
+        let tile = &self.tiles[index - 1];
+        if let Some(unread) = self.tile_attention(tile) {
+            let mut anchor = self.preview_anchor(index);
+            anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
+            let icon = self.icons.get(&tile.app.id).map(|entry| entry.icon.0);
+            if let Ok(panel) =
+                NoticePreview::show(anchor, self.work, self.scale, self.light, tile, icon, unread)
+            {
+                self.hide_caption();
+                self.preview.hide();
+                self.park_media_preview();
+                self.close_preview = None;
+                self.preview_slot = Some(index);
+                self.notice_preview = Some(panel);
+                return;
+            }
+        }
         if self.player_tile(index, media) {
             self.park_media_preview();
             let cached = self.cached_media_preview.take();
@@ -1956,6 +2064,40 @@ impl Dock {
         self.open_preview(index);
     }
 
+    fn refresh_notice_preview(&mut self) {
+        let Some(mut panel) = self.notice_preview.take() else {
+            return;
+        };
+        if let Some(tile) = self
+            .preview_slot
+            .and_then(|index| self.tiles.get(index - 1))
+            && tile.app.id == panel.app_id
+            && let Some(unread) = self.tile_attention(tile)
+            && panel.update(unread).is_ok()
+        {
+            self.notice_preview = Some(panel);
+        } else {
+            self.dismiss_preview();
+        }
+    }
+
+    fn act_on_notice(&mut self, action: NoticeAction) {
+        let slot = self.preview_slot;
+        let app_id = self.notice_preview.as_ref().map(|panel| panel.app_id.clone());
+        self.dismiss_preview();
+        self.preview_suppressed_slot = slot;
+        if action == NoticeAction::Open
+            && let Some(tile) = slot.and_then(|index| self.tiles.get(index - 1))
+            && app_id.as_deref() == Some(&tile.app.id)
+        {
+            if !shell::activate_running(tile, false)
+                && !self.launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
+            {
+                self.tip("无法打开应用");
+            }
+        }
+    }
+
     fn refresh_media_preview(&mut self, media: &Media) {
         let Some((pid, mut panel)) = self.media_preview.take() else {
             return;
@@ -1975,6 +2117,7 @@ impl Dock {
     }
 
     fn open_preview(&mut self, index: usize) {
+        self.notice_preview = None;
         self.hide_caption();
         self.park_media_preview();
         self.close_preview = None;
@@ -1984,7 +2127,7 @@ impl Dock {
         } else {
             tile.windows
                 .iter()
-                .filter(|window| window.valid())
+                .filter(|window| window.visible())
                 .map(|window| window.handle)
                 .collect()
         };
@@ -2035,6 +2178,7 @@ impl Dock {
                 Some(0) => self.toggle_start(),
                 Some(index)
                     if self.tiles[index - 1].windows.len() > 1
+                        && shell::chat_tray_labels(&self.tiles[index - 1].app).is_none()
                         && self.tiles[index - 1].indicator != Indicator::Active =>
                 {
                     self.open_preview(index)
@@ -2049,7 +2193,7 @@ impl Dock {
                     self.dismiss_preview();
                     self.preview_suppressed_slot = Some(index);
                     let tile = &self.tiles[index - 1];
-                    if !shell::activate_running(tile)
+                    if !shell::activate_running(tile, true)
                         && !self
                             .launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
                     {
@@ -2265,6 +2409,14 @@ impl Dock {
                 self.sample_backdrop();
                 self.reflow()?;
             }
+            Action::DockSeason(season) => {
+                let saved = self
+                    .settings
+                    .set_preference("DockSeason", serde_json::json!(season))
+                    .is_ok();
+                self.settings_message = (!saved).then_some(("未能保存四季动效设置。", true));
+                self.next_seasonal_frame = Instant::now();
+            }
             Action::WaveStyle(style) => {
                 let style = style.min(7);
                 let saved = self
@@ -2344,6 +2496,7 @@ impl Dock {
         self.enabled = enabled;
         if !enabled {
             self.appbar = None;
+            self.seasonal_overlay = None;
             self.entrance = None;
             self.entrance_offset = 0;
             if self.taskbar_guard.take().is_some() {
@@ -2754,12 +2907,8 @@ impl Dock {
                 }),
             MenuAction::OpenApp(id) => {
                 if let Some(tile) = self.all_tiles.iter().find(|tile| tile.app.id == id) {
-                    if let Some(window) = tile.windows.iter().find(|window| window.valid()) {
-                        desktop::activate(window.handle);
-                        true
-                    } else {
-                        self.launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
-                    }
+                    shell::activate_running(tile, false)
+                        || self.launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
                 } else {
                     false
                 }
@@ -2910,8 +3059,75 @@ impl Dock {
         Ok(())
     }
 
+    fn save_seen_notices(&self) {
+        if self.editable {
+            let _ = self.settings.save_json(status_panels::SEEN_FILE, &self.seen_notices);
+        }
+    }
+
+    fn observe_notice_focus(&mut self, hwnd: HWND) -> bool {
+        let pid = shell::window_owner(hwnd);
+        let tile = self
+            .all_tiles
+            .iter()
+            .find(|tile| tile.windows.iter().any(|window| window.handle == hwnd))
+            .or_else(|| {
+                self.all_tiles.iter().find(|tile| {
+                    pid != 0 && tile.windows.iter().any(|window| window.owner == pid)
+                })
+            })
+            .filter(|tile| !tile.app.id.starts_with("pudding:"));
+        let id = tile.map(|tile| tile.app.id.as_str());
+        if self.focused_notice_app.as_deref() == id {
+            return false;
+        }
+        self.focused_notice_app = id.map(str::to_owned);
+        let Some(tile) = tile else {
+            return false;
+        };
+        let time = unsafe { GetSystemTimeAsFileTime() };
+        let cutoff = (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime);
+        self.notice_visits.insert(tile.app.id.clone(), cutoff);
+        if crate::unread_badge::tile_matches(tile, &["weixin", "wechat"]) {
+            self.wechat_badge.check_soon();
+        }
+        let before = self.flashing.len();
+        self.flashing.retain(|&handle| {
+            !tile
+                .windows
+                .iter()
+                .any(|window| window.handle.0 as usize == handle)
+                && shell::window_owner(HWND(handle as *mut _)) != pid
+        });
+        let changed = self.notice_snapshot.acknowledge(tile, cutoff, &mut self.seen_notices);
+        if changed {
+            self.save_seen_notices();
+        }
+        changed || self.flashing.len() != before
+    }
+
+    fn update_notice_snapshot(&mut self, snapshot: status_panels::NoticeStatus) -> bool {
+        if snapshot == self.notice_snapshot {
+            return false;
+        }
+        let mut save = snapshot.prune_seen(&mut self.seen_notices);
+        for tile in &self.all_tiles {
+            if let Some(&before) = self.notice_visits.get(&tile.app.id) {
+                save |= snapshot.acknowledge(tile, before, &mut self.seen_notices);
+            }
+        }
+        self.notice_snapshot = snapshot;
+        if save {
+            self.save_seen_notices();
+        }
+        true
+    }
+
     fn poll_popups(&mut self, now: Instant, automatic: bool) -> Result<bool> {
-        let mut dirty = false;
+        let mut dirty = self.wechat_badge.poll(now, &self.all_tiles);
+        if dirty && self.notice_prefetch.is_none() {
+            self.next_notice_prefetch = now;
+        }
         if self
             .taskbar_guard
             .as_mut()
@@ -2982,19 +3198,21 @@ impl Dock {
         if let Some(panel) = &mut self.status_popup {
             panel.poll(now)?;
             if let Some(snapshot) = panel.notice_snapshot() {
-                self.notice_snapshot = snapshot;
+                dirty |= self.update_notice_snapshot(snapshot);
                 self.next_notice_prefetch = now + Duration::from_secs(12);
             }
         } else {
             if let Some(snapshot) = quick_controls::poll_job(&mut self.notice_prefetch) {
-                self.notice_snapshot = snapshot;
+                dirty |= self.update_notice_snapshot(snapshot);
             }
-            if self.notice_prefetch.is_none()
-                && now >= self.next_notice_prefetch
-                && self.settings.preferences.show_notification_bell
-            {
+            if self.notice_prefetch.is_none() && now >= self.next_notice_prefetch {
                 self.notice_prefetch = Some(status_panels::prefetch_notices());
-                self.next_notice_prefetch = now + Duration::from_secs(12);
+                let interval = if now < self.fast_notice_until {
+                    Duration::from_millis(600)
+                } else {
+                    Duration::from_secs(12)
+                };
+                self.next_notice_prefetch = now + interval;
             }
         }
         if let Some(panel) = &mut self.tray_popup {
@@ -3201,7 +3419,7 @@ impl Dock {
     fn open_status(&mut self, kind: StatusKind) -> Result<()> {
         self.hide_caption();
         if let Some(snapshot) = quick_controls::poll_job(&mut self.notice_prefetch) {
-            self.notice_snapshot = snapshot;
+            self.update_notice_snapshot(snapshot);
         }
         self.dismiss_quick();
         self.dismiss_tray();
@@ -3235,12 +3453,12 @@ impl Dock {
     }
 
     fn command_music(&mut self, command: MusicCommand, media: &Media) {
-        let Some(window) = media.window else {
+        let Some(player) = &media.player else {
             return;
         };
         let playing = self.music_playing();
         if let Some(worker) = &mut self.media_controller
-            && worker.dispatch(media.pid, window, command, playing)
+            && worker.dispatch(player, media.window, command, playing)
         {
             let now = Instant::now();
             if command == MusicCommand::Toggle {
@@ -3257,35 +3475,43 @@ impl Dock {
             .unwrap_or_else(|| self.wave.iter().any(|&value| value > 0.))
     }
 
-    fn poll_music(&mut self, now: Instant, media: &Media, caption_changed: bool) -> bool {
-        if media.pid == 0 {
-            self.media_controller = None;
-            self.music_cover = None;
-            self.music_accent = None;
-            self.music_intent = None;
-            return self.music_track.take().is_some();
-        }
+    fn poll_music(&mut self, now: Instant, media: &mut Media, caption_changed: bool) -> Result<bool> {
         let mut changed = false;
         if caption_changed {
             self.next_music_read = now;
         }
-        let worker = self
-            .media_controller
+        self.media_controller
             .get_or_insert_with(media_control::Controller::start);
-        while let Some(reply) = worker.receive() {
+        while let Some(reply) = self
+            .media_controller
+            .as_mut()
+            .and_then(media_control::Controller::receive)
+        {
             match reply {
-                media_control::Reply::Track(pid, track) if pid == media.pid => {
+                media_control::Reply::Read(reading) => {
+                    let (player, track) = reading.map_or((None, None), |reading| {
+                        (Some(reading.player), reading.track)
+                    });
+                    changed |= self.update_music_player(media, player)?;
                     let caption = String::from_utf16_lossy(&media.title);
                     let track = track.filter(|track| {
                         track.id != 0
+                            || !matches!(media.player, Some(media_control::Player::NetEase(_)))
                             || caption
                                 .rsplit_once(" - ")
                                 .is_none_or(|(title, _)| title.trim() == track.title.trim())
                     });
                     if self.music_track != track {
                         if let (Some(last), Some(current)) = (&self.music_track, &track) {
-                            self.music_tracks_followed +=
-                                u32::from(last.id != 0 && current.id != 0 && last.id != current.id);
+                            self.music_tracks_followed += u32::from(
+                                !last.title.is_empty()
+                                    && !current.title.is_empty()
+                                    && (last.title != current.title
+                                        || last.artist != current.artist
+                                        || (last.id != 0
+                                            && current.id != 0
+                                            && last.id != current.id)),
+                            );
                         }
                         if self.music_track.as_ref().map(|track| &track.cover)
                             != track.as_ref().map(|track| &track.cover)
@@ -3300,15 +3526,21 @@ impl Dock {
                         changed = true;
                     }
                 }
-                media_control::Reply::Completed(pid, sent) if pid == media.pid => {
+                media_control::Reply::Completed(player, sent)
+                    if media.player.as_ref().is_some_and(|current| current.same_source(&player)) =>
+                {
                     self.music_commands += u32::from(sent);
                     self.music_failures += u32::from(!sent);
+                    if !sent {
+                        self.music_intent = None;
+                    }
                     self.next_music_read = now;
                     changed = true;
                 }
                 _ => {}
             }
         }
+        let worker = self.media_controller.as_mut().unwrap();
         if self.music_intent.is_some_and(|(target, deadline)| {
             (!worker.pending()
                 && self.music_track.as_ref().and_then(|track| track.playing) == Some(target))
@@ -3318,7 +3550,13 @@ impl Dock {
             changed = true;
         }
         if now >= self.next_music_read {
-            worker.read(media.pid);
+            if self
+                .netease_window
+                .is_none_or(|(window, pid)| shell::window_owner(window) != pid)
+            {
+                self.netease_window = desktop::player();
+            }
+            worker.read(self.netease_window.map_or(0, |(_, pid)| pid));
             self.next_music_read = now
                 + Duration::from_millis(if worker.pending() || self.music_intent.is_some() {
                     125
@@ -3326,7 +3564,64 @@ impl Dock {
                     750
                 });
         }
-        changed
+        Ok(changed)
+    }
+
+    fn update_music_player(
+        &mut self,
+        media: &mut Media,
+        player: Option<media_control::Player>,
+    ) -> Result<bool> {
+        let source_changed = match (&media.player, &player) {
+            (Some(old), Some(new)) => !old.same_source(new),
+            (None, None) => false,
+            _ => true,
+        };
+        let source = match player.as_ref() {
+            Some(media_control::Player::NetEase(pid)) => {
+                self.netease_window.filter(|(_, owner)| owner == pid)
+            }
+            Some(player) => self
+                .all_tiles
+                .iter()
+                .flat_map(|tile| tile.windows.iter())
+                .find(|window| player.matches_window(window) && window.valid())
+                .or_else(|| {
+                    self.all_tiles
+                        .iter()
+                        .filter(|tile| player.matches_tile(tile))
+                        .flat_map(|tile| tile.windows.iter())
+                        .find(|window| window.valid())
+                })
+                .map(|window| (window.handle, window.app_process())),
+            None => None,
+        };
+        let old_pid = media.pid;
+        media.player = player;
+        media.set_window(source);
+        let title_changed = media.refresh_title();
+        let has_music = media.player.is_some();
+        let layout_changed = self.has_music != has_music;
+        if source_changed || old_pid != media.pid {
+            self.wave.fill(0.);
+            self.wave_smoothed.fill(0.);
+            self.wave_peaks.fill(0.);
+            if self.media_preview.is_some() {
+                self.dismiss_preview();
+            }
+        }
+        if source_changed {
+            self.music_track = None;
+            self.music_cover = None;
+            self.music_accent = None;
+            self.music_intent = None;
+        }
+        if layout_changed {
+            self.has_music = has_music;
+            self.dismiss_preview();
+            self.reflow()?;
+        }
+        Ok(source_changed || title_changed || layout_changed || old_pid != media.pid)
     }
 
     fn drag_begin(&mut self, point: POINT) {
@@ -3540,6 +3835,8 @@ impl Dock {
         if !self.enabled {
             return Ok(());
         }
+        self.animate_seasonal_overlay(Instant::now());
+        self.refresh_notice_preview();
         self.refresh_media_preview(media);
         let origin = self.animated_origin();
         let p = |number| (number * self.scale) as f32;
@@ -3596,9 +3893,9 @@ impl Dock {
             draw_wave(
                 canvas,
                 p(wave_x),
-                p(top - 24.),
+                p(top - MUSIC_WAVE_HEIGHT),
                 p(wave_w),
-                p(24.),
+                p(MUSIC_WAVE_HEIGHT),
                 self.wave,
                 self.wave_peaks,
                 self.wave_phase,
@@ -3608,6 +3905,16 @@ impl Dock {
             )?;
         }
         let now = Instant::now();
+        let needs_attention = |tile: &Tile| {
+            notice_preview::attention(
+                tile,
+                &self.notice_snapshot,
+                &self.seen_notices,
+                &self.wechat_badge,
+                &self.flashing,
+            )
+                .is_some()
+        };
         let face = |index: usize, slot: &IconPlacement| {
             let offset = index
                 .checked_sub(1)
@@ -3750,30 +4057,28 @@ impl Dock {
                         false,
                     );
                 }
-                let flashing = tile.indicator != Indicator::Active
-                    && tile
-                        .windows
-                        .iter()
-                        .any(|win| self.flashing.contains(&(win.handle.0 as usize)));
-                if flashing {
-                    let w = 3.5 * p(1.);
-                    let h = 1.5 * p(1.);
-                    let cx = p(x + size / 2.);
-                    canvas.tile(
-                        [cx - w, indicator_y - h, cx + w, indicator_y + h],
-                        h,
-                        rgba_color([251, 146, 60, 245]),
-                    );
+                let attention = if tile.app.id == shell::OVERFLOW_ID {
+                    self.overflow_tiles.iter().any(needs_attention)
                 } else {
-                    draw_indicator(
+                    needs_attention(tile)
+                };
+                if attention {
+                    draw_attention_dot(
                         canvas,
+                        [p(x + size - 0.45), p(y + 0.65)],
+                        p((size * 0.125).clamp(3.4, 5.)),
+                        p(1.2),
                         dark_indicators,
-                        tile.indicator,
-                        p(x + size / 2.),
-                        indicator_y,
-                        p(1.),
                     );
                 }
+                draw_indicator(
+                    canvas,
+                    dark_indicators,
+                    tile.indicator,
+                    p(x + size / 2.),
+                    indicator_y,
+                    p(1.),
+                );
             }
         }
         self.paint_status(media)?;
@@ -4083,17 +4388,23 @@ impl Dock {
             } else {
                 glyph(&visuals.music, art_x + 12.5, 12., 1.25);
             }
-            let title = String::from_utf16_lossy(&media.title);
+            let caption = String::from_utf16_lossy(&media.title);
+            let title = if caption.is_empty() {
+                media.player.as_ref().map_or("", media_control::Player::id)
+            } else {
+                caption.as_str()
+            };
             let (title, artist) = self
                 .music_track
                 .as_ref()
                 .filter(|track| {
-                    title
-                        .rsplit_once(" - ")
-                        .is_none_or(|(caption, _)| caption.trim() == track.title.trim())
+                    !track.title.trim().is_empty()
+                        && (!matches!(media.player, Some(media_control::Player::NetEase(_)))
+                            || title.rsplit_once(" - ")
+                                .is_none_or(|(caption, _)| caption.trim() == track.title.trim()))
                 })
                 .map_or_else(
-                    || title.rsplit_once(" - ").unwrap_or((&title, "")),
+                    || title.rsplit_once(" - ").unwrap_or((title, "")),
                     |track| (track.title.as_str(), track.artist.as_str()),
                 );
             let labels = art_x + 32.;
@@ -4234,7 +4545,7 @@ impl Dock {
         let (wave_x, wave_w) = self.wave_span();
         let x = (wave_x * self.scale).round() as i32;
         let edge = (self.position.top * self.scale).round() as i32;
-        let height = (24. * self.scale).round() as i32;
+        let height = (MUSIC_WAVE_HEIGHT * self.scale).round() as i32;
         let width = (wave_w * self.scale).round() as i32;
         let region = RECT {
             left: x,
@@ -4467,6 +4778,21 @@ fn draw_feathered_divider(
     Ok(())
 }
 
+fn draw_attention_dot(canvas: &Drawing, [x, y]: [f32; 2], radius: f32, rim: f32, light: bool) {
+    let outline = if light {
+        color(255, 241, 242, 248)
+    } else {
+        color(32, 20, 29, 245)
+    };
+    let outer = radius + rim;
+    canvas.tile([x - outer, y - outer, x + outer, y + outer], outer, outline);
+    canvas.tile(
+        [x - radius, y - radius, x + radius, y + radius],
+        radius,
+        color(249, 75, 93, 255),
+    );
+}
+
 fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y: f32, scale: f32) {
     let (width, height, color) = match (indicator, light) {
         (Indicator::Closed, _) => return,
@@ -4540,7 +4866,7 @@ fn draw_wave(
     if !active {
         return Ok(());
     }
-    let scale = (height / 24.).max(0.5);
+    let scale = (height / MUSIC_WAVE_HEIGHT as f32).max(0.5);
     let bars = expand_symmetric(levels);
     let peak_bars = expand_symmetric(peaks);
     let bottom = y + height;
@@ -5018,8 +5344,8 @@ pub fn run(options: &Options) -> Result<String> {
         None
     };
     let mut media = Media::new();
-    media.refresh();
     let mut dock = Dock::new(options, &media)?;
+    dock.observe_notice_focus(unsafe { GetForegroundWindow() });
     let mut tray = if options.native_app {
         Some(app_runtime::Tray::new(dock.instance)?)
     } else {
@@ -5095,24 +5421,46 @@ pub fn run(options: &Options) -> Result<String> {
         if shell_hook != 0 && message.message == shell_hook {
             let code = message.wParam.0 as u32;
             let hwnd = message.lParam.0 as usize;
-            if matches!(
-                code,
-                HSHELL_WINDOWCREATED | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED
-            ) && dock.waiting_for_launch_window()
+            if (dock.waiting_for_launch_window() || dock.taskbar_guard.is_some())
+                && matches!(
+                    code,
+                    HSHELL_WINDOWCREATED
+                        | HSHELL_WINDOWDESTROYED
+                        | HSHELL_WINDOWACTIVATED
+                        | HSHELL_RUDEAPPACTIVATED
+                )
             {
                 dock.queue_window_scan();
             }
             if code == 0x8006 && hwnd != 0 {
                 // HSHELL_FLASH: app requests attention (e.g. WeChat / QQ / DingTalk new message)
-                if dock.flashing.insert(hwnd) {
+                let now = Instant::now();
+                let wechat = dock.wechat_badge.on_flash(HWND(hwnd as *mut _), &dock.all_tiles);
+                if now >= dock.fast_notice_until {
+                    let pid = shell::window_owner(HWND(hwnd as *mut _));
+                    if wechat || (pid != 0 && dock.all_tiles.iter().any(|tile| {
+                        tile.windows.iter().any(|window| window.owner == pid)
+                            && crate::unread_badge::is_messenger(tile)
+                    })) {
+                        dock.fast_notice_until = now + Duration::from_secs(2);
+                        dock.next_notice_prefetch = dock.next_notice_prefetch.min(now + Duration::from_millis(160));
+                        dock.wechat_badge.check_soon();
+                    }
+                }
+                if wechat || dock.flashing.insert(hwnd) {
                     dock.paint(&media)?;
                 }
             } else if matches!(
                 code,
                 HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED | HSHELL_WINDOWDESTROYED
-            ) && dock.flashing.remove(&hwnd)
-            {
-                dock.paint(&media)?;
+            ) {
+                let mut dirty = dock.flashing.remove(&hwnd);
+                if code != HSHELL_WINDOWDESTROYED {
+                    dirty |= dock.observe_notice_focus(unsafe { GetForegroundWindow() });
+                }
+                if dirty {
+                    dock.paint(&media)?;
+                }
             }
             continue;
         }
@@ -5166,6 +5514,10 @@ pub fn run(options: &Options) -> Result<String> {
                 }
             }
             if !dock.enabled {
+                if media.player.take().is_some() {
+                    media.set_window(None);
+                    media.refresh_title();
+                }
                 continue;
             }
             if dock.context_press.is_some()
@@ -5221,14 +5573,14 @@ pub fn run(options: &Options) -> Result<String> {
                 dirty = true;
             }
             let caption_changed = if now >= next_media {
-                let changed = media.refresh();
+                let changed = media.refresh_title();
                 next_media = now + Duration::from_millis(250);
                 changed
             } else {
                 false
             };
             dirty |= caption_changed;
-            dirty |= dock.poll_music(now, &media, caption_changed);
+            dirty |= dock.poll_music(now, &mut media, caption_changed)?;
             if let Some(receiver) = &dock.pin_prune {
                 match receiver.try_recv() {
                     Ok(missing) => {
@@ -5287,9 +5639,12 @@ pub fn run(options: &Options) -> Result<String> {
             if dirty {
                 dock.paint(&media)?;
                 paints += 1;
-            } else if wave_changed && dock.has_music {
-                dock.paint_wave()?;
-                wave_paints += 1;
+            } else {
+                dock.animate_seasonal_overlay(Instant::now());
+                if wave_changed && dock.has_music {
+                    dock.paint_wave()?;
+                    wave_paints += 1;
+                }
             }
         } else if tray
             .as_ref()
@@ -5513,6 +5868,18 @@ pub fn run(options: &Options) -> Result<String> {
             } else if message.message == WM_CAPTURECHANGED {
                 panel.cancel_drag()?;
             }
+        } else if let Some(panel) = dock
+            .notice_preview
+            .as_mut()
+            .filter(|panel| panel.hwnd() == message.hwnd)
+        {
+            if let Some(action) = panel.action(message.message, mouse_point(&message))? {
+                dock.act_on_notice(action);
+                dock.paint(&media)?;
+            }
+            if message.message == WM_PAINT {
+                continue;
+            }
         } else if let Some((pid, panel)) = dock
             .media_preview
             .as_mut()
@@ -5670,6 +6037,9 @@ pub fn run(options: &Options) -> Result<String> {
         "music_failures": dock.music_failures,
         "music_commands": dock.music_commands,
         "music_tracks_followed": dock.music_tracks_followed,
+        "music_source": media.player.as_ref().map(media_control::Player::id),
+        "music_playing": dock.music_playing(),
+        "music_has_title": dock.music_track.as_ref().is_some_and(|track| !track.title.trim().is_empty()),
         "taskbar_error": dock.taskbar_error,
         "settings_error": dock.settings_error,
         "menu": dock.menu.as_ref().map(Menu::labels),
