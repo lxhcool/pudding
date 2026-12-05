@@ -245,13 +245,13 @@ impl Editor {
 }
 
 impl State {
-    pub fn new() -> Self {
-        let directory = lighting::directory();
+    pub fn new(enabled: bool) -> Self {
+        let directory = enabled.then(lighting::directory).flatten();
         let saved = directory.as_deref().and_then(lighting::cached);
         let (snapshot, devices) = saved
             .map(|saved| (Some(saved.snapshot), saved.devices))
             .unwrap_or_default();
-        let client = lighting::shared_client();
+        let client = enabled.then(lighting::shared_client).flatten();
         let tab = if snapshot
             .as_ref()
             .and_then(|s| s.number("current-color-mode"))

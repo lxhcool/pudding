@@ -471,6 +471,10 @@ impl Paint<'_> {
             ),
         ];
         for (i, (hit, name, icon_idx, selected, show_dot)) in nav_items.into_iter().enumerate() {
+            if hit == Hit::Navigate(Feature::Lighting) && !model.settings.preferences.lighting_enabled
+            {
+                continue;
+            }
             let y = 88. + 42. * i as f32;
             if selected {
                 self.box_(
@@ -586,7 +590,7 @@ impl Paint<'_> {
             (
                 middle + 8.,
                 r,
-                "灯光",
+                "米家灯光",
                 "连接米家灯具，实时调节颜色、亮度、色温与动态灯效，也可从 Dock 快速设置打开。",
                 Feature::Lighting,
             ),
@@ -594,6 +598,11 @@ impl Paint<'_> {
         .into_iter()
         .enumerate()
         {
+            let (enabled, toggle) = if i == 0 {
+                (model.enabled, Hit::Dock)
+            } else {
+                (model.settings.preferences.lighting_enabled, Hit::LightingEnabled)
+            };
             self.card([l, top, right, top + 187.]);
             self.tile(
                 [l + 20., top + 20., l + 56., top + 56.],
@@ -622,7 +631,7 @@ impl Paint<'_> {
             self.box_(
                 chip,
                 11.,
-                if i == 0 && model.enabled {
+                if enabled {
                     self.c.accent_soft
                 } else {
                     self.c.badge
@@ -630,16 +639,16 @@ impl Paint<'_> {
                 self.c.border,
             );
             self.center(
-                if i != 0 {
-                    "米家 / 局域网"
-                } else if model.enabled {
+                if !enabled {
+                    "已关闭"
+                } else if i == 0 {
                     "运行中"
                 } else {
-                    "已关闭"
+                    "已启用"
                 },
                 chip,
                 1,
-                if i == 0 && model.enabled {
+                if enabled {
                     self.c.accent
                 } else {
                     self.c.quiet
@@ -659,25 +668,16 @@ impl Paint<'_> {
                 },
                 [right - 106., top + 126., right - 19., top + 158.],
                 Hit::Navigate(feature),
-                true,
+                i == 0 || enabled,
                 false,
             );
-            if i == 0 {
-                self.switch(l + 20., top + 142., model.enabled, Hit::Dock, true);
-                self.text(
-                    "启用",
-                    [l + 72., top + 128., right - 109., top + 156.],
-                    1,
-                    self.c.quiet,
-                );
-            } else {
-                self.text(
-                    "支持本地直连",
-                    [l + 20., top + 128., right - 116., top + 158.],
-                    1,
-                    self.c.muted,
-                );
-            }
+            self.switch(l + 20., top + 142., enabled, toggle, true);
+            self.text(
+                "启用",
+                [l + 72., top + 128., right - 109., top + 156.],
+                1,
+                self.c.quiet,
+            );
         }
         let theme = top + 203.;
         self.card([x, theme, r, theme + 77.]);

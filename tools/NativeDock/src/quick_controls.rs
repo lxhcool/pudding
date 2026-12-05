@@ -68,6 +68,7 @@ struct Module {
     page: Option<Page>,
 }
 
+const LIGHTING_MODULE: u32 = 128;
 const MODULES: [Module; 5] = [
     Module {
         flag: 1,
@@ -82,7 +83,7 @@ const MODULES: [Module; 5] = [
         page: Some(Page::Bluetooth),
     },
     Module {
-        flag: 128,
+        flag: LIGHTING_MODULE,
         name: "灯光",
         glyph: "Lighting",
         page: Some(Page::Lighting),
@@ -270,6 +271,7 @@ pub struct Panel {
     icons: HashMap<&'static str, Glyph>,
     state: Snapshot,
     modules: u32,
+    available_modules: u32,
     controls: Controls,
     choices: Vec<Device>,
     selected: Option<usize>,
@@ -309,12 +311,13 @@ impl Panel {
         settings: &Settings,
         snapshot: Snapshot,
     ) -> Result<Self> {
-        let modules = settings.preferences.quick_controls & 203;
+        let available = available_modules(settings.preferences.lighting_enabled);
+        let modules = settings.preferences.quick_controls;
         let mut window = Popup::new(
             instance,
             w!("Pudding Rust Quick Controls"),
             WIDTH,
-            panel_height(page, modules, 0),
+            panel_height(page, modules, available, 0),
             scale,
             light,
             Some(settings.appearance.status_tint(light)),
@@ -378,6 +381,7 @@ impl Panel {
             work,
             page,
             modules,
+            available_modules: available_modules(settings.preferences.lighting_enabled),
             state: snapshot,
             controls: settings.appearance.controls,
             choices: Vec::new(),
@@ -395,7 +399,7 @@ impl Panel {
             next_poll: Instant::now() + Duration::from_millis(1500),
             access: None,
             message: None,
-            light: lighting_page::State::new(),
+            light: lighting_page::State::new(settings.preferences.lighting_enabled),
             low_energy: HashMap::new(),
             input: Zeroizing::new(Vec::new()),
             input_focus: None,
@@ -443,7 +447,7 @@ impl Panel {
         let height = if self.page == Page::Lighting {
             self.light.height()
         } else {
-            panel_height(self.page, self.modules, self.choices.len())
+            panel_height(self.page, self.modules, self.available_modules, self.choices.len())
         };
         if (self.window.height - height).abs() <= 0.01 {
             return Ok(());
@@ -1287,7 +1291,7 @@ impl Panel {
         match page {
             Page::Overview => {
                 self.read_sensors();
-                if self.modules & 128 != 0 && self.light.needs_refresh() {
+                if self.modules & self.available_modules & LIGHTING_MODULE != 0 && self.light.needs_refresh() {
                     self.read_light_in_background();
                 }
             }
@@ -1561,6 +1565,9 @@ impl Panel {
             Page::Overview | Page::Editor => {
                 let mut y = 43.;
                 for module in MODULES {
+                    if self.available_modules & module.flag == 0 {
+                        continue;
+                    }
                     if self.page == Page::Overview && self.modules & module.flag == 0 {
                         continue;
                     }
@@ -1587,7 +1594,7 @@ impl Panel {
                     } else {
                         match module.flag {
                             1 | 2 => Some(Hit::Radio(module.flag)),
-                            128 => Some(Hit::Light(lighting_page::Hit::Power)),
+                            LIGHTING_MODULE => Some(Hit::Light(lighting_page::Hit::Power)),
                             8 => Some(Hit::Night),
                             _ => None,
                         }
@@ -1605,7 +1612,7 @@ impl Panel {
                                 self.state.radios.bluetooth,
                             ),
                             8 => (radio_summary(self.state.night), self.state.night),
-                            128 => self.requested_power.map_or_else(
+                            LIGHTING_MODULE => self.requested_power.map_or_else(
                                 || self.light.summary(),
                                 |power| ("正在切换…".into(), Some(power)),
                             ),
@@ -1629,15 +1636,17 @@ impl Panel {
                     }
                     if let Some(action) = toggle {
                         switch(p, RIGHT - 48., center, on);
-                        if on.is_some() && (module.flag != 128 || self.light.can_toggle()) {
+                        if on.is_some()
+                            && (edited || module.flag != LIGHTING_MODULE || self.light.can_toggle())
+                        {
                             area(&mut self.areas, switch_target(RIGHT - 48., center), action);
                         }
-                    } else if module.flag == 128 && !edited {
+                    } else if module.flag == LIGHTING_MODULE && !edited {
                         switch(p, RIGHT - 48., center, None);
                     }
                     y += height;
                 }
-                if self.modules == 0 && self.page == Page::Overview {
+                if self.modules & self.available_modules == 0 && self.page == Page::Overview {
                     p.text(
                         "在「编辑」里选择要显示的模块。",
                         [19., 43., RIGHT, 67.],
@@ -1836,17 +1845,23 @@ impl Panel {
     }
 }
 
-fn panel_height(page: Page, modules: u32, choices: usize) -> f32 {
+fn available_modules(lighting_enabled: bool) -> u32 {
+    MODULES.iter()
+        .filter(|module| lighting_enabled || module.flag != LIGHTING_MODULE)
+        .fold(0, |mask, module| mask | module.flag)
+}
+
+fn panel_height(page: Page, modules: u32, available: u32, choices: usize) -> f32 {
     match page {
         Page::Overview => {
             let total = MODULES
                 .iter()
-                .filter(|module| modules & module.flag != 0)
+                .filter(|module| modules & available & module.flag != 0)
                 .map(|module| if module.flag == 64 { 54. } else { 50. })
                 .sum::<f32>();
             (43. + total + 11.).max(82.)
         }
-        Page::Editor => 238.,
+        Page::Editor => 53. + 37. * available.count_ones() as f32,
         Page::Dock => 218.,
         Page::Lighting => 83.,
         _ if choices == 0 => 95.,

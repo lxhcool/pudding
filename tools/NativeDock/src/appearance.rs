@@ -136,6 +136,8 @@ impl Season {
 pub struct Preferences {
     #[serde(alias = "dockEnabled")]
     pub dock_enabled: bool,
+    #[serde(alias = "lightingEnabled")]
+    pub lighting_enabled: bool,
     #[serde(alias = "showWallpaperEngine")]
     pub show_wallpaper_engine: bool,
     #[serde(alias = "showNotificationBell")]
@@ -166,6 +168,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             dock_enabled: true,
+            lighting_enabled: false,
             show_wallpaper_engine: true,
             show_notification_bell: true,
             theme: 0,
@@ -395,6 +398,15 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::{Preferences, Season, parse};
+
+    #[test]
+    fn lighting_is_opt_in_even_with_the_legacy_quick_module_enabled() {
+        let old = parse::<Preferences>(r#"{"QuickControls":203}"#).unwrap();
+        assert!(!old.lighting_enabled);
+        let enabled = parse::<Preferences>(r#"{"LightingEnabled":true,"QuickControls":75}"#).unwrap();
+        assert!(enabled.lighting_enabled);
+        assert_eq!(enabled.quick_controls, 75);
+    }
 
     #[test]
     fn seasonal_setting_defaults_to_auto_and_respects_an_explicit_choice() {

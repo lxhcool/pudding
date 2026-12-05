@@ -1700,7 +1700,12 @@ impl Dock {
     }
 
     fn refresh(&mut self, media: &Media, scan: Option<WindowScan>) -> Result<bool> {
+        let lighting_enabled = self.settings.preferences.lighting_enabled;
         let mut settings_changed = self.settings.refresh();
+        if lighting_enabled != self.settings.preferences.lighting_enabled {
+            self.lighting_preference_changed();
+            self.sync_main();
+        }
         if let Some((pending, _)) = self.pending_controls {
             settings_changed |= self.settings.appearance.controls != pending;
             self.settings.appearance.controls = pending;
@@ -2347,6 +2352,11 @@ impl Dock {
     }
 
     fn open_main(&mut self, feature: Feature) -> Result<()> {
+        let feature = if feature == Feature::Lighting && !self.settings.preferences.lighting_enabled {
+            Feature::Home
+        } else {
+            feature
+        };
         self.dismiss_all_popups();
         if let Some(window) = &mut self.main_window {
             window.navigate(feature);
@@ -2375,6 +2385,15 @@ impl Dock {
                 unsafe { PostQuitMessage(0) };
             }
             Action::Dock => self.set_enabled(!self.enabled)?,
+            Action::LightingEnabled => {
+                let next = !self.settings.preferences.lighting_enabled;
+                if self.settings.set_preference("LightingEnabled", next.into()).is_ok() {
+                    self.settings_message = None;
+                    self.lighting_preference_changed();
+                } else {
+                    self.settings_message = Some(("未能保存米家灯光设置。", true));
+                }
+            }
             Action::Taskbar => {
                 if self.enabled {
                     self.taskbar(self.taskbar_guard.is_none())?;
@@ -2454,6 +2473,13 @@ impl Dock {
         }
         self.sync_main();
         Ok(true)
+    }
+
+    fn lighting_preference_changed(&mut self) {
+        self.dismiss_quick();
+        if !self.settings.preferences.lighting_enabled {
+            crate::lighting::recipes::stop();
+        }
     }
 
     fn sync_main(&mut self) {
@@ -2673,6 +2699,9 @@ impl Dock {
     }
 
     fn open_quick(&mut self, page: QuickPage) -> Result<()> {
+        if page == QuickPage::Lighting && !self.settings.preferences.lighting_enabled {
+            return self.open_main(Feature::Home);
+        }
         self.hide_caption();
         if let Some(snapshot) = quick_controls::poll_job(&mut self.quick_prefetch) {
             self.quick_snapshot = snapshot;

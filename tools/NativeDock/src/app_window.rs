@@ -52,6 +52,7 @@ enum Hit {
     Navigate(Feature),
     Section(Section),
     Dock,
+    LightingEnabled,
     Taskbar,
     Bell,
     Startup,
@@ -85,6 +86,7 @@ pub enum Action {
     Exit,
     Close,
     Dock,
+    LightingEnabled,
     Taskbar,
     Bell,
     Startup,
@@ -343,6 +345,9 @@ impl AppWindow {
     }
 
     pub fn sync(&mut self, model: &Model<'_>) {
+        if self.state.feature == Feature::Lighting && !model.settings.preferences.lighting_enabled {
+            self.navigate(Feature::Home);
+        }
         self.set_theme(model.light);
         self.filter(model.settings);
         self.invalidate();
@@ -855,6 +860,7 @@ impl AppWindow {
                 None
             }
             Hit::Dock => Some(Action::Dock),
+            Hit::LightingEnabled => Some(Action::LightingEnabled),
             Hit::Taskbar => Some(Action::Taskbar),
             Hit::Bell => Some(Action::Bell),
             Hit::Startup => Some(Action::Startup),
