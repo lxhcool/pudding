@@ -1656,7 +1656,7 @@ impl Panel {
             Page::Background => self.submit(move || {
                 Reply::Details(
                     page,
-                    crate::shell::background_apps()
+                    crate::shell::pin_catalog::background_choices()
                         .into_iter()
                         .map(Device::App)
                         .collect(),

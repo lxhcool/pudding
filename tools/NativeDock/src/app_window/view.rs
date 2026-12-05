@@ -1,4 +1,4 @@
-use super::{Area, Hit, Model, Section, State};
+use super::{AppGroup, Area, Hit, Model, Section, State};
 use crate::{
     app_runtime::Feature,
     appearance::{App, Season},
@@ -8,7 +8,7 @@ use crate::{
     lighting::Snapshot,
     popup,
     seasonal,
-    shell::{self, Icon},
+    shell::Icon,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -37,9 +37,11 @@ pub struct Frame {
     pub canvas: Drawing,
     pub edit_pos: Cell<Option<Rect>>,
     pub stage: Cell<Option<Rect>>,
+    pub pin_scroll: Cell<Option<(f32, f32, f32, f32, usize)>>,
+    pub pin_strip: Cell<(f32, usize)>,
     brand: ID2D1Bitmap,
     fonts: [IDWriteTextFormat; 7],
-    symbols: [Glyph; 9],
+    symbols: [Glyph; 10],
     seasonal_preview: RefCell<seasonal::Preview>,
 }
 
@@ -47,6 +49,7 @@ pub struct Frame {
 pub struct Placements {
     pub search: Option<Rect>,
     pub light: Option<Rect>,
+    pub missing_icons: Vec<(String, String, Option<String>)>,
 }
 
 impl Frame {
@@ -93,12 +96,15 @@ impl Frame {
             Glyph::new(&canvas, "M 0,1 H 10")?,
             Glyph::new(&canvas, "M 1,1 H 10 V 10 H 1 Z")?,
             Glyph::new(&canvas, "M 1,1 L 10,10 M 10,1 L 1,10")?,
+            Glyph::new(&canvas, "M 12,3 A 9,9 0 1 0 12,21 A 9,9 0 1 0 12,3 M 12,7 V 12 L 16,14")?,
         ];
         Ok(Self {
             geometry,
             canvas,
             edit_pos: Cell::new(None),
             stage: Cell::new(None),
+            pin_scroll: Cell::new(None),
+            pin_strip: Cell::new((0., 0)),
             brand,
             fonts,
             symbols,
@@ -130,10 +136,10 @@ impl Frame {
         self.canvas.begin(None, rgba_color(palette.bg))?;
         self.stage.set(None);
         areas.clear();
-        if cache.len() > 64 {
+        if cache.len() > 512 {
             cache.clear();
         }
-        let (places, gdi) = {
+        let (mut places, gdi, missing) = {
             let mut p = Paint {
                 frame: self,
                 scale,
@@ -144,6 +150,7 @@ impl Frame {
                 state,
                 icons: cache,
                 gdi: Vec::new(),
+                missing: Vec::new(),
                 clip: None,
             };
             p.shell(model);
@@ -154,11 +161,16 @@ impl Frame {
                     Placements::default()
                 }
                 Feature::Dock => p.dock(model, loading),
+                Feature::Widgets => {
+                    p.widgets(model)?;
+                    Placements::default()
+                }
                 Feature::Lighting => p.lighting(lamp, light_height)?,
             };
             p.unclip();
-            (places, p.gdi)
+            (places, p.gdi, p.missing)
         };
+        places.missing_icons = missing;
         self.canvas.finish()?;
         for (icon, [left, top, right, _]) in gdi {
             let px = |number: f32| (number * scale).round() as i32;
@@ -234,6 +246,7 @@ struct Paint<'a> {
     state: &'a State,
     icons: &'a mut HashMap<String, Option<Icon>>,
     gdi: Vec<(HICON, Rect)>,
+    missing: Vec<(String, String, Option<String>)>,
     clip: Option<Rect>,
 }
 
@@ -402,12 +415,21 @@ impl Paint<'_> {
         self.tile([x - 3.5, y - 3.5, x + 3.5, y + 3.5], 3.5, color);
     }
     fn icon(&mut self, app: &App, bounds: Rect) {
-        let icon = self.icons.entry(app.id.clone()).or_insert_with(|| {
-            shell::file_icon(&app.launch_item)
-                .or_else(|| app.image_path.as_deref().and_then(shell::file_icon))
-        });
-        if let Some(icon) = icon {
+        let source = self.state.catalog.icon_source(app);
+        if let Some(Some(icon)) = self.icons.get(source) {
             self.gdi.push((icon.0, bounds));
+        } else {
+            self.tile(bounds, 6., self.c.badge);
+            if let Some(ch) = app.name.chars().find(|c| c.is_alphanumeric()) {
+                self.center(&ch.to_uppercase().to_string(), bounds, 1, self.c.text);
+            }
+            if !self.icons.contains_key(source) {
+                self.missing.push((
+                    source.to_owned(),
+                    app.launch_item.clone(),
+                    app.image_path.clone(),
+                ));
+            }
         }
     }
 
@@ -433,7 +455,7 @@ impl Paint<'_> {
             self.c.muted,
         );
         self.text("工作区", [24., 62., 180., 83.], 1, self.c.muted);
-        let nav_items: [(Hit, &str, usize, bool, bool); 5] = [
+        let nav_items: [(Hit, &str, usize, bool, bool); 6] = [
             (
                 Hit::Navigate(Feature::Home),
                 "概览",
@@ -460,6 +482,13 @@ impl Paint<'_> {
                 "固定应用",
                 1,
                 self.state.feature == Feature::Dock && self.state.section == Section::Pins,
+                false,
+            ),
+            (
+                Hit::Navigate(Feature::Widgets),
+                "桌面组件",
+                9,
+                self.state.feature == Feature::Widgets,
                 false,
             ),
             (
@@ -532,6 +561,7 @@ impl Paint<'_> {
                 Section::Pins => "设置 / 固定应用",
             },
             Feature::Lighting => "设置 / 桌面灯光",
+            Feature::Widgets => "桌面组件",
         };
         self.text(title, [CONTENT, 7., w - 154., 42.], 1, self.c.muted);
         for (i, hit) in [Hit::Minimize, Hit::Maximize, Hit::Close]
@@ -573,10 +603,60 @@ impl Paint<'_> {
         self.text(description, [x, y + 36., r, y + 57.], 0, self.c.quiet);
     }
 
+    fn widgets(&mut self, model: &Model<'_>) -> Result<()> {
+        use crate::desktop_clock;
+        let config = model.settings.preferences.desktop_clock;
+        let x = CONTENT;
+        let right = self.width - 28.;
+        self.text("桌面时钟", [x, 72., right - 66., 112.], 4, self.c.text);
+        self.switch(right - 44., 92., config.enabled, Hit::ClockEnabled, true);
+        self.text("拖动预览中的时钟，调整它在主屏桌面的位置。", [x, 119., right, 149.], 0, self.c.quiet);
+
+        let (work, _, dpi) = crate::appearance_preview::display_info();
+        let w = ((work.right - work.left) as f32 / dpi as f32).max(1.);
+        let h = ((work.bottom - work.top) as f32 / dpi as f32).max(1.);
+        let scale = ((right-x)/w).min(240./h);
+        let left = (x+right-w*scale)*0.5;
+        let top = 166.;
+        let stage = [left, top, left+w*scale, top+h*scale];
+        self.box_(stage, 9., rgb(0x293432), self.c.control_border);
+        self.focus(Hit::ClockPosition, stage);
+        let unit = config.unit()*scale;
+        let cw = desktop_clock::WIDTH*unit;
+        let ch = desktop_clock::HEIGHT*unit;
+        let (px,py) = self.state.clock_position.unwrap_or((config.x,config.y));
+        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        desktop_clock::draw(&self.frame.canvas,
+            (left+(w*scale-cw)*f32::from(px.min(1000))/1000.)*self.scale,
+            (top+(h*scale-ch)*f32::from(py.min(1000))/1000.)*self.scale,
+            unit*self.scale, config.style, time)?;
+        self.hit(Hit::ClockPosition, [left+cw/2., top+ch/2., stage[2]-cw/2., stage[3]-ch/2.], true);
+
+        let style_row = stage[3] + 24.;
+        self.text("时钟风格", [x, style_row, right - 180., style_row + 34.], 2, self.c.text);
+        for (i, label) in ["极简", "玻璃", "点阵"].into_iter().enumerate() {
+            let l = right - 162. + 54. * i as f32;
+            self.segment(
+                label,
+                [l, style_row, l + 50., style_row + 34.],
+                Hit::ClockStyle(i as u8),
+                config.style.min(2) == i as u8,
+            );
+        }
+
+        let row = style_row + 46.;
+        self.text("时钟大小", [x,row,right-180.,row+34.], 2, self.c.text);
+        for (i,label) in ["小","中","大"].into_iter().enumerate() {
+            let l = right-162.+54.*i as f32;
+            self.segment(label, [l,row,l+50.,row+34.], Hit::ClockSize(i as u8), config.size.min(2)==i as u8);
+        }
+        Ok(())
+    }
+
     fn home(&mut self, model: &Model<'_>) {
         let (x, r) = (CONTENT, self.width - 28.);
         let y = 70. - self.state.scroll;
-        self.heading("概览", "集中管理桌面 Dock、系统偏好与智能灯光。", x, y, r);
+        self.heading("概览", "管理 Dock、桌面组件与智能灯光。", x, y, r);
         let top = y + 79.;
         let middle = (x + r) * 0.5;
         for (i, (l, right, title, desc, feature)) in [
@@ -1155,88 +1235,216 @@ impl Paint<'_> {
     }
 
     fn pins(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>, loading: bool) -> Placements {
-        let middle = (x + r) * 0.5;
-        let bottom = self.height - 24.;
-        let pinned = &model.settings.pins;
-        let visible = ((bottom - y - 110.) / 38.).floor().max(1.) as usize;
+        let bottom = self.height - 22.;
+        for (i, (group, label)) in [(AppGroup::All, "全部"), (AppGroup::Installed, "自行安装"),
+            (AppGroup::System, "系统应用")].into_iter().enumerate() {
+            let left = x + i as f32 * 82.;
+            self.segment(label, [left, y, left + 78., y + 30.], Hit::AppGroup(group), self.state.group == group);
+        }
+        let y = y + 40.;
+        let pinned = &self.state.pinned_indices;
         let selected = self
             .state
             .pinned
             .as_deref()
-            .and_then(|id| pinned.iter().position(|item| item.id == id));
-        let can_add = self.state.available.as_deref().is_some_and(|id| {
-            self.state
-                .match_indices
-                .iter()
-                .any(|&index| self.state.catalog[index].id == id)
-        });
-        let a = middle - 8.;
-        let b = middle + 8.;
-        self.card([x, y, a, bottom]);
-        self.card([b, y, r, bottom]);
+            .and_then(|id| pinned.iter().position(|&i| model.settings.pins.get(i).is_some_and(|p| p.id == id)));
+
+        // ── Top Card: Visual Horizontal Dock Strip ──
+        let inner_w = (r - x - 28.).max(200.);
+        let dock_cols = (inner_w / 70.).floor().clamp(4., 9.) as usize;
+        let dock_rows = if pinned.is_empty() {
+            1
+        } else {
+            pinned.len().div_ceil(dock_cols).min(2)
+        };
+        let tile_h = 62.;
+        let tile_gap = 6.;
+        let dock_h = if pinned.is_empty() {
+            94.
+        } else {
+            46. + dock_rows as f32 * tile_h + (dock_rows - 1) as f32 * tile_gap + 14.
+        };
+        let dock_bottom = y + dock_h;
+        self.frame.pin_strip.set((dock_bottom, dock_cols));
+        self.card([x, y, r, dock_bottom]);
+
         self.text(
-            "已固定",
-            [x + 16., y + 12., a - 66., y + 46.],
+            "当前 Dock",
+            [x + 16., y + 10., x + 110., y + 40.],
             2,
             self.c.text,
         );
         self.box_(
-            [a - 65., y + 17., a - 17., y + 40.],
+            [x + 92., y + 14., x + 138., y + 36.],
             8.,
             self.c.badge,
             self.c.border,
         );
         self.center(
             &format!("{} 个", pinned.len()),
-            [a - 65., y + 17., a - 17., y + 40.],
+            [x + 92., y + 14., x + 138., y + 36.],
             1,
             self.c.quiet,
         );
-        let textbox = [b + 16., y + 12., r - 16., y + 46.];
-        self.box_(textbox, 8., self.c.control, self.c.control_border);
-        self.text("⌕", [b + 24., y + 12., b + 43., y + 46.], 3, self.c.quiet);
-        if !self.state.query.is_empty() {
-            let rect = [r - 42., y + 14., r - 18., y + 44.];
-            self.center("×", rect, 2, self.c.quiet);
-            self.hit(Hit::ClearSearch, rect, true);
-        }
-        for (row, index) in (self.state.pinned_offset..pinned.len())
-            .take(visible)
-            .enumerate()
-        {
-            let top = y + 56. + row as f32 * 38.;
-            self.app_row(
-                &pinned[index],
-                [x + 10., top, a - 10., top + 36.],
-                Hit::Pinned(index),
-                selected == Some(index),
+
+        if let Some(sel) = selected {
+            self.button(
+                "← 左移",
+                [r - 208., y + 11., r - 144., y + 38.],
+                Hit::Move(-1),
+                sel > 0,
+                false,
             );
-        }
-        for (row, &index) in self
-            .state
-            .match_indices
-            .iter()
-            .skip(self.state.available_offset)
-            .take(visible)
-            .enumerate()
-        {
-            let top = y + 56. + row as f32 * 38.;
-            let app = &self.state.catalog[index];
-            self.app_row(
-                app,
-                [b + 10., top, r - 10., top + 36.],
-                Hit::Available(index),
-                self.state.available.as_deref() == Some(app.id.as_str()),
+            self.button(
+                "右移 →",
+                [r - 138., y + 11., r - 74., y + 38.],
+                Hit::Move(1),
+                sel + 1 < pinned.len(),
+                false,
             );
-        }
-        if pinned.is_empty() {
-            self.center(
-                "还没有固定应用",
-                [x + 15., y + 74., a - 15., bottom - 61.],
-                0,
+            self.button(
+                "移除",
+                [r - 68., y + 11., r - 14., y + 38.],
+                Hit::Remove,
+                true,
+                false,
+            );
+        } else {
+            self.text(
+                "点击图标调整顺序 · 悬停点 × 快速移除",
+                [x + 150., y + 11., r - 16., y + 39.],
+                1,
                 self.c.muted,
             );
         }
+
+        if pinned.is_empty() {
+            self.center(
+                if model.settings.pins.is_empty() { "还没有固定应用，点击下方应用即可添加到 Dock" }
+                else if loading { "正在读取应用…" } else { "此分类暂无已固定的应用" },
+                [x + 16., y + 46., r - 16., dock_bottom - 10.],
+                0,
+                self.c.muted,
+            );
+        } else {
+            let tile_w = (inner_w - (dock_cols - 1) as f32 * tile_gap) / dock_cols as f32;
+            let max_show = dock_cols * 2;
+            let start = self
+                .state
+                .pinned_offset
+                .min(pinned.len().saturating_sub(max_show));
+            for (slot, &index) in pinned.iter().skip(start).take(max_show).enumerate() {
+                let Some(app) = model.settings.pins.get(index) else { continue };
+                let col = slot % dock_cols;
+                let row = slot / dock_cols;
+                let tl = x + 14. + col as f32 * (tile_w + tile_gap);
+                let tt = y + 46. + row as f32 * (tile_h + tile_gap);
+                let bounds = [tl, tt, tl + tile_w, tt + tile_h];
+                let hit = Hit::Pinned(index);
+                let rem_hit = Hit::QuickRemove(index);
+                let is_sel = selected == Some(index);
+                let is_hover = self.active(hit) || self.active(rem_hit);
+                let fill = if is_sel {
+                    self.c.selected
+                } else if is_hover {
+                    self.c.hover
+                } else {
+                    self.c.elevated
+                };
+                let border = if is_sel {
+                    self.c.accent
+                } else if is_hover {
+                    self.c.control_border
+                } else {
+                    self.c.border
+                };
+                self.box_(bounds, 10., fill, border);
+                let icon_x = tl + (tile_w - 28.) * 0.5;
+                self.icon(app, [icon_x, tt + 8., icon_x + 28., tt + 36.]);
+                if app.in_tray {
+                    self.tile([tl + 6., tt + 6., tl + 11., tt + 11.], 2.5, self.c.accent);
+                }
+                self.center(
+                    &app.name,
+                    [tl + 4., tt + 38., tl + tile_w - 4., tt + 58.],
+                    1,
+                    if is_sel || is_hover {
+                        self.c.text
+                    } else {
+                        self.c.quiet
+                    },
+                );
+                self.focus(hit, bounds);
+                self.hit(hit, bounds, true);
+
+                if is_hover || is_sel {
+                    let close_rect = [tl + tile_w - 20., tt + 3., tl + tile_w - 3., tt + 20.];
+                    let close_hover = self.active(rem_hit);
+                    self.tile(
+                        close_rect,
+                        8.5,
+                        if close_hover {
+                            self.c.danger_soft
+                        } else {
+                            self.c.badge
+                        },
+                    );
+                    self.center(
+                        "×",
+                        close_rect,
+                        1,
+                        if close_hover {
+                            self.c.danger
+                        } else {
+                            self.c.quiet
+                        },
+                    );
+                    self.hit(rem_hit, close_rect, true);
+                }
+            }
+        }
+
+        // ── Bottom Card: Full-Width Search + 3-Column Visual App Library ──
+        let lib_y = dock_bottom + 12.;
+        self.card([x, lib_y, r, bottom]);
+
+        let search_right = r - 92.;
+        let textbox = [x + 14., lib_y + 12., search_right, lib_y + 46.];
+        self.box_(textbox, 9., self.c.control, self.c.control_border);
+        self.text(
+            "⌕",
+            [x + 22., lib_y + 12., x + 41., lib_y + 46.],
+            3,
+            self.c.quiet,
+        );
+        if !self.state.query.is_empty() {
+            let rect = [search_right - 26., lib_y + 14., search_right - 2., lib_y + 44.];
+            self.center("×", rect, 2, self.c.quiet);
+            self.hit(Hit::ClearSearch, rect, true);
+        }
+        let count_rect = [r - 84., lib_y + 17., r - 14., lib_y + 41.];
+        self.box_(count_rect, 8., self.c.badge, self.c.border);
+        self.center(
+            &format!("{} 个应用", self.state.match_indices.len()),
+            count_rect,
+            1,
+            self.c.quiet,
+        );
+
+        let grid_top = lib_y + 56.;
+        let grid_bottom = bottom - 12.;
+        let cols = 3usize;
+        let card_h = 48.;
+        let gap = 8.;
+        let visible_rows = (((grid_bottom - grid_top) + gap) / (card_h + gap))
+            .floor()
+            .max(1.) as usize;
+        let total_rows = self.state.match_indices.len().div_ceil(cols);
+        self.frame.pin_scroll.set(None);
+        let has_scroll = total_rows > visible_rows;
+        let grid_right = if has_scroll { r - 22. } else { r - 14. };
+        let col_w = ((grid_right - (x + 14.) - (cols - 1) as f32 * gap) / cols as f32).max(120.);
+
         if self.state.match_indices.is_empty() {
             let message = if loading {
                 "正在读取应用…"
@@ -1247,82 +1455,107 @@ impl Paint<'_> {
             };
             self.center(
                 message,
-                [b + 15., y + 74., r - 15., bottom - 61.],
+                [x + 16., grid_top, r - 16., grid_bottom],
                 0,
                 self.c.muted,
             );
-        }
-        self.tile(
-            [x + 16., bottom - 59., a - 16., bottom - 58.],
-            0.,
-            self.c.divider,
-        );
-        self.tile(
-            [b + 16., bottom - 59., r - 16., bottom - 58.],
-            0.,
-            self.c.divider,
-        );
-        self.button(
-            "上移",
-            [x + 15., bottom - 48., x + 69., bottom - 16.],
-            Hit::Move(-1),
-            selected.is_some_and(|index| index > 0),
-            false,
-        );
-        self.button(
-            "下移",
-            [x + 75., bottom - 48., x + 129., bottom - 16.],
-            Hit::Move(1),
-            selected.is_some_and(|index| index + 1 < pinned.len()),
-            false,
-        );
-        self.button(
-            "移除",
-            [a - 73., bottom - 48., a - 16., bottom - 16.],
-            Hit::Remove,
-            selected.is_some(),
-            false,
-        );
-        self.text(
-            "双击列表项也可快速固定",
-            [b + 16., bottom - 49., r - 117., bottom - 15.],
-            1,
-            self.c.muted,
-        );
-        self.button(
-            "固定到 Dock",
-            [r - 110., bottom - 48., r - 16., bottom - 16.],
-            Hit::Add,
-            can_add,
-            true,
-        );
-        Placements {
-            search: Some([b + 46., y + 21., r - 44., y + 41.]),
-            light: None,
-        }
-    }
-
-    fn app_row(&mut self, app: &App, bounds: Rect, hit: Hit, selected: bool) {
-        let [l, t, r, b] = bounds;
-        if selected || self.active(hit) {
-            self.tile(
-                bounds,
-                8.,
-                if selected {
-                    self.c.selected
-                } else {
+        } else {
+            let max_row_start = total_rows.saturating_sub(visible_rows);
+            let start_row = (self.state.available_offset / cols).min(max_row_start);
+            let start_idx = start_row * cols;
+            for (slot, &index) in self
+                .state
+                .match_indices
+                .iter()
+                .skip(start_idx)
+                .take(visible_rows * cols)
+                .enumerate()
+            {
+                let col = slot % cols;
+                let row = slot / cols;
+                let cl = x + 14. + col as f32 * (col_w + gap);
+                let ct = grid_top + row as f32 * (card_h + gap);
+                let bounds = [cl, ct, cl + col_w, ct + card_h];
+                let app = &self.state.catalog.apps[index];
+                let is_pinned = model.settings.pins.iter().any(|p| p.id.eq_ignore_ascii_case(&app.id));
+                let hit = Hit::Available(index);
+                let is_hover = self.active(hit);
+                let fill = if is_hover {
                     self.c.hover
-                },
-            );
+                } else if is_pinned {
+                    self.c.accent_soft
+                } else {
+                    self.c.elevated
+                };
+                let border = if is_pinned {
+                    self.c.accent
+                } else if is_hover {
+                    self.c.control_border
+                } else {
+                    self.c.border
+                };
+                self.box_(bounds, 9., fill, border);
+                self.icon(app, [cl + 10., ct + 11., cl + 36., ct + 37.]);
+                self.text(
+                    &app.name,
+                    [cl + 44., ct, cl + col_w - 36., ct + card_h],
+                    0,
+                    self.c.text,
+                );
+                let pill = [cl + col_w - 30., ct + 13., cl + col_w - 8., ct + 35.];
+                if is_pinned {
+                    self.tile(pill, 11., self.c.accent);
+                    self.center("✓", pill, 1, rgb(0xffffff));
+                } else {
+                    self.tile(
+                        pill,
+                        11.,
+                        if is_hover {
+                            self.c.selected
+                        } else {
+                            self.c.badge
+                        },
+                    );
+                    self.center(
+                        "+",
+                        pill,
+                        2,
+                        if is_hover { self.c.text } else { self.c.quiet },
+                    );
+                }
+                self.focus(hit, bounds);
+                self.hit(hit, bounds, true);
+            }
+
+            if has_scroll {
+                let track_top = grid_top + 2.;
+                let track_h = (grid_bottom - grid_top - 4.).max(24.);
+                let thumb_h = (track_h * visible_rows as f32 / total_rows as f32).max(26.);
+                let travel = (track_h - thumb_h).max(1.);
+                let progress = start_row as f32 / max_row_start.max(1) as f32;
+                let thumb_y = track_top + travel * progress;
+                let dragging = self.state.pin_scroll_drag.is_some();
+                let hover = self.active(Hit::PinScroll);
+                let (left_x, right_x, radius, thumb_color) = if dragging {
+                    (r - 13., r - 7., 3., self.c.accent)
+                } else if hover {
+                    (r - 13., r - 7., 3., self.c.quiet)
+                } else {
+                    (r - 12., r - 8., 2., self.c.control_border)
+                };
+                self.tile([left_x, thumb_y, right_x, thumb_y + thumb_h], radius, thumb_color);
+                self.hit(Hit::PinScroll, [r - 18., grid_top, r - 2., grid_bottom], true);
+                self.frame
+                    .pin_scroll
+                    .set(Some((track_top, thumb_y, thumb_h, travel, max_row_start)));
+            }
         }
-        self.icon(app, [l + 9., t + 7., l + 31., t + 29.]);
-        let label_end = if app.in_tray {
-            self.text("托盘", [r - 41., t + 1., r - 6., b - 1.], 1, self.c.quiet);
-            r - 45.
-        } else { r - 9. };
-        self.text(&app.name, [l + 42., t + 1., label_end, b - 1.], 0, self.c.text);
-        self.focus(hit, bounds);
-        self.hit(hit, bounds, true);
+
+        Placements {
+            search: Some([x + 44., lib_y + 20., search_right - 28., lib_y + 40.]),
+            light: None,
+            missing_icons: Vec::new(),
+        }
     }
 
     fn lighting(
@@ -1563,6 +1796,7 @@ impl Paint<'_> {
         Ok(Placements {
             light: Some([x + 12., top + 24., split - 12., self.height - 24.]),
             search: None,
+            missing_icons: Vec::new(),
         })
     }
 }

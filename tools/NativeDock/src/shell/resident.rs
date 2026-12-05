@@ -26,7 +26,7 @@ type Product = (String, String);
 static PRODUCTS: LazyLock<Mutex<HashMap<String, Option<Product>>>> =
     LazyLock::new(Default::default);
 
-fn product(path: &str) -> Option<Product> {
+pub(super) fn product(path: &str) -> Option<Product> {
     if let Some(value) = PRODUCTS.lock().ok()?.get(path) {
         return value.clone();
     }

@@ -57,7 +57,7 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetCapture, GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN,
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_DOWN,
                 VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
             },
             Shell::{DragAcceptFiles, HDROP},
@@ -203,16 +203,7 @@ impl Status {
                 Network::Ethernet
             }
         });
-        let window = unsafe { GetForegroundWindow() };
-        let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        let language = (unsafe { GetKeyboardLayout(thread) }.0 as usize & 0x3ff) as u16;
-        let input = match language {
-            4 => "中",
-            9 => "英",
-            17 => "日",
-            18 => "한",
-            _ => "",
-        };
+        let input = crate::input_method::Target::current().map_or("", |target| target.badge());
         Self {
             input,
             network,
@@ -266,7 +257,7 @@ fn display() -> (RECT, f64) {
     (work, scale)
 }
 
-fn display_info() -> (RECT, RECT, f64) {
+pub(crate) fn display_info() -> (RECT, RECT, f64) {
     monitor_info(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
 }
 
@@ -2524,6 +2515,10 @@ impl Dock {
                 unsafe { PostQuitMessage(0) };
             }
             Action::Dock => self.set_enabled(!self.enabled)?,
+            Action::DesktopClock(config) => {
+                let saved = self.settings.set_preference("DesktopClock", serde_json::json!(config)).is_ok();
+                self.settings_message = (!saved).then_some(("未能保存桌面时钟设置。", true));
+            }
             Action::LightingEnabled => {
                 let next = !self.settings.preferences.lighting_enabled;
                 if self.settings.set_preference("LightingEnabled", next.into()).is_ok() {
@@ -2858,7 +2853,7 @@ impl Dock {
                     let (anchor, parent) = panel.menu_anchor(point);
                     self.dismiss_menu();
                     let mut menu = Menu::open(self.instance, menus::stored_app(id), self.scale as f32,
-                        self.light, self.screen, anchor, false, Some(parent))?;
+                        self.light, self.screen, anchor, false, menus::Placement::Beside(parent))?;
                     menu.paint(|_| None)?;
                     self.menu = Some(menu);
                 } else {
@@ -3023,7 +3018,7 @@ impl Dock {
             work,
             anchor,
             simple,
-            None,
+            menus::Placement::AboveLeft,
         )?;
         let icon = |id: &str| self.icons.get(id).map(|entry| entry.icon.0);
         menu.paint(icon)?;
@@ -3042,7 +3037,7 @@ impl Dock {
                     self.work,
                     point,
                     true,
-                    Some(parent),
+                    menus::Placement::Beside(parent),
                 )?;
                 menu.paint(|_| None)?;
                 self.submenu = Some(menu);
@@ -3261,6 +3256,14 @@ impl Dock {
                     .submit("tray:native".into(), crate::tray_overflow::open_native_overflow)
             }
             MenuAction::WindowsShortcut(key) => shell_actions::windows_shortcut(key.into()),
+            MenuAction::InputMode(target, chinese) => {
+                let changed = target.set_chinese(chinese);
+                self.status.input = crate::input_method::Target::current().map_or("", |target| target.badge());
+                changed
+            }
+            MenuAction::InputProfile(target, profile) => {
+                crate::input_method::activate(target, &profile).unwrap_or(false)
+            }
             MenuAction::Sleep => shell_actions::sleep(),
         };
         if !ok {
@@ -3314,7 +3317,11 @@ impl Dock {
                 }
             }
             QuickChange::Background(app, pin) => {
-                let id = app.id.clone();
+                // Earlier versions saved background entries using the executable path as ID.
+                let id = self.settings.pins.iter().find(|p| p.id.eq_ignore_ascii_case(&app.id))
+                    .or_else(|| self.settings.pins.iter().find(|p| p.background &&
+                        app.image_path.as_deref().is_some_and(|path| p.id.eq_ignore_ascii_case(path))))
+                    .map_or_else(|| app.id.clone(), |p| p.id.clone());
                 if !self.set_pin(Some(app), &id, pin) {
                     self.tip("无法保存常驻应用设置");
                 }
@@ -3612,7 +3619,23 @@ impl Dock {
             Some(Control::Input) => {
                 self.hide_caption();
                 self.dismiss_all_popups();
-                let _ = shell_actions::windows_shortcut(0x20);
+                let rows = crate::input_method::Target::current()
+                    .map(menus::input_methods).unwrap_or_default();
+                if rows.is_empty() {
+                    self.tip("无法读取当前输入法");
+                } else {
+                    let music = if self.has_music { MUSIC_WIDTH } else { 0. };
+                    let center = self.strip_left() + music + TRAY_WIDTH
+                        + (INPUT_BUTTON_LEFT + INPUT_BUTTON_RIGHT) / 2.;
+                    let anchor = POINT {
+                        x: self.position.origin.x + (center * self.scale).round() as i32,
+                        y: self.dock_anchor().y,
+                    };
+                    let mut menu = Menu::open(self.instance, rows, self.scale as f32, self.light,
+                        self.work, anchor, true, menus::Placement::AboveCenter)?;
+                    menu.paint(|_| None)?;
+                    self.menu = Some(menu);
+                }
             }
             Some(Control::Quick) => self.open_quick(QuickPage::Overview)?,
             Some(Control::Notices) => self.open_status(StatusKind::Notices)?,
@@ -5795,6 +5818,7 @@ pub fn run(options: &Options) -> Result<String> {
     let mut paints = 1u64;
     let mut wave_paints = 0u64;
     let mut next_main = start;
+    let mut desktop_clock = crate::desktop_clock::DesktopClock::default();
     loop {
         let status = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
         if status < 0 {
@@ -5870,6 +5894,9 @@ pub fn run(options: &Options) -> Result<String> {
             last_frame = now;
             if now >= next_main {
                 next_main = now + Duration::from_millis(120);
+                if options.native_app || options.data_dir.is_some() {
+                    desktop_clock.poll(dock.instance, dock.settings.preferences.desktop_clock, now);
+                }
                 dock.poll_native_popup(now);
                 if let Some(tray) = &mut tray {
                     tray.poll(now);

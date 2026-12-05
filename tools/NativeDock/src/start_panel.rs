@@ -86,7 +86,7 @@ impl Panel {
             let (send, receive) = std::sync::mpsc::sync_channel(1);
             std::thread::spawn(move || {
                 if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
-                    let apps = shell::installed_apps();
+                    let apps = shell::installed_apps(|_, _| true);
                     let _ = send.send(apps);
                     unsafe { RoUninitialize() };
                 }

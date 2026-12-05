@@ -49,6 +49,8 @@ pub enum Action {
     TrayIcon(String),
     OpenSystemTray,
     WindowsShortcut(u8),
+    InputMode(crate::input_method::Target, bool),
+    InputProfile(crate::input_method::Target, windows::Win32::UI::TextServices::TF_INPUTPROCESSORPROFILE),
     Sleep,
 }
 
@@ -141,6 +143,20 @@ fn submenu(label: &str, glyph: Option<&'static str>, children: Vec<Item>) -> Ite
         action: None,
         submenu: children,
     })
+}
+
+pub fn input_methods(target: crate::input_method::Target) -> Vec<Item> {
+    let mut rows = Vec::new();
+    if let Some(chinese) = target.chinese() {
+        rows.push(checked_plain("中文输入", chinese, Action::InputMode(target, true)));
+        rows.push(checked_plain("英文输入", !chinese, Action::InputMode(target, false)));
+    }
+    if let Ok(profiles) = crate::input_method::list() && !profiles.is_empty() {
+        if !rows.is_empty() { rows.push(Item::Separator); }
+        rows.extend(profiles.into_iter().map(|p|
+            checked_plain(&p.name, p.checked, Action::InputProfile(target, p.native))));
+    }
+    rows
 }
 
 pub fn start_links() -> Vec<Item> {
@@ -458,6 +474,12 @@ pub enum Selection {
     Submenu(Vec<Item>, POINT, RECT),
 }
 
+pub enum Placement {
+    AboveLeft,
+    AboveCenter,
+    Beside(RECT),
+}
+
 pub struct Menu {
     popup: Popup,
     rows: Vec<Item>,
@@ -533,7 +555,7 @@ impl Menu {
         work: RECT,
         anchor: POINT,
         simple: bool,
-        parent: Option<RECT>,
+        placement: Placement,
     ) -> Result<Self> {
         let normal = popup::font(13., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let heading = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -562,17 +584,21 @@ impl Menu {
             })
             .fold(if simple { 148. } else { 173.333 }, f32::max)
             .min(340.);
-        let available_bottom = if parent.is_some() {
+        let available_bottom = if matches!(placement, Placement::Beside(_)) {
             work.bottom
         } else {
             anchor.y
         };
         let height = (rows.iter().map(Item::height).sum::<f32>() + 2. * MENU_PADDING)
             .min(((available_bottom - work.top) as f32 / scale).max(40.));
-        let bounds = parent.map(|parent| submenu_bounds(
-            work, parent, anchor.y, (width * scale).round() as i32,
-            (height * scale).round() as i32, (SUBMENU_GAP * scale).round() as i32,
-        ));
+        let width_px = (width * scale).round() as i32;
+        let bounds = match placement {
+            Placement::Beside(parent) => Some(submenu_bounds(
+                work, parent, anchor.y, width_px,
+                (height * scale).round() as i32, (SUBMENU_GAP * scale).round() as i32,
+            )),
+            _ => None,
+        };
         let (width, height) = bounds.map_or((width, height), |r| (
             (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale,
         ));
@@ -588,7 +614,11 @@ impl Menu {
         if let Some(r) = bounds {
             popup.fade_in_place(POINT { x: r.left, y: r.top });
         } else {
-            popup.place_above(anchor, work, false);
+            let mut top_anchor = anchor;
+            if matches!(placement, Placement::AboveCenter) {
+                top_anchor.x -= width_px / 2;
+            }
+            popup.place_above(top_anchor, work, false);
         }
         let mut view = Self {
             popup,

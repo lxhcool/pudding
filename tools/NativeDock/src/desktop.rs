@@ -141,9 +141,13 @@ pub struct Window(pub HWND);
 
 impl Window {
     pub fn child(instance: HINSTANCE, parent: HWND, title: PCWSTR) -> Result<Self> {
+        Self::child_with_style(instance, parent, title, WINDOW_EX_STYLE(0))
+    }
+
+    pub fn child_with_style(instance: HINSTANCE, parent: HWND, title: PCWSTR, style: WINDOW_EX_STYLE) -> Result<Self> {
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                style,
                 CLASS,
                 title,
                 WS_CHILD,

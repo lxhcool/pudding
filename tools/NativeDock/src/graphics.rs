@@ -194,6 +194,20 @@ fn icon_converter(icon: HICON) -> Result<(IWICImagingFactory, IWICFormatConverte
     }
 }
 
+pub(crate) fn has_icon_artwork(icon: HICON) -> bool {
+    icon_converter(icon).and_then(|(_, image)| icon_bounds(&image)).is_ok()
+}
+
+fn icon_bounds(converter: &IWICFormatConverter) -> Result<(WICRect, f32)> {
+    let (mut width, mut height) = (0, 0);
+    unsafe { converter.GetSize(&mut width, &mut height)? };
+    let stride = width.checked_mul(4).ok_or(E_INVALIDARG)?;
+    let len = stride.checked_mul(height).ok_or(E_INVALIDARG)?;
+    let mut pixels = vec![0; len as usize];
+    unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels)? };
+    icon_ink(&pixels, width, height).ok_or(E_INVALIDARG.into())
+}
+
 fn icon_ink(pixels: &[u8], width: u32, height: u32) -> Option<(WICRect, f32)> {
     if width == 0 || height == 0 {
         return None;
@@ -831,14 +845,7 @@ impl Drawing {
 
     pub fn cropped_icon_bitmap(&self, icon: HICON) -> Result<CroppedIcon> {
         let (factory, converter) = icon_converter(icon)?;
-        let mut width = 0;
-        let mut height = 0;
-        unsafe { converter.GetSize(&mut width, &mut height)? };
-        let stride = width.checked_mul(4).ok_or(E_INVALIDARG)?;
-        let len = stride.checked_mul(height).ok_or(E_INVALIDARG)?;
-        let mut pixels = vec![0; len as usize];
-        unsafe { converter.CopyPixels(std::ptr::null(), stride, &mut pixels)? };
-        let (bounds, ink_area) = icon_ink(&pixels, width, height).ok_or(E_INVALIDARG)?;
+        let (bounds, ink_area) = icon_bounds(&converter)?;
         let bitmap = unsafe {
             let clipper = factory.CreateBitmapClipper()?;
             clipper.Initialize(&converter, &bounds)?;

@@ -6,8 +6,10 @@ mod appearance;
 mod appearance_preview;
 mod audio;
 mod desktop;
+mod desktop_clock;
 mod glyphs;
 mod graphics;
+mod input_method;
 mod jump_list;
 mod layout;
 mod lighting;
@@ -141,6 +143,7 @@ impl Options {
                     options.initial_feature = Some(match value.to_str() {
                         Some("home") => app_runtime::Feature::Home,
                         Some("dock") => app_runtime::Feature::Dock,
+                        Some("widgets") => app_runtime::Feature::Widgets,
                         Some("lighting") => app_runtime::Feature::Lighting,
                         _ => {
                             return Err(io::Error::new(

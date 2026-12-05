@@ -38,6 +38,7 @@ pub enum Feature {
     Home,
     Dock,
     Lighting,
+    Widgets,
 }
 
 impl Feature {
@@ -46,6 +47,7 @@ impl Feature {
             Self::Home => 0,
             Self::Dock => 1,
             Self::Lighting => 2,
+            Self::Widgets => 3,
         }
     }
 
@@ -54,6 +56,7 @@ impl Feature {
             0 => Some(Self::Home),
             1 => Some(Self::Dock),
             2 => Some(Self::Lighting),
+            3 => Some(Self::Widgets),
             _ => None,
         }
     }

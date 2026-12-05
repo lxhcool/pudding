@@ -991,7 +991,19 @@ fn expand_known_folder(path: &str) -> String {
     trimmed.to_string()
 }
 
-fn registry_tray_paths() -> Vec<(String, String)> {
+pub(crate) fn catalog_executables() -> (HashSet<String>, HashMap<String, String>) {
+    let registry = registry_tray_paths();
+    let active = with_automation(|automation| Some(collect_tray_names(automation, false)))
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|label| tray_pin(&clean_tooltip(&label), &registry).image_path)
+        .filter_map(|path| Some((executable_key(&path)?, path)))
+        .collect();
+    let registered = registry.into_iter().filter_map(|(_, path)| executable_key(&path)).collect();
+    (registered, active)
+}
+
+pub(crate) fn registry_tray_paths() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut root = HKEY::default();
     if unsafe {

@@ -5,12 +5,12 @@ use crate::{
     appearance::{App, Controls, Season, Settings},
     desktop::Window,
     quick_controls::Panel,
-    shell::{self, Icon},
+    shell::{self, Icon, pin_catalog::PinCatalog},
 };
 use std::{
     collections::{HashMap, HashSet},
     sync::mpsc::{self, Receiver, TryRecvError},
-    time::{Duration, Instant},
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -24,7 +24,7 @@ use windows::{
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+                GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
                 TRACKMOUSEEVENT, TrackMouseEvent, VK_SHIFT,
             },
             WindowsAndMessaging::*,
@@ -48,11 +48,28 @@ pub enum Section {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppGroup {
+    All,
+    Installed,
+    System,
+}
+
+impl AppGroup {
+    fn includes(self, catalog: &PinCatalog, app: &App) -> bool {
+        self == Self::All || (self == Self::System) == catalog.is_system(app)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
     Navigate(Feature),
     Section(Section),
     Dock,
     LightingEnabled,
+    ClockEnabled,
+    ClockStyle(u8),
+    ClockSize(u8),
+    ClockPosition,
     Taskbar,
     Bell,
     Startup,
@@ -67,8 +84,10 @@ enum Hit {
     Slider(usize),
     Reset,
     Pinned(usize),
+    QuickRemove(usize),
     Available(usize),
-    Add,
+    AppGroup(AppGroup),
+    PinScroll,
     Remove,
     Move(isize),
     ClearSearch,
@@ -83,6 +102,7 @@ struct Area {
 }
 
 pub enum Action {
+    DesktopClock(crate::desktop_clock::ClockConfig),
     Exit,
     Close,
     Dock,
@@ -114,16 +134,43 @@ struct State {
     focus: Option<Hit>,
     pressed: Option<Hit>,
     slide: Option<(usize, Controls)>,
+    clock_position: Option<(u16, u16)>,
+    clock_minute: Option<u16>,
     preview_x: f32,
     pinned: Option<String>,
-    available: Option<String>,
     pinned_offset: usize,
     available_offset: usize,
+    pin_scroll_drag: Option<f32>,
     scroll: f32,
     query: String,
+    group: AppGroup,
+    pinned_indices: Vec<usize>,
     match_indices: Vec<usize>,
-    catalog: Vec<App>,
-    last_click: Option<(String, Instant)>,
+    catalog: PinCatalog,
+}
+
+struct SendIcon(usize);
+
+impl SendIcon {
+    fn from_icon(icon: Icon) -> Self {
+        let raw = icon.0.0 as usize;
+        std::mem::forget(icon);
+        Self(raw)
+    }
+
+    fn into_icon(self) -> Icon {
+        let raw = self.0;
+        std::mem::forget(self);
+        Icon(HICON(raw as *mut _))
+    }
+}
+
+impl Drop for SendIcon {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let _ = unsafe { DestroyIcon(HICON(self.0 as *mut _)) };
+        }
+    }
 }
 
 pub struct AppWindow {
@@ -136,7 +183,10 @@ pub struct AppWindow {
     state: State,
     areas: Vec<Area>,
     icons: HashMap<String, Option<Icon>>,
-    catalog_job: Option<Receiver<Vec<App>>>,
+    icon_tx: Option<mpsc::Sender<(String, String, Option<String>)>>,
+    icon_rx: Option<mpsc::Receiver<(String, Option<SendIcon>)>>,
+    icon_pending: HashSet<String>,
+    catalog_job: Option<Receiver<PinCatalog>>,
     lighting: Option<Panel>,
     light_layout: Option<([f32; 4], f32, bool)>,
     light_status: Option<(Option<bool>, Option<u32>, Option<u32>, Option<u32>, String)>,
@@ -240,18 +290,24 @@ impl AppWindow {
                 focus: None,
                 pressed: None,
                 slide: None,
+                clock_position: None,
+                clock_minute: None,
                 preview_x: f32::INFINITY,
                 pinned: None,
-                available: None,
                 pinned_offset: 0,
                 available_offset: 0,
+                pin_scroll_drag: None,
                 scroll: 0.,
                 query: String::new(),
+                group: AppGroup::All,
+                pinned_indices: Vec::new(),
                 match_indices: Vec::new(),
-                catalog: Vec::new(),
-                last_click: None,
+                catalog: PinCatalog::default(),
             },
             icons: HashMap::new(),
+            icon_tx: None,
+            icon_rx: None,
+            icon_pending: HashSet::new(),
             catalog_job: None,
             lighting: None,
             light_layout: None,
@@ -276,7 +332,7 @@ impl AppWindow {
         self.state.slide.is_some()
     }
     pub fn catalog_count(&self) -> usize {
-        self.state.catalog.len()
+        self.state.catalog.apps.len()
     }
 
     pub fn set_theme(&mut self, light: bool) {
@@ -316,6 +372,7 @@ impl AppWindow {
     }
 
     fn reset_page(&mut self) {
+        self.state.clock_position = None;
         self.state.hover = None;
         self.state.pressed = None;
         self.state.focus = None;
@@ -352,11 +409,26 @@ impl AppWindow {
             self.navigate(Feature::Home);
         }
         self.set_theme(model.light);
+        if model.enabled && self.state.feature == Feature::Dock && self.state.section == Section::Pins
+            && self.state.catalog.apps.is_empty() {
+            self.scan_catalog(&model.settings.pins);
+        }
         self.filter(model.settings);
         self.invalidate();
     }
 
     pub fn poll(&mut self, now: Instant, model: &Model<'_>) -> Result<()> {
+        if self.state.feature == Feature::Widgets && !unsafe { IsIconic(self.hwnd()).as_bool() } {
+            let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+            let minute = time.wHour * 60 + time.wMinute;
+            if self.state.clock_minute.replace(minute) != Some(minute) {
+                self.invalidate();
+            }
+        }
+        if self.state.clock_position.is_some() && unsafe { GetCapture() } != self.hwnd() {
+            self.state.clock_position = None;
+            self.invalidate();
+        }
         if self.adjusting_appearance() && unsafe { GetCapture() } != self.hwnd() {
             self.state.slide = None;
             self.invalidate();
@@ -392,6 +464,35 @@ impl AppWindow {
             self.light_status = light;
             self.invalidate();
         }
+        if let Some(rx) = &self.icon_rx {
+            let mut arrived = false;
+            while let Ok((id, icon)) = rx.try_recv() {
+                self.icon_pending.remove(&id);
+                self.icons.insert(id, icon.map(SendIcon::into_icon));
+                arrived = true;
+            }
+            if arrived {
+                self.invalidate();
+            }
+        }
+        if self.state.feature == Feature::Dock
+            && self.state.section == Section::Pins
+            && self.icon_pending.is_empty()
+            && !self.state.catalog.apps.is_empty()
+        {
+            let batch: Vec<_> = self
+                .state
+                .catalog
+                .apps
+                .iter()
+                .filter(|app| !self.icons.contains_key(self.state.catalog.icon_source(app)))
+                .take(8)
+                .map(|app| (self.state.catalog.icon_source(app).to_owned(), app.launch_item.clone(), app.image_path.clone()))
+                .collect();
+            if !batch.is_empty() {
+                self.queue_icons(batch);
+            }
+        }
         if let Some(job) = &self.catalog_job {
             match job.try_recv() {
                 Ok(apps) => {
@@ -407,46 +508,73 @@ impl AppWindow {
         Ok(())
     }
 
-    fn scan_catalog(&mut self) {
+    fn queue_icons(&mut self, items: impl IntoIterator<Item = (String, String, Option<String>)>) {
+        let mut to_send = Vec::new();
+        for item in items {
+            if !self.icons.contains_key(&item.0) && self.icon_pending.insert(item.0.clone()) {
+                to_send.push(item);
+            }
+        }
+        if to_send.is_empty() {
+            return;
+        }
+        if self.icon_tx.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<(String, String, Option<String>)>();
+            let (res_tx, res_rx) = mpsc::channel::<(String, Option<SendIcon>)>();
+            std::thread::spawn(move || {
+                if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+                    return;
+                }
+                while let Ok((source, launch, image)) = req_rx.recv() {
+                    let icon = shell::launcher_icon(&source, &launch, image.as_deref())
+                        .map(SendIcon::from_icon);
+                    if res_tx.send((source, icon)).is_err() {
+                        break;
+                    }
+                }
+                unsafe { RoUninitialize() };
+            });
+            self.icon_tx = Some(req_tx);
+            self.icon_rx = Some(res_rx);
+        }
+        if let Some(tx) = &self.icon_tx {
+            for item in to_send {
+                let _ = tx.send(item);
+            }
+        }
+    }
+
+    fn scan_catalog(&mut self, pins: &[App]) {
         if self.catalog_job.is_some() {
             return;
         }
         let (tx, rx) = mpsc::sync_channel(1);
         self.catalog_job = Some(rx);
+        let pins = pins.to_vec();
         std::thread::spawn(move || {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
                 return;
             }
-            let mut apps = shell::installed_apps();
-            let mut seen: HashSet<_> = apps.iter().map(|app| app.id.to_lowercase()).collect();
-            apps.extend(
-                shell::background_apps()
-                    .into_iter()
-                    .filter(|item| seen.insert(item.id.to_lowercase())),
-            );
-            let _ = tx.send(apps);
+            let _ = tx.send(PinCatalog::read(&pins));
             unsafe { RoUninitialize() };
         });
     }
 
     fn filter(&mut self, settings: &Settings) {
-        if self.state.catalog.is_empty() {
+        if self.state.feature != Feature::Dock || self.state.section != Section::Pins {
             return;
         }
+        let catalog = &self.state.catalog;
+        let group = self.state.group;
+        self.state.pinned_indices = settings.pins.iter().enumerate()
+            .filter(|(_, app)| group.includes(catalog, app))
+            .map(|(index, _)| index).collect();
         let search = self.state.query.trim().to_lowercase();
-        let pins: HashSet<_> = settings
-            .pins
-            .iter()
-            .map(|pin| pin.id.to_lowercase())
-            .collect();
-        self.state.match_indices = self
-            .state
-            .catalog
+        self.state.match_indices = catalog.apps
             .iter()
             .enumerate()
-            .filter(|(_, app)| {
-                !pins.contains(&app.id.to_lowercase()) && app.name.to_lowercase().contains(&search)
-            })
+            .filter(|(_, app)| group.includes(catalog, app)
+                && (search.is_empty() || app.name.to_lowercase().contains(&search)))
             .map(|(index, _)| index)
             .collect();
         self.state.available_offset = self
@@ -456,7 +584,7 @@ impl AppWindow {
         self.state.pinned_offset = self
             .state
             .pinned_offset
-            .min(settings.pins.len().saturating_sub(1));
+            .min(self.state.pinned_indices.len().saturating_sub(1));
     }
 
     fn repaint(&mut self, model: &Model<'_>) -> Result<()> {
@@ -501,6 +629,7 @@ impl AppWindow {
             let _ = EndPaint(self.window.0, &paint);
             result?;
         }
+        self.queue_icons(layout.missing_icons);
         self.place_edit(layout.search, scale)?;
         self.place_lighting(layout.light, scale, model)?;
         Ok(())
@@ -615,13 +744,30 @@ impl AppWindow {
                 let mut text = [0u16; 129];
                 let length = unsafe { GetWindowTextW(self.edit.0, &mut text) }.max(0) as usize;
                 self.state.query = String::from_utf16_lossy(&text[..length]);
-                self.state.available = None;
                 self.state.available_offset = 0;
                 self.filter(model.settings);
                 self.invalidate();
             }
             WM_LBUTTONDOWN => {
                 self.state.pressed = self.hit(x, y).map(|area| area.hit);
+                if self.state.pressed == Some(Hit::ClockPosition) {
+                    unsafe { SetCapture(self.hwnd()) };
+                    self.preview_clock_position(x, y);
+                } else if self.state.pressed == Some(Hit::PinScroll) {
+                    if let Some((_, thumb_y, thumb_h, _, _)) =
+                        self.frame.as_ref().and_then(|f| f.pin_scroll.get())
+                    {
+                        let grab = if y >= thumb_y && y <= thumb_y + thumb_h {
+                            y - thumb_y
+                        } else {
+                            thumb_h * 0.5
+                        };
+                        self.state.pin_scroll_drag = Some(grab);
+                        unsafe { SetCapture(self.hwnd()) };
+                        self.drag_pin_scroll(y);
+                        self.invalidate();
+                    }
+                }
                 if let Some(area) = self.hit(x, y).filter(|a| matches!(a.hit, Hit::Slider(_))) {
                     let Hit::Slider(index) = area.hit else {
                         unreachable!()
@@ -634,7 +780,19 @@ impl AppWindow {
                 }
             }
             WM_LBUTTONUP => {
-                if self.state.slide.is_some() {
+                if self.state.clock_position.is_some() {
+                    self.preview_clock_position(x, y);
+                    if let Some((x, y)) = self.state.clock_position.take() {
+                        result = Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
+                            x, y, ..model.settings.preferences.desktop_clock
+                        }));
+                    }
+                    let _ = unsafe { ReleaseCapture() };
+                } else if self.state.pin_scroll_drag.is_some() {
+                    self.drag_pin_scroll(y);
+                    self.state.pin_scroll_drag = None;
+                    let _ = unsafe { ReleaseCapture() };
+                } else if self.state.slide.is_some() {
                     result = self.adjust(x, true);
                     self.state.slide = None;
                     let _ = unsafe { ReleaseCapture() };
@@ -648,11 +806,18 @@ impl AppWindow {
                 self.invalidate();
             }
             WM_CAPTURECHANGED => {
+                self.state.pin_scroll_drag = None;
                 if let Some((_, controls)) = self.state.slide.take() {
                     result = Some(Action::Appearance(controls, true));
                 }
             }
             WM_MOUSEMOVE => {
+                if self.state.clock_position.is_some() {
+                    self.preview_clock_position(x, y);
+                }
+                if self.state.pin_scroll_drag.is_some() {
+                    self.drag_pin_scroll(y);
+                }
                 if self.state.slide.is_some() {
                     result = self.adjust(x, false);
                 }
@@ -691,8 +856,7 @@ impl AppWindow {
                 }
                 self.scroll(
                     ((msg.wParam.0 >> 16) as i16 / 120) as i32,
-                    location.x as f32 / dpi(self.hwnd()),
-                    model,
+                    location.y as f32 / dpi(self.hwnd()),
                 );
             }
             WM_KEYDOWN => result = self.key(msg.wParam.0 as u32, model)?,
@@ -739,22 +903,33 @@ impl AppWindow {
         Ok(())
     }
 
-    fn scroll(&mut self, lines: i32, x: f32, model: &Model<'_>) {
+    fn scroll(&mut self, lines: i32, y: f32) {
         if self.state.feature == Feature::Dock && self.state.section == Section::Pins {
-            let split = self.frame.as_ref().map_or(f32::INFINITY, |frame| {
-                frame.geometry.0 as f32 / frame.geometry.2 * 0.5 + 108.
-            });
-            let (offset, count) = if x < split {
-                (&mut self.state.pinned_offset, model.settings.pins.len())
+            let (dock_bottom, cols) = self.frame.as_ref().map_or((0., 0), |f| f.pin_strip.get());
+            if y < dock_bottom && self.state.pinned_indices.len() > cols * 2 {
+                let step = (-lines) as isize * cols as isize;
+                let max = self.state.pinned_indices.len().saturating_sub(cols * 2);
+                self.state.pinned_offset = self
+                    .state
+                    .pinned_offset
+                    .saturating_add_signed(step)
+                    .min(max);
             } else {
-                (
-                    &mut self.state.available_offset,
-                    self.state.match_indices.len(),
-                )
-            };
-            *offset = offset
-                .saturating_add_signed((-lines) as isize * 3)
-                .min(count.saturating_sub(1));
+                let cols = 3usize;
+                let max_row = self
+                    .frame
+                    .as_ref()
+                    .and_then(|f| f.pin_scroll.get())
+                    .map_or_else(
+                        || self.state.match_indices.len().div_ceil(cols).saturating_sub(1),
+                        |(_, _, _, _, max_row)| max_row,
+                    );
+                let cur_row = self.state.available_offset / cols;
+                let next_row = cur_row
+                    .saturating_add_signed((-lines) as isize)
+                    .min(max_row);
+                self.state.available_offset = next_row * cols;
+            }
         } else {
             let limit = if self.state.feature == Feature::Home {
                 110.
@@ -774,6 +949,36 @@ impl AppWindow {
             .rev()
             .copied()
             .find(|a| a.enabled && inside(a.rect, x, y))
+    }
+
+    fn drag_pin_scroll(&mut self, y: f32) {
+        let Some(grab) = self.state.pin_scroll_drag else {
+            return;
+        };
+        let Some((track_top, _, _, travel, max_row)) =
+            self.frame.as_ref().and_then(|f| f.pin_scroll.get())
+        else {
+            return;
+        };
+        let progress = ((y - grab - track_top) / travel).clamp(0., 1.);
+        let row = (progress * max_row as f32).round() as usize;
+        let next = row * 3;
+        if self.state.available_offset != next {
+            self.state.available_offset = next;
+            self.invalidate();
+        }
+    }
+
+    fn preview_clock_position(&mut self, x: f32, y: f32) {
+        if let Some(area) = self.areas.iter().find(|a| a.hit == Hit::ClockPosition) {
+            let [left, top, right, bottom] = area.rect;
+            let ratio = |v: f32| (v.clamp(0., 1.) * 1000.).round() as u16;
+            self.state.clock_position = Some((
+                ratio((x - left) / (right - left)),
+                ratio((y - top) / (bottom - top)),
+            ));
+            self.invalidate();
+        }
     }
 
     fn adjust(&mut self, x: f32, commit: bool) -> Option<Action> {
@@ -828,6 +1033,16 @@ impl AppWindow {
                     None
                 }
             }
+            37..=40 if self.state.focus == Some(Hit::ClockPosition) => {
+                let mut config = model.settings.preferences.desktop_clock;
+                match key {
+                    37 => config.x = config.x.saturating_sub(10),
+                    38 => config.y = config.y.saturating_sub(10),
+                    39 => config.x = config.x.saturating_add(10).min(1000),
+                    _ => config.y = config.y.saturating_add(10).min(1000),
+                }
+                Some(Action::DesktopClock(config))
+            }
             37 | 39 if matches!(self.state.focus, Some(Hit::Slider(_))) => {
                 let Some(Hit::Slider(index)) = self.state.focus else {
                     return Ok(None);
@@ -866,12 +1081,24 @@ impl AppWindow {
                 self.state.focus = None;
                 self.state.preview_x = f32::INFINITY;
                 if section == Section::Pins && model.enabled {
-                    self.scan_catalog();
+                    self.filter(model.settings);
+                    self.scan_catalog(&model.settings.pins);
                 }
                 None
             }
             Hit::Dock => Some(Action::Dock),
             Hit::LightingEnabled => Some(Action::LightingEnabled),
+            Hit::ClockEnabled => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
+                enabled: !model.settings.preferences.desktop_clock.enabled,
+                ..model.settings.preferences.desktop_clock
+            })),
+            Hit::ClockStyle(style) => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
+                style, ..model.settings.preferences.desktop_clock
+            })),
+            Hit::ClockSize(size) => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
+                size, ..model.settings.preferences.desktop_clock
+            })),
+            Hit::ClockPosition => None,
             Hit::Taskbar => Some(Action::Taskbar),
             Hit::Bell => Some(Action::Bell),
             Hit::Startup => Some(Action::Startup),
@@ -897,29 +1124,54 @@ impl AppWindow {
             }
             Hit::Reset => Some(Action::Appearance(model.settings.default_controls(), true)),
             Hit::Pinned(index) => {
-                self.state.pinned = model.settings.pins.get(index).map(|row| row.id.clone());
+                let clicked = model.settings.pins.get(index).map(|row| row.id.clone());
+                if self.state.pinned == clicked {
+                    self.state.pinned = None;
+                } else {
+                    self.state.pinned = clicked;
+                }
                 None
             }
-            Hit::Available(index) => {
-                let Some(app) = self.state.catalog.get(index) else {
-                    return Ok(None);
-                };
-                let prior = self
-                    .state
-                    .last_click
-                    .replace((app.id.clone(), Instant::now()));
-                self.state.available = Some(app.id.clone());
-                if prior.is_some_and(|(id, when)| {
-                    id == app.id
-                        && when.elapsed()
-                            <= Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
-                }) {
-                    self.change_pins(Hit::Add, model)
+            Hit::QuickRemove(index) => {
+                let mut next = model.settings.pins.clone();
+                if index < next.len() {
+                    let removed = next.remove(index);
+                    if self.state.pinned.as_deref() == Some(removed.id.as_str()) {
+                        self.state.pinned = None;
+                    }
+                    Some(Action::Pins(next))
                 } else {
                     None
                 }
             }
-            Hit::Add | Hit::Remove | Hit::Move(_) => self.change_pins(hit, model),
+            Hit::Available(index) => {
+                let Some(app) = self.state.catalog.apps.get(index) else {
+                    return Ok(None);
+                };
+                let mut next = model.settings.pins.clone();
+                if let Some(pos) = next
+                    .iter()
+                    .position(|pin| pin.id.eq_ignore_ascii_case(&app.id))
+                {
+                    let removed = next.remove(pos);
+                    if self.state.pinned.as_deref() == Some(removed.id.as_str()) {
+                        self.state.pinned = None;
+                    }
+                } else {
+                    next.push(app.clone());
+                    self.state.pinned = Some(app.id.clone());
+                }
+                Some(Action::Pins(next))
+            }
+            Hit::Remove | Hit::Move(_) => self.change_pins(hit, model),
+            Hit::AppGroup(group) => {
+                self.state.group = group;
+                self.state.available_offset = 0;
+                self.state.pinned_offset = 0;
+                self.state.pinned = None;
+                self.filter(model.settings);
+                None
+            }
             Hit::ClearSearch => {
                 unsafe {
                     let _ = SetWindowTextW(self.edit.0, w!(""));
@@ -935,40 +1187,27 @@ impl AppWindow {
                 }
                 None
             }
-            Hit::Slider(_) => None,
+            Hit::Slider(_) | Hit::PinScroll => None,
         };
         Ok(result)
     }
 
     fn change_pins(&mut self, hit: Hit, model: &Model<'_>) -> Option<Action> {
         let mut next = model.settings.pins.clone();
-        if hit == Hit::Add {
-            let id = self.state.available.as_deref()?;
-            let row = self.state.catalog.iter().find(|item| item.id == id)?;
-            if next.iter().any(|app| app.id.eq_ignore_ascii_case(id)) {
-                return None;
+        let id = self.state.pinned.as_deref()?;
+        let index = next.iter().position(|app| app.id == id)?;
+        match hit {
+            Hit::Remove => {
+                next.remove(index);
+                self.state.pinned = None;
             }
-            next.push(row.clone());
-            self.state.pinned = Some(row.id.clone());
-            self.state.pinned_offset = next.len().saturating_sub(8);
-            self.state.available = None;
-        } else {
-            let id = self.state.pinned.as_deref()?;
-            let index = next.iter().position(|app| app.id == id)?;
-            match hit {
-                Hit::Remove => {
-                    next.remove(index);
-                    self.state.pinned = None;
-                }
-                Hit::Move(step) => {
-                    let to = index.checked_add_signed(step)?;
-                    if to >= next.len() {
-                        return None;
-                    }
-                    next.swap(index, to);
-                }
-                _ => return None,
+            Hit::Move(step) => {
+                let visible = &self.state.pinned_indices;
+                let position = visible.iter().position(|i| *i == index)?;
+                let &to = visible.get(position.checked_add_signed(step)?)?;
+                next.swap(index, to);
             }
+            _ => return None,
         }
         Some(Action::Pins(next))
     }

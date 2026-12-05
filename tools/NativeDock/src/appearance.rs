@@ -134,6 +134,7 @@ impl Season {
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Preferences {
+    pub desktop_clock: crate::desktop_clock::ClockConfig,
     #[serde(alias = "dockEnabled")]
     pub dock_enabled: bool,
     #[serde(alias = "lightingEnabled")]
@@ -167,6 +168,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            desktop_clock: crate::desktop_clock::ClockConfig::default(),
             dock_enabled: true,
             lighting_enabled: false,
             show_wallpaper_engine: true,

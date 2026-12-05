@@ -1,4 +1,5 @@
 mod process_launch;
+pub(crate) mod pin_catalog;
 pub(crate) mod resident;
 
 use crate::{appearance::App, desktop};
@@ -41,7 +42,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, BSTR, GUID, Interface, PCWSTR, PWSTR, w},
+    core::{BOOL, BSTR, GUID, HSTRING, Interface, PCWSTR, PWSTR, w},
 };
 
 const APP_ID: PROPERTYKEY = PROPERTYKEY {
@@ -66,7 +67,7 @@ fn shell_item_string(item: &IShellItem2, key: &PROPERTYKEY) -> Option<String> {
     }
 }
 
-pub fn installed_apps() -> Vec<App> {
+pub fn installed_apps(mut include: impl FnMut(&App, Option<&IShellItem2>) -> bool) -> Vec<App> {
     unsafe {
         let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
             w!("shell:AppsFolder"),
@@ -116,14 +117,17 @@ pub fn installed_apps() -> Vec<App> {
                 continue;
             }
             let image_path = property(&LINK_TARGET).filter(|path| Path::new(path).is_absolute());
-            apps.push(App {
+            let app = App {
                 launch_item: format!("{prefix}{id}"),
                 id,
                 name,
                 image_path,
                 background: false,
                 in_tray: false,
-            });
+            };
+            if include(&app, store.as_ref()) {
+                apps.push(app);
+            }
         }
         let mut named: Vec<_> = apps
             .into_iter()
@@ -996,7 +1000,7 @@ fn background_processes(pins: &[App], wallpaper_enabled: bool) -> Background {
     result
 }
 
-pub fn background_apps() -> Vec<App> {
+fn background_apps(registered: &[App]) -> Vec<App> {
     let mut session = 0;
     if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
         return Vec::new();
@@ -1009,11 +1013,17 @@ pub fn background_apps() -> Vec<App> {
         .filter_map(|window| window.image)
         .map(|name| name.to_lowercase())
         .collect();
-    let mut result = Vec::new();
-    let mut found = HashSet::new();
+    let (tray, mut running) = crate::tray_overflow::catalog_executables();
+    running.retain(|key, _| !visible.contains(key));
+    let candidates: HashSet<_> = registered
+        .iter()
+        .filter_map(resident::image)
+        .filter_map(file_name)
+        .map(str::to_lowercase)
+        .collect();
     unsafe {
         let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return result;
+            return pin_catalog::background_entries(registered, &running);
         };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -1023,32 +1033,21 @@ pub fn background_apps() -> Vec<App> {
         while next.is_ok() {
             let mut pid_session = 0;
             if entry.th32ProcessID != std::process::id()
+                && candidates.contains(&string(&entry.szExeFile).to_lowercase())
                 && ProcessIdToSessionId(entry.th32ProcessID, &mut pid_session).is_ok()
                 && pid_session == session
                 && let Some(path) = process_image(entry.th32ProcessID)
             {
                 let lower = path.to_lowercase();
-                if !lower.starts_with(&root)
-                    && !visible.contains(&lower)
-                    && found.insert(lower)
-                    && let Some(name) = Path::new(&path).file_stem().and_then(|part| part.to_str())
-                {
-                    result.push(App {
-                        id: path.clone(),
-                        name: name.into(),
-                        launch_item: path.clone(),
-                        image_path: Some(path),
-                        background: true,
-                        in_tray: false,
-                    });
+                if !visible.contains(&lower) && (!lower.starts_with(&root) || tray.contains(&lower)) {
+                    running.entry(lower).or_insert(path);
                 }
             }
             next = Process32NextW(handle, &mut entry);
         }
         let _ = CloseHandle(handle);
     }
-    result.sort_by_cached_key(|app| app.name.to_lowercase());
-    result
+    pin_catalog::background_entries(registered, &running)
 }
 
 pub struct Icon(pub HICON);
@@ -1072,6 +1071,14 @@ pub fn icon(tile: &Tile) -> Icon {
             .id
             .split_once('!')
             .is_some_and(|(family, _)| family.contains('_'));
+    if registered
+        && let Ok(item) = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(
+            &HSTRING::from(&tile.app.launch_item), None::<&windows::Win32::System::Com::IBindCtx>) }
+        && let Some(source) = if packaged { pin_catalog::package_logo(&item) } else { pin_catalog::best_shortcut(&item) }
+        && let Some(icon) = launcher_icon(&source, &tile.app.launch_item, tile.app.image_path.as_deref())
+    {
+        return icon;
+    }
     if packaged && let Some(icon) = file_icon(&tile.app.launch_item) {
         return icon;
     }
@@ -1132,6 +1139,53 @@ pub fn file_icon(source: &str) -> Option<Icon> {
             )
         };
         (used != 0 && !info.hIcon.is_invalid()).then_some(Icon(info.hIcon))
+    }
+}
+
+pub fn launcher_icon(source: &str, launch: &str, image: Option<&str>) -> Option<Icon> {
+    let visible = |icon: &Icon| crate::graphics::has_icon_artwork(icon.0);
+    let ext = Path::new(source).extension().and_then(|e| e.to_str()).unwrap_or("");
+    if ext.eq_ignore_ascii_case("png") {
+        return std::fs::read(source).ok()
+            .filter(|data| data.starts_with(b"\x89PNG\r\n\x1a\n"))
+            .and_then(|data| unsafe { CreateIconFromResourceEx(&data, true, 0x30000, 64, 64, LR_DEFAULTCOLOR) }.ok())
+            .map(Icon).filter(visible).or_else(|| file_icon(launch).filter(visible));
+    }
+    if ext.eq_ignore_ascii_case("url") {
+        use windows::Win32::System::WindowsProgramming::{GetPrivateProfileIntW, GetPrivateProfileStringW};
+        let filename = HSTRING::from(source);
+        let mut value = vec![0; 32768];
+        let size = unsafe { GetPrivateProfileStringW(w!("InternetShortcut"), w!("IconFile"), None,
+            Some(&mut value), &filename) } as usize;
+        let location = String::from_utf16_lossy(&value[..size]);
+        let index = unsafe { GetPrivateProfileIntW(w!("InternetShortcut"), w!("IconIndex"), 0, &filename) };
+        if let Some(icon) = resource_icon(&location, index as i32).filter(visible) {
+            return Some(icon);
+        }
+        return image.and_then(file_icon).filter(visible);
+    }
+    if ext.eq_ignore_ascii_case("lnk") {
+        let mut info = SHFILEINFOW::default();
+        let found = unsafe { SHGetFileInfoW(&HSTRING::from(source), FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut info), size_of::<SHFILEINFOW>() as u32, SHGFI_ICONLOCATION) };
+        let location = string(&info.szDisplayName);
+        if found != 0 && let Some(icon) = resource_icon(&location, info.iIcon).filter(visible) {
+            return Some(icon);
+        }
+    }
+    file_icon(source).filter(visible)
+        .or_else(|| image.filter(|p| *p != source).and_then(file_icon).filter(visible))
+        .or_else(|| (launch != source).then(|| file_icon(launch)).flatten().filter(visible))
+}
+
+fn resource_icon(location: &str, index: i32) -> Option<Icon> {
+    let path = Path::new(location);
+    if !path.is_absolute() || !path.is_file() { return None }
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")) {
+        let handle = unsafe { LoadImageW(None, &HSTRING::from(location), IMAGE_ICON, 64, 64, LR_LOADFROMFILE) }.ok()?;
+        Some(Icon(HICON(handle.0)))
+    } else {
+        shortcut_icon(location, index)
     }
 }
 
@@ -1602,6 +1656,23 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
 mod launch_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn catalog_artwork_uses_the_logo_and_the_url_shortcuts_declared_icon() {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").canonicalize().unwrap();
+        let shortcut = std::env::temp_dir().join(format!("pudding-art-{}.url", unsafe {
+            windows::Win32::System::Com::CoCreateGuid().unwrap().to_u128()
+        }));
+        let ini = format!("[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconFile={}\r\n", assets.join("Pudding.ico").display());
+        let contents: Vec<_> = "\u{feff}".encode_utf16().chain(ini.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&shortcut, contents).unwrap();
+        let game = launcher_icon(shortcut.to_str().unwrap(), "", None);
+        let packaged = launcher_icon(assets.join("Pudding.png").to_str().unwrap(), "", None);
+        std::fs::remove_file(shortcut).unwrap();
+        unsafe { RoUninitialize() };
+        assert!(game.is_some() && packaged.is_some());
+    }
 
     #[test]
     fn steam_ui_groups_with_its_client_but_games_remain_independent() {

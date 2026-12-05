@@ -280,7 +280,7 @@ fn string(buffer: &[u16]) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
-fn resolve_name(name: String) -> Option<String> {
+pub(crate) fn resolve_name(name: String) -> Option<String> {
     if !name.starts_with('@') {
         return Some(name);
     }
