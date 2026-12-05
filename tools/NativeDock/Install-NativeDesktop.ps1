@@ -43,6 +43,10 @@ public static class PuddingDeploymentWindow {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr GetPropW(IntPtr window, string name);
+    public static bool HiddenForForegroundApp(IntPtr window) {
+        return GetPropW(window, "Pudding.HiddenForForegroundApp") != IntPtr.Zero;
+    }
     [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
     public static IntPtr[] Find(string title, bool visibleOnly) {
@@ -174,6 +178,7 @@ try {
     $launcher = [Diagnostics.Process]::Start($launch)
     $native = $null
     $dockVisible = $false
+    $dockReady = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(20)
     do {
         $native = Get-PuddingRuntime | Where-Object { $_.Process.Path -eq $target -and
@@ -181,7 +186,13 @@ try {
         if ($native) {
             $dockVisible = $null -ne ([PuddingDeploymentWindow]::Find('Pudding Dock', $true) |
                 Where-Object { [PuddingDeploymentWindow]::Owner($_) -eq $native.Process.Id } | Select-Object -First 1)
-            if ($dockExpected -eq $dockVisible) { break }
+            $dockReady = $dockExpected -eq $dockVisible
+            if ($dockExpected -and !$dockVisible) {
+                $dockReady = $null -ne ([PuddingDeploymentWindow]::Find('Pudding Dock', $false) |
+                    Where-Object { [PuddingDeploymentWindow]::Owner($_) -eq $native.Process.Id -and
+                        [PuddingDeploymentWindow]::HiddenForForegroundApp($_) } | Select-Object -First 1)
+            }
+            if ($dockReady) { break }
         } elseif ($launcher -and $launcher.HasExited -and $launcher.ExitCode -ne 0) {
             throw "The desktop shortcut process exited with code $($launcher.ExitCode)."
         }
@@ -194,7 +205,7 @@ try {
         }
         throw "The desktop shortcut did not start a responsive Pudding runtime at $target."
     }
-    if ($dockExpected -ne $dockVisible) { throw 'The installed Dock did not match the saved enabled state.' }
+    if (!$dockReady) { throw 'The installed Dock did not match the saved enabled state.' }
     $savedStartup = Get-ItemPropertyValue -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue
     if (($startupEnabled -and $savedStartup -ne $startupCommand) -or
         (!$startupEnabled -and $savedStartup -ne $startup)) {

@@ -132,6 +132,28 @@ fn save_section(settings: &mut Settings, section: Vec<App>, background: bool) ->
     settings.save_pins(updated)
 }
 
+pub fn pin_tray(settings: &mut Settings, mut app: App, index: usize) -> io::Result<()> {
+    settings.refresh();
+    let mut pins = settings.pins.clone();
+    let mut destination = index;
+    if let Some(old) = pins.iter().position(|pin| {
+        pin.id.eq_ignore_ascii_case(&app.id) || (!pin.id.starts_with(crate::tray_overflow::PIN_PREFIX)
+            && pin.image_path.as_deref().zip(app.image_path.as_deref())
+                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
+    }) {
+        let old_slot = pins[..old].iter().filter(|p| !p.background).count();
+        app = pins.remove(old);
+        if !app.background && old_slot < destination {
+            destination -= 1;
+        }
+        app.background = false;
+    }
+    let insert_at = pins.iter().enumerate().filter(|(_, p)| !p.background)
+        .nth(destination).map_or(pins.len(), |(i, _)| i);
+    pins.insert(insert_at, app);
+    settings.save_pins(pins)
+}
+
 fn from_file(path: &Path, tiles: &[Tile]) -> Option<App> {
     if !path.is_absolute() || !path.is_file() {
         return None;
@@ -248,6 +270,14 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&owned)?, url);
         assert_eq!(fs::read_to_string(&source)?, url);
+
+        let mut tray_app = App::new("pudding:tray:tray tool", "Tray Tool", r"C:\Tools\tray.exe");
+        tray_app.image_path = Some(tray_app.launch_item.clone());
+        pin_tray(&mut settings, tray_app.clone(), 0)?;
+        pin_tray(&mut settings, tray_app.clone(), 3)?;
+        let reopened = Settings::new(configuration.clone(), parent.join("style.json"));
+        assert_eq!(reopened.pins.iter().filter(|p| p.id == tray_app.id).count(), 1);
+        assert_eq!(reopened.pins[2].id, tray_app.id);
 
         fs::remove_file(owned)?;
         fs::remove_file(source)?;

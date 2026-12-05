@@ -204,12 +204,17 @@ pub struct OpenWindow {
     pub title: String,
     pub app_id: Option<String>,
     pub image: Option<String>,
+    host_image: Option<String>,
 }
 
 // HWND is a borrowed system identifier. No pointer is dereferenced or owned here.
 unsafe impl Send for OpenWindow {}
 
 impl OpenWindow {
+    fn application_image(&self) -> Option<&str> {
+        self.host_image.as_deref().or(self.image.as_deref())
+    }
+
     pub fn valid(&self) -> bool {
         owner(self.handle) == self.owner
     }
@@ -327,11 +332,7 @@ fn snapshot(include_hidden: bool, recover_dialogs: bool) -> Vec<OpenWindow> {
         if pid == 0 || pid == search.own {
             return true.into();
         }
-        let mut cloaked = 0u32;
-        unsafe {
-            let _ =
-                DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
-        }
+        let cloaked = cloaking_flags(hwnd);
         // Application cloaking can accompany minimization. Shell and inherited cloaking
         // still exclude windows on other virtual desktops and shell-hosted surfaces.
         if cloaked != 0 && !(minimized && cloaked == 1) {
@@ -385,6 +386,7 @@ fn snapshot(include_hidden: bool, recover_dialogs: bool) -> Vec<OpenWindow> {
                 return true.into();
             }
         }
+        let host_image = info.image.as_deref().and_then(wegame_webhelper_host);
         let window = OpenWindow {
             handle: hwnd,
             owner: pid,
@@ -392,6 +394,7 @@ fn snapshot(include_hidden: bool, recover_dialogs: bool) -> Vec<OpenWindow> {
             title,
             app_id: explicit.or_else(|| info.app_id.clone()),
             image: info.image.clone(),
+            host_image,
         };
         if omitted {
             let root = owned.map(|_| unsafe { GetAncestor(hwnd, GA_ROOTOWNER) });
@@ -501,6 +504,10 @@ fn is_drive_path(path: &str) -> bool {
 }
 
 fn pin_exists(app: &App) -> bool {
+    if app.id.starts_with(crate::tray_overflow::PIN_PREFIX) {
+        // The live tray command can survive an executable move or upgrade.
+        return true;
+    }
     let launch = app.launch_item.trim();
     if launch.is_empty() {
         return true;
@@ -595,7 +602,7 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             tile.windows.push(win);
             continue;
         }
-        if let Some(image) = win.image.as_deref().filter(|_| !executable_pins.is_empty()) {
+        if let Some(image) = win.application_image().filter(|_| !executable_pins.is_empty()) {
             let image = image.to_lowercase();
             let mut matches = background
                 .iter_mut()
@@ -615,7 +622,7 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         let id = win
             .app_id
             .clone()
-            .or_else(|| win.image.clone())
+            .or_else(|| win.application_image().map(str::to_owned))
             .unwrap_or_else(|| format!("window:{}", win.owner));
         let name = names
             .entry(id.clone())
@@ -625,13 +632,13 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             .app_id
             .as_ref()
             .map(|id| format!("shell:AppsFolder\\{id}"))
-            .or_else(|| win.image.clone())
+            .or_else(|| win.application_image().map(str::to_owned))
             .unwrap_or_default();
         let mut tile = Tile::new(App {
             id,
             name,
             launch_item,
-            image_path: win.image.clone(),
+            image_path: win.application_image().map(str::to_owned),
             background: false,
         });
         tile.windows.push(win);
@@ -671,8 +678,7 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
 
 fn display_name(win: &OpenWindow) -> String {
     match win
-        .image
-        .as_deref()
+        .application_image()
         .and_then(file_name)
         .map(str::to_ascii_lowercase)
         .as_deref()
@@ -680,6 +686,7 @@ fn display_name(win: &OpenWindow) -> String {
         Some("explorer.exe") => "文件资源管理器".into(),
         Some("league of legends.exe") => "League of Legends".into(),
         Some("taskmgr.exe") => "任务管理器".into(),
+        Some("wegame.exe") => "WeGame".into(),
         _ => win
             .image
             .as_deref()
@@ -693,9 +700,25 @@ fn file_name(path: &str) -> Option<&str> {
     Path::new(path).file_name()?.to_str()
 }
 
+// WeGame's client window belongs to its bundled WebHelper, including when minimized.
+fn wegame_webhelper_host(image: &str) -> Option<String> {
+    let helper = Path::new(image);
+    if !helper.file_name()?.eq_ignore_ascii_case("browser.exe") {
+        return None;
+    }
+    let folder = helper.parent()?;
+    if !folder.file_name()?.eq_ignore_ascii_case("QBBlinkTrial") {
+        return None;
+    }
+    let client = folder.parent()?.join("wegame.exe");
+    client.is_file().then(|| client.to_string_lossy().into_owned())
+}
+
 fn matches_window(app: &App, window: &OpenWindow) -> bool {
     same(Some(&app.id), window.app_id.as_deref())
         || same(app.image_path.as_deref(), window.image.as_deref())
+        || same(app.image_path.as_deref(), window.host_image.as_deref())
+        || same(Some(&app.id), window.host_image.as_deref())
         || (app.id == "Microsoft.Windows.Explorer"
             && window
                 .image
@@ -1010,7 +1033,7 @@ pub fn icon(tile: &Tile) -> Icon {
         && let Some(icon) = tile
             .windows
             .iter()
-            .filter_map(|window| window.image.as_deref())
+            .filter_map(OpenWindow::application_image)
             .find_map(file_icon)
     {
         return icon;
@@ -1021,7 +1044,7 @@ pub fn icon(tile: &Tile) -> Icon {
     ]
     .into_iter()
     .flatten()
-    .filter(|s| !s.is_empty())
+    .filter(|s| !s.is_empty() && !s.starts_with(crate::tray_overflow::PIN_PREFIX))
     {
         if let Some(icon) = file_icon(source) {
             return icon;
@@ -1178,7 +1201,11 @@ pub fn start_menu() -> bool {
 }
 
 pub fn start_foreground() -> bool {
-    process_image(owner(unsafe { GetForegroundWindow() })).is_some_and(|image| {
+    is_start_window(unsafe { GetForegroundWindow() })
+}
+
+fn is_start_window(hwnd: HWND) -> bool {
+    process_image(owner(hwnd)).is_some_and(|image| {
         Path::new(&image)
             .file_name()
             .and_then(|name| name.to_str())
@@ -1187,6 +1214,50 @@ pub fn start_foreground() -> bool {
                     || name.eq_ignore_ascii_case("SearchHost.exe")
             })
     })
+}
+
+pub fn is_desktop_surface(hwnd: HWND) -> bool {
+    let mut class = [0u16; 64];
+    unsafe { GetClassNameW(hwnd, &mut class) };
+    let class = string(&class);
+    matches!(
+        class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) || (class == "Windows.UI.Core.CoreWindow" && is_start_window(hwnd))
+}
+
+fn cloaking_flags(hwnd: HWND) -> u32 {
+    let mut flags = 0u32;
+    let _ = unsafe {
+        DwmGetWindowAttribute(
+            hwnd, DWMWA_CLOAKED, (&mut flags as *mut u32).cast(), size_of::<u32>() as u32,
+        )
+    };
+    flags
+}
+
+pub fn has_maximized_window() -> bool {
+    unsafe extern "system" fn visit(hwnd: HWND, context: LPARAM) -> BOOL {
+        unsafe {
+            if !IsZoomed(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+            {
+                return true.into();
+            }
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if style & (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) != 0
+                || cloaking_flags(hwnd) != 0
+                || is_desktop_surface(hwnd)
+            {
+                return true.into();
+            }
+            *(context.0 as *mut bool) = true;
+        }
+        false.into()
+    }
+    let mut found = false;
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM((&mut found as *mut bool) as isize)) };
+    found
 }
 
 pub fn chat_tray_labels(app: &App) -> Option<&'static [&'static str]> {
@@ -1238,6 +1309,15 @@ impl AppLaunch {
 }
 
 pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<AppLaunch> {
+    if app.id.starts_with(crate::tray_overflow::PIN_PREFIX) {
+        match crate::tray_overflow::invoke_pinned(app) {
+            Some(true) => return Ok(AppLaunch::default()),
+            None if absolute_executable(&app.launch_item) && !app_is_running(app) => return launch_app(app),
+            _ => return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_FAIL, "托盘应用当前不可用",
+            )),
+        }
+    }
     if let Some(labels) = chat_tray_labels(app)
         && (reopen_background || app_is_running(app))
     {
@@ -1400,6 +1480,21 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
 mod launch_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn wegame_webhelper_uses_the_client_in_its_own_installation() {
+        let root = std::env::temp_dir().join(format!("pudding-wegame-test-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let client = root.join("wegame.exe");
+        let helper = root.join(r"qbblinktrial\browser.exe");
+        assert_eq!(wegame_webhelper_host(helper.to_str().unwrap()), None);
+        std::fs::write(&client, []).unwrap();
+        assert_eq!(wegame_webhelper_host(helper.to_str().unwrap()).as_deref(), client.to_str());
+        assert_eq!(wegame_webhelper_host(root.join(r"game\browser.exe").to_str().unwrap()), None);
+        assert_eq!(wegame_webhelper_host(root.join(r"QBBlinkTrial\game.exe").to_str().unwrap()), None);
+        std::fs::remove_file(client).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn a_pin_without_image_path_uses_only_its_exact_executable() {

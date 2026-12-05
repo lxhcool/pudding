@@ -42,7 +42,7 @@ use windows::{
             Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE},
             Gdi::{
                 ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ReleaseDC,
+                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
             },
         },
         Media::Audio::{
@@ -57,7 +57,7 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN,
+                GetAsyncKeyState, GetCapture, GetKeyboardLayout, ReleaseCapture, SetCapture, VK_DOWN,
                 VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
             },
             Shell::{DragAcceptFiles, HDROP},
@@ -70,6 +70,7 @@ use windows_numerics::Vector2;
 
 const HEIGHT: f64 = 132.;
 const BACKDROP_BOTTOM: f64 = 130.;
+const MAXIMIZED_WINDOW_GAP_PX: i32 = 4;
 const MUSIC_WIDTH: f64 = 227.;
 const MUSIC_WAVE_HEIGHT: f64 = 24.;
 const STATUS_BUTTON_SIZE: f64 = 30.;
@@ -568,6 +569,42 @@ struct TileIcon {
     plate: crate::graphics::IconPlate,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowMode {
+    Windowed,
+    Maximized,
+    Fullscreen,
+}
+
+impl WindowMode {
+    fn classify(covers_screen: bool, maximized_here: bool, style: u32) -> Self {
+        // A maximized window's resize borders can extend beyond the work area.
+        let has_frame = style & WS_CAPTION.0 == WS_CAPTION.0 || style & WS_THICKFRAME.0 != 0;
+        if covers_screen && !(maximized_here && has_frame) {
+            Self::Fullscreen
+        } else if maximized_here {
+            Self::Maximized
+        } else {
+            Self::Windowed
+        }
+    }
+}
+
+#[cfg(test)]
+mod foreground_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_maximized_frames_from_borderless_fullscreen() {
+        let framed = WS_OVERLAPPEDWINDOW.0;
+        assert_eq!(WindowMode::classify(false, false, framed), WindowMode::Windowed);
+        assert_eq!(WindowMode::classify(false, true, framed), WindowMode::Maximized);
+        assert_eq!(WindowMode::classify(true, true, framed), WindowMode::Maximized);
+        assert_eq!(WindowMode::classify(true, false, WS_POPUP.0), WindowMode::Fullscreen);
+        assert_eq!(WindowMode::classify(true, true, WS_POPUP.0), WindowMode::Fullscreen);
+    }
+}
+
 struct Dock {
     instance: HINSTANCE,
     preview: Preview,
@@ -597,6 +634,8 @@ struct Dock {
     next_backdrop_sample: Instant,
     auto_hide_offset: f64,
     auto_hide_revealed: bool,
+    window_mode: WindowMode,
+    maximized_scan: Option<(Instant, bool)>,
     status: Status,
     hover: Vec<Hover>,
     slots: Vec<IconPlacement>,
@@ -682,7 +721,7 @@ impl Drop for Dock {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Section {
     Pinned,
     Running,
@@ -1033,6 +1072,8 @@ impl Dock {
             next_backdrop_sample: Instant::now(),
             auto_hide_offset: 0.,
             auto_hide_revealed: true,
+            window_mode: WindowMode::Windowed,
+            maximized_scan: None,
             status: Status::read(unsafe { GetLocalTime() }),
             hover: vec![Hover::default(); count],
             slots: Vec::with_capacity(count),
@@ -1110,6 +1151,10 @@ impl Dock {
             seasonal_music_playing: false,
             next_seasonal_frame: Instant::now(),
         };
+        if dock.enabled {
+            let (mode, _) = dock.window_obstruction(Instant::now());
+            dock.set_window_mode(mode);
+        }
         if dock.editable {
             unsafe { DragAcceptFiles(dock.surface.0, true) };
         }
@@ -1131,7 +1176,7 @@ impl Dock {
     }
 
     fn place(&self) -> Result<()> {
-        if !self.enabled {
+        if !self.enabled || self.window_mode == WindowMode::Fullscreen {
             return Ok(());
         }
         let origin = self.animated_origin();
@@ -1210,9 +1255,11 @@ impl Dock {
                 if let Some(controls) = self.reservation_controls {
                     appearance.controls = controls;
                 }
-                let reserved = (appearance.controls.bottom_gap * self.scale).round() as i32
-                    + (appearance.height() * self.scale).ceil() as i32;
-                if let Some(bounds) = appbar.reserve(screen, reserved) {
+                // Match the rounded host origin and backdrop top used when placing the Dock.
+                let px = |dip: f64| (dip * self.scale).round() as i32;
+                let reserved = px(appearance.controls.bottom_gap) + px(BACKDROP_BOTTOM)
+                    - px(BACKDROP_BOTTOM - appearance.height()) + MAXIMIZED_WINDOW_GAP_PX;
+                if let Some(bounds) = appbar.reserve(screen, reserved, self.taskbar_guard.is_some()) {
                     // The AppBar rectangle is the bottom reservation, not the popup viewport.
                     work.left = bounds.left;
                     work.right = bounds.right;
@@ -1337,7 +1384,10 @@ impl Dock {
         }
     }
 
-    fn animate_seasonal_overlay(&mut self, now: Instant) {
+    fn animate_seasonal_overlay(&mut self, now: Instant, media: &Media) {
+        if self.window_mode != WindowMode::Windowed {
+            return;
+        }
         let season = self.settings.preferences.dock_season();
         if season == Season::Off
             || self.entrance_offset > 0
@@ -1346,7 +1396,7 @@ impl Dock {
             self.seasonal_overlay = None;
             return;
         }
-        let music_playing = self.has_music && self.music_playing();
+        let music_playing = self.has_music && self.music_playing(media);
         if now < self.next_seasonal_frame && music_playing == self.seasonal_music_playing {
             return;
         }
@@ -1389,40 +1439,71 @@ impl Dock {
         }
     }
 
-    fn foreground_obscures(&self) -> (bool, bool) {
+    fn set_window_mode(&mut self, mode: WindowMode) {
+        let previous = std::mem::replace(&mut self.window_mode, mode);
+        if previous == mode {
+            return;
+        }
+        self.next_seasonal_frame = Instant::now();
+        if mode != WindowMode::Windowed {
+            self.seasonal_overlay = None;
+            self.clear_wave();
+        }
+        // Deployment checks distinguish deliberate foreground suppression from a failed start.
+        let property = w!("Pudding.HiddenForForegroundApp");
+        unsafe {
+            if mode == WindowMode::Fullscreen {
+                let value = windows::Win32::Foundation::HANDLE(1usize as *mut _);
+                let _ = SetPropW(self.surface.0, property, Some(value));
+            } else if previous == WindowMode::Fullscreen {
+                let _ = RemovePropW(self.surface.0, property);
+            }
+        }
+    }
+
+    fn foreground_obscures(&self) -> (WindowMode, bool) {
+        let clear = (WindowMode::Windowed, false);
         let fg = unsafe { GetForegroundWindow() };
         if fg.0.is_null() || unsafe { IsIconic(fg).as_bool() } {
-            return (false, false);
+            return clear;
         }
         let pid = shell::window_owner(fg);
-        if pid == 0 || pid == std::process::id() {
-            return (false, false);
+        if pid == 0
+            || (pid == std::process::id() && self.main_window.as_ref().is_none_or(|w| w.hwnd() != fg))
+        {
+            return clear;
         }
         let ex_style = unsafe { GetWindowLongPtrW(fg, GWL_EXSTYLE) } as u32;
-        if ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0 {
-            return (false, false);
+        if ex_style & WS_EX_NOACTIVATE.0 != 0 {
+            return clear;
         }
-        let mut class = [0u16; 64];
-        let len = unsafe { GetClassNameW(fg, &mut class) }.max(0) as usize;
-        let class = String::from_utf16_lossy(&class[..len]);
-        if matches!(
-            class.as_str(),
-            "Progman"
-                | "WorkerW"
-                | "Shell_TrayWnd"
-                | "Shell_SecondaryTrayWnd"
-                | "Windows.UI.Core.CoreWindow"
-        ) {
-            return (false, false);
+        if shell::is_desktop_surface(fg) {
+            return clear;
         }
         let mut rect = RECT::default();
         if unsafe { GetWindowRect(fg, &mut rect) }.is_err() {
-            return (false, false);
+            return clear;
         }
-        let fullscreen = rect.left <= self.screen.left
+        let covers_screen = rect.left <= self.screen.left
             && rect.top <= self.screen.top
             && rect.right >= self.screen.right
             && rect.bottom >= self.screen.bottom;
+        let center = POINT {
+            x: self.screen.left + (self.screen.right - self.screen.left) / 2,
+            y: self.screen.top + (self.screen.bottom - self.screen.top) / 2,
+        };
+        let maximized_here = unsafe {
+            IsZoomed(fg).as_bool()
+                && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+                    == MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST)
+        };
+        let style = unsafe { GetWindowLongPtrW(fg, GWL_STYLE) } as u32;
+        let mode = WindowMode::classify(covers_screen, maximized_here, style);
+        if mode == WindowMode::Windowed
+            && ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0) != 0
+        {
+            return clear;
+        }
         let dock_left =
             self.position.origin.x + (self.position.left * self.scale).round() as i32;
         let dock_right = dock_left + (self.layout.width * self.scale).round() as i32;
@@ -1433,15 +1514,55 @@ impl Dock {
             && rect.left < dock_right
             && rect.bottom > dock_top
             && rect.top < dock_bottom;
-        (fullscreen, overlapping)
+        (mode, overlapping)
     }
 
-    fn update_auto_hide(&mut self, elapsed: f64) -> Result<bool> {
+    fn window_obstruction(&mut self, now: Instant) -> (WindowMode, bool) {
+        let (foreground, overlapping) = self.foreground_obscures();
+        if foreground != WindowMode::Windowed {
+            // Check the other windows immediately when this window loses focus.
+            self.maximized_scan = None;
+            return (foreground, overlapping);
+        }
+        let maximized = match self.maximized_scan {
+            Some((next_check, found)) if now < next_check => found,
+            _ => {
+                let found = shell::has_maximized_window();
+                self.maximized_scan = Some((now + Duration::from_millis(250), found));
+                found
+            }
+        };
+        let mode = if maximized { WindowMode::Maximized } else { WindowMode::Windowed };
+        (mode, overlapping)
+    }
+
+    fn update_auto_hide(&mut self, now: Instant, elapsed: f64) -> Result<bool> {
         let hide_distance =
             (self.layout.height + self.settings.appearance.controls.bottom_gap + 6.) * self.scale;
-        let (fullscreen, overlapping) = self.foreground_obscures();
+        let (mode, overlapping) = self.window_obstruction(now);
+        let previous = self.window_mode;
+        self.set_window_mode(mode);
+        if mode == WindowMode::Fullscreen {
+            if previous != mode {
+                self.dismiss_all_popups();
+                self.closing_overlays.clear();
+                self.preview.hide();
+                self.hide_caption();
+                self.hovered = None;
+                self.control_hover = None;
+                self.pressed = None;
+                self.context_press = None;
+                if self.drag.take().is_some() {
+                    let _ = unsafe { ReleaseCapture() };
+                }
+                unsafe {
+                    let _ = ShowWindow(self.surface.0, SW_HIDE);
+                    let _ = ShowWindow(self.backdrop.0, SW_HIDE);
+                }
+            }
+            return Ok(false);
+        }
         let should_hide = self.settings.preferences.auto_hide_dock
-            || fullscreen
             || (self.settings.preferences.smart_hide_dock && overlapping);
         let target = if !should_hide {
             self.auto_hide_revealed = true;
@@ -1465,13 +1586,19 @@ impl Dock {
             self.auto_hide_revealed = keep_open;
             if keep_open { 0. } else { hide_distance }
         };
+        if previous == WindowMode::Fullscreen {
+            self.auto_hide_offset = target;
+            self.place()?;
+            return Ok(true);
+        }
         if (self.auto_hide_offset - target).abs() < 0.5 {
             if self.auto_hide_offset != target {
                 self.auto_hide_offset = target;
                 self.place_motion()?;
                 return Ok(true);
             }
-            return Ok(false);
+            // A full repaint also clears any spectrum pixels left above the Dock.
+            return Ok(previous != mode);
         }
         let rate = if target < self.auto_hide_offset { 18. } else { 12. };
         let alpha = 1. - (-rate * elapsed).exp();
@@ -2007,6 +2134,7 @@ impl Dock {
         &'a self,
         index: usize,
         caption: &'a str,
+        media: &Media,
     ) -> media_preview::Content<'a> {
         let tile = &self.tiles[index - 1];
         let track = self.music_track.as_ref();
@@ -2018,7 +2146,7 @@ impl Dock {
                 .unwrap_or(&tile.app.name),
             artist: track.map_or("", |track| track.artist.as_str()),
             cover: track.map(|track| &track.cover),
-            playing: self.music_playing(),
+            playing: self.music_playing(media),
             icon: self.icons.get(&tile.app.id).map(|icon| icon.icon.0),
         }
     }
@@ -2054,7 +2182,7 @@ impl Dock {
             let mut anchor = self.preview_anchor(index);
             anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
             let caption = String::from_utf16_lossy(&media.title);
-            let content = self.media_preview_content(index, &caption);
+            let content = self.media_preview_content(index, &caption, media);
             if let Ok(panel) =
                 MediaPreview::show(anchor, self.work, self.scale, self.light, &content, cached)
             {
@@ -2112,7 +2240,7 @@ impl Dock {
             && self.player_tile(index, media)
         {
             let caption = String::from_utf16_lossy(&media.title);
-            let content = self.media_preview_content(index, &caption);
+            let content = self.media_preview_content(index, &caption, media);
             if panel.update(self.light, &content).is_ok() {
                 self.media_preview = Some((pid, panel));
                 return;
@@ -2181,6 +2309,11 @@ impl Dock {
             let slot = self.pointer(screen_point).0;
             match slot {
                 Some(0) => self.toggle_start(),
+                Some(index) if self.tiles[index - 1].app.id.starts_with(crate::tray_overflow::PIN_PREFIX) => {
+                    if !self.launch_app(self.tiles[index - 1].app.clone(), false) {
+                        self.tip("托盘应用当前不可用");
+                    }
+                }
                 Some(index)
                     if self.tiles[index - 1].windows.len() > 1
                         && shell::chat_tray_labels(&self.tiles[index - 1].app).is_none()
@@ -2520,6 +2653,11 @@ impl Dock {
             return Ok(());
         }
         self.enabled = enabled;
+        if enabled {
+            self.maximized_scan = None;
+            let (mode, _) = self.window_obstruction(Instant::now());
+            self.set_window_mode(mode);
+        }
         if !enabled {
             self.appbar = None;
             self.seasonal_overlay = None;
@@ -2675,6 +2813,59 @@ impl Dock {
             panel.begin_close();
             self.closing_overlays.push(ClosingOverlay::Tray(panel));
         }
+    }
+
+    fn finish_tray_press(&mut self, point: POINT, right: bool, media: &Media) -> Result<()> {
+        use crate::tray_overflow::Action;
+        let Some(panel) = self.tray_popup.as_mut() else { return Ok(()) };
+        let Some(action) = panel.release(point, right) else { return Ok(()) };
+        match action {
+            Action::Pin(app, point) => {
+                let Some((index, _)) = self.drop_slot(point, Section::Pinned) else {
+                    return self.tray_popup.as_mut().unwrap().paint();
+                };
+                self.dismiss_tray();
+                if pins::pin_tray(&mut self.settings, app, index).is_ok() {
+                    self.refresh(media, None)?;
+                    self.sync_main();
+                } else {
+                    self.tip("未能保存固定应用");
+                }
+            }
+            Action::LeftClick(name) => {
+                self.dismiss_tray();
+                self.launches.submit(format!("tray:left:{name}"), move || {
+                    crate::tray_overflow::invoke_icon(&name)
+                });
+            }
+            Action::RightClick(name) => {
+                self.dismiss_tray();
+                self.launches.submit(format!("tray:right:{name}"), move || {
+                    crate::tray_overflow::context_icon(&name)
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_tray_drag(&mut self, media: &Media) -> Result<bool> {
+        let Some(panel) = self.tray_popup.as_mut().filter(|p| p.tracking_press()) else {
+            return Ok(false);
+        };
+        if unsafe { GetCapture() } != panel.hwnd()
+            || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+            panel.cancel_press();
+            panel.paint()?;
+            return Ok(true);
+        }
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point)? };
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
+            return panel.hover(point);
+        }
+        // A no-activate popup can stop receiving mouse messages outside the Dock.
+        self.finish_tray_press(point, false, media)?;
+        Ok(true)
     }
 
     fn dismiss_menu(&mut self) {
@@ -3287,7 +3478,7 @@ impl Dock {
             || self
                 .tray_popup
                 .as_ref()
-                .is_some_and(|panel| panel.contains(cursor));
+                .is_some_and(|panel| panel.contains(cursor) || panel.tracking_press());
         let (x, y) = self.position.point(cursor, self.scale);
         let in_dock = ((0. ..self.layout.width).contains(&x)
             && (0. ..self.layout.height).contains(&y))
@@ -3485,7 +3676,7 @@ impl Dock {
         let Some(player) = &media.player else {
             return;
         };
-        let playing = self.music_playing();
+        let playing = self.music_playing(media);
         if let Some(worker) = &mut self.media_controller
             && worker.dispatch(player, media.window, command, playing)
         {
@@ -3497,11 +3688,19 @@ impl Dock {
         }
     }
 
-    fn music_playing(&self) -> bool {
+    fn music_playing(&self, media: &Media) -> bool {
         self.music_intent
             .map(|(playing, _)| playing)
             .or_else(|| self.music_track.as_ref().and_then(|track| track.playing))
-            .unwrap_or_else(|| self.wave.iter().any(|&value| value > 0.))
+            .unwrap_or_else(|| {
+                if self.wave_visible() {
+                    self.wave.iter().any(|&value| value > 0.)
+                } else {
+                    media.audio.as_ref().is_some_and(|audio| {
+                        audio.spectrum().iter().any(|&level| level > 0.015)
+                    })
+                }
+            })
     }
 
     fn poll_music(&mut self, now: Instant, media: &mut Media, caption_changed: bool) -> Result<bool> {
@@ -3632,9 +3831,7 @@ impl Dock {
         let has_music = media.player.is_some();
         let layout_changed = self.has_music != has_music;
         if source_changed || old_pid != media.pid {
-            self.wave.fill(0.);
-            self.wave_smoothed.fill(0.);
-            self.wave_peaks.fill(0.);
+            self.clear_wave();
             if self.media_preview.is_some() {
                 self.dismiss_preview();
             }
@@ -3693,41 +3890,43 @@ impl Dock {
         {
             return None;
         }
-        let pinned_end = 1 + self
-            .settings
-            .pins
-            .iter()
-            .filter(|pin| !pin.background)
-            .count();
-        let running_end = self.tiles[pinned_end..]
-            .iter()
-            .position(|tile| tile.app.background || tile.app.id == shell::RECYCLE_ID)
-            .map_or(self.tiles.len(), |offset| pinned_end + offset);
-        let (first, end) = match section {
-            Section::Pinned => (1, pinned_end),
-            Section::Running => (pinned_end, running_end),
-            Section::Background => (
-                running_end,
-                running_end
-                    + self
-                        .settings
-                        .pins
-                        .iter()
-                        .filter(|pin| pin.background)
-                        .count(),
-            ),
-        };
-        let count = self.slots[first + 1..end + 1]
-            .iter()
-            .take_while(|slot| x >= slot.left + slot.size / 2.)
-            .count();
-        let previous = self.slots[first + count];
+        // Hidden slots still count in the saved pin order. Use only visible cells
+        // for the insertion marker and look up their positions in the saved section.
+        let mut destination = 0;
+        let mut left_slot = 1;
+        let mut running = 0;
+        for (i, tile) in self.tiles.iter().enumerate().skip(1) {
+            if matches!(tile.app.id.as_str(), shell::OVERFLOW_ID | shell::RECYCLE_ID) {
+                break;
+            }
+            let pin = self.settings.pins.iter().filter(|p| p.background == tile.app.background)
+                .position(|p| p.id.eq_ignore_ascii_case(&tile.app.id));
+            let (group, index) = match (tile.app.background, pin) {
+                (false, Some(index)) => (Section::Pinned, index),
+                (true, Some(index)) => (Section::Background, index),
+                (true, None) => continue,
+                (false, None) => {
+                    running += 1;
+                    (Section::Running, running - 1)
+                }
+            };
+            if group > section {
+                break;
+            }
+            if group == section {
+                let slot = self.slots.get(i + 1)?;
+                if x < slot.left + slot.size / 2. {
+                    destination = index;
+                    break;
+                }
+                destination = index + 1;
+            }
+            left_slot = i + 1;
+        }
+        let previous = self.slots.get(left_slot)?;
         let right = previous.left + previous.size;
-        let next = self
-            .slots
-            .get(first + count + 1)
-            .map_or(right + 7., |slot| slot.left);
-        Some((count, (right + next) / 2.))
+        let next = self.slots.get(left_slot + 1).map_or(right + 7., |slot| slot.left);
+        Some((destination, (right + next) / 2.))
     }
 
     fn drag_move(&mut self, point: POINT) -> bool {
@@ -3807,6 +4006,12 @@ impl Dock {
         }
     }
 
+    fn clear_wave(&mut self) {
+        self.wave.fill(0.);
+        self.wave_smoothed.fill(0.);
+        self.wave_peaks.fill(0.);
+    }
+
     fn update_wave(&mut self, media: &Media) -> bool {
         let mut changed = false;
         let target = media
@@ -3860,11 +4065,15 @@ impl Dock {
         (wave_x, (wave_right - wave_x).max(120.))
     }
 
+    fn wave_visible(&self) -> bool {
+        self.has_music && self.window_mode == WindowMode::Windowed
+    }
+
     fn paint(&mut self, media: &Media) -> Result<()> {
-        if !self.enabled {
+        if !self.enabled || self.window_mode == WindowMode::Fullscreen {
             return Ok(());
         }
-        self.animate_seasonal_overlay(Instant::now());
+        self.animate_seasonal_overlay(Instant::now(), media);
         self.refresh_notice_preview();
         self.refresh_media_preview(media);
         let origin = self.animated_origin();
@@ -3879,6 +4088,7 @@ impl Dock {
             || (self.light
                 && self.backdrop_samples.iter().copied().map(luma).sum::<f32>()
                     >= 72. * self.backdrop_samples.len() as f32);
+        let wave_visible = self.wave_visible();
         let (wave_x, wave_w) = self.wave_span();
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
@@ -3912,7 +4122,7 @@ impl Dock {
             self.backdrop_samples,
             self.light,
         )?;
-        if self.has_music {
+        if wave_visible {
             let accent = self
                 .settings
                 .preferences
@@ -4132,7 +4342,9 @@ impl Dock {
                 true,
             );
         }
-        if let Some((_, marker)) = self.drag.as_ref().and_then(|drag| drag.target) {
+        let tray_target = self.tray_popup.as_ref().and_then(|panel| panel.drag_point())
+            .and_then(|point| self.drop_slot(point, Section::Pinned));
+        if let Some((_, marker)) = tray_target.or_else(|| self.drag.as_ref().and_then(|drag| drag.target)) {
             let x = left + marker;
             let ink = if self.light {
                 [16, 185, 129, 255]
@@ -4471,7 +4683,7 @@ impl Dock {
             );
             glyph(&visuals.previous, labels + 112., 12., 0.);
             glyph(
-                if self.music_playing() {
+                if self.music_playing(media) {
                     &visuals.pause
                 } else {
                     &visuals.play
@@ -5556,11 +5768,11 @@ pub fn run(options: &Options) -> Result<String> {
             }
             let dragging = dock.drag.as_ref().is_some_and(|drag| drag.active);
             let mut dirty = dock.animate_entrance(now)?;
-            dirty |= dock.update_auto_hide(elapsed)?;
+            dirty |= dock.update_auto_hide(now, elapsed)?;
             if dock.enabled && now.duration_since(start).as_millis() % 500 < 20 {
                 dirty |= dock.sync_display()?;
             }
-            if now >= dock.next_backdrop_sample {
+            if dock.window_mode != WindowMode::Fullscreen && now >= dock.next_backdrop_sample {
                 dock.next_backdrop_sample = now + Duration::from_millis(1200);
                 dirty |= dock.sample_backdrop();
             }
@@ -5572,7 +5784,7 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.pressed = None;
                 dirty = true;
             }
-            if options.duration.is_none() && dock.entrance.is_none() && !dragging {
+            if dock.window_mode != WindowMode::Fullscreen && options.duration.is_none() && dock.entrance.is_none() && !dragging {
                 if dock.context_press.is_none()
                     && dock.auto_hide_offset < 2. * dock.scale
                     && dock.menu.is_none()
@@ -5592,6 +5804,7 @@ pub fn run(options: &Options) -> Result<String> {
                     dirty |= dock.settle_popup_hover(elapsed);
                 }
             }
+            dirty |= dock.poll_tray_drag(&media)?;
             dirty |= dock.poll_popups(now, options.duration.is_some())?;
             if dock.popup_open() {
                 if dock.caption.as_ref().is_some_and(|caption| caption.origin.is_some()) {
@@ -5659,7 +5872,7 @@ pub fn run(options: &Options) -> Result<String> {
                     last_window_scan = now;
                 }
             }
-            let wave_changed = if now.duration_since(last_wave) >= Duration::from_millis(16) {
+            let wave_changed = if dock.wave_visible() && now.duration_since(last_wave) >= Duration::from_millis(16) {
                 last_wave = now;
                 dock.update_wave(&media)
             } else {
@@ -5669,8 +5882,8 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
                 paints += 1;
             } else {
-                dock.animate_seasonal_overlay(Instant::now());
-                if wave_changed && dock.has_music {
+                dock.animate_seasonal_overlay(now, &media);
+                if wave_changed {
                     dock.paint_wave()?;
                     wave_paints += 1;
                 }
@@ -5856,26 +6069,17 @@ pub fn run(options: &Options) -> Result<String> {
             .filter(|panel| message.hwnd == panel.hwnd())
         {
             match message.message {
-                WM_MOUSEMOVE => panel.hover(mouse_point(&message))?,
-                WM_LBUTTONDOWN | WM_RBUTTONDOWN => panel.down(mouse_point(&message))?,
-                WM_LBUTTONUP | WM_RBUTTONUP => {
-                    let right = message.message == WM_RBUTTONUP;
-                    if let Some(action) = panel.release(mouse_point(&message), right) {
-                        dock.dismiss_tray();
-                        match action {
-                            crate::tray_overflow::Action::LeftClick(name) => {
-                                dock.launches.submit(format!("tray:left:{name}"), move || {
-                                    crate::tray_overflow::invoke_icon(&name)
-                                });
-                            }
-                            crate::tray_overflow::Action::RightClick(name) => {
-                                dock.launches.submit(format!("tray:right:{name}"), move || {
-                                    crate::tray_overflow::context_icon(&name)
-                                });
-                            }
-                        }
+                WM_MOUSEMOVE => {
+                    if panel.hover(mouse_point(&message))? {
                         dock.paint(&media)?;
                     }
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                    panel.down(mouse_point(&message), dock.editable && message.message == WM_LBUTTONDOWN)?;
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP => {
+                    dock.finish_tray_press(mouse_point(&message), message.message == WM_RBUTTONUP, &media)?;
+                    dock.paint(&media)?;
                 }
                 _ => {}
             }
@@ -6067,7 +6271,7 @@ pub fn run(options: &Options) -> Result<String> {
         "music_commands": dock.music_commands,
         "music_tracks_followed": dock.music_tracks_followed,
         "music_source": media.player.as_ref().map(media_control::Player::id),
-        "music_playing": dock.music_playing(),
+        "music_playing": dock.music_playing(&media),
         "music_has_title": dock.music_track.as_ref().is_some_and(|track| !track.title.trim().is_empty()),
         "taskbar_error": dock.taskbar_error,
         "settings_error": dock.settings_error,

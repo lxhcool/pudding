@@ -1,4 +1,5 @@
 use crate::{
+    appearance::App,
     app_runtime::TRAY_TOOLTIP,
     desktop::WindowMask,
     graphics::CroppedIcon,
@@ -34,10 +35,10 @@ use windows::{
             Accessibility::*,
             Input::KeyboardAndMouse::{
                 INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-                SendInput, VIRTUAL_KEY, VK_APPS,
+                GetCapture, ReleaseCapture, SetCapture, SendInput, VIRTUAL_KEY, VK_APPS,
             },
             WindowsAndMessaging::{
-                FindWindowExW, FindWindowW, IsWindowVisible, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
+                FindWindowExW, FindWindowW, GetSystemMetrics, IsWindowVisible, SM_CXDRAG, SM_CYDRAG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
                 SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
             },
         },
@@ -49,11 +50,13 @@ struct TrayEntry {
     raw_name: String,
     display_name: String,
     exe_path: Option<String>,
+    pin: App,
 }
 
 pub enum Action {
     LeftClick(String),
     RightClick(String),
+    Pin(App, POINT),
 }
 
 enum TrayIcon {
@@ -64,6 +67,7 @@ enum TrayIcon {
 pub struct Panel {
     popup: Popup,
     entries: Vec<TrayEntry>,
+    empty_message: &'static str,
     icons: HashMap<usize, TrayIcon>,
     title_font: IDWriteTextFormat,
     count_font: IDWriteTextFormat,
@@ -71,6 +75,8 @@ pub struct Panel {
     badge_font: IDWriteTextFormat,
     hovered: Option<usize>,
     pressed: Option<usize>,
+    press_origin: Option<POINT>,
+    drag_point: Option<POINT>,
     width: f32,
     cells: Vec<[f32; 4]>,
 }
@@ -89,6 +95,7 @@ const BOTTOM_PADDING: f32 = 12.;
 const MIN_WIDTH: f32 = 108.;
 const EMPTY_WIDTH: f32 = 148.;
 const CLOUD_MUSIC_TRAY_NAME: &str = "网易云音乐";
+pub const PIN_PREFIX: &str = "pudding:tray:";
 
 fn tray_grid(count: usize) -> (f32, f32, Vec<[f32; 4]>) {
     if count == 0 {
@@ -122,7 +129,13 @@ impl Panel {
         hints: &[(String, String)],
         visible: &DockApps,
     ) -> Result<Self> {
-        let entries = list_entries(hints, visible);
+        let listed = list_entries(hints, visible);
+        let empty_message = if listed.is_some() {
+            "暂无其他托盘应用"
+        } else {
+            "暂未读到托盘图标"
+        };
+        let entries = listed.unwrap_or_default();
         let (width, height, cells) = tray_grid(entries.len());
         let mut popup = Popup::new(
             instance,
@@ -156,6 +169,7 @@ impl Panel {
         let mut panel = Self {
             popup,
             entries,
+            empty_message,
             icons,
             title_font,
             count_font,
@@ -163,6 +177,8 @@ impl Panel {
             badge_font,
             hovered: None,
             pressed: None,
+            press_origin: None,
+            drag_point: None,
             width,
             cells,
         };
@@ -183,6 +199,7 @@ impl Panel {
     }
 
     pub fn begin_close(&mut self) {
+        self.cancel_press();
         self.popup.begin_close();
     }
 
@@ -197,24 +214,63 @@ impl Panel {
             .position(|bounds| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
     }
 
-    pub fn hover(&mut self, point: POINT) -> Result<()> {
+    pub fn drag_point(&self) -> Option<POINT> {
+        self.drag_point
+    }
+
+    pub fn tracking_press(&self) -> bool {
+        self.press_origin.is_some()
+    }
+
+    fn moved_from_press(&self, point: POINT) -> bool {
+        self.press_origin.is_some_and(|origin| unsafe {
+            (point.x - origin.x).abs() >= GetSystemMetrics(SM_CXDRAG)
+                || (point.y - origin.y).abs() >= GetSystemMetrics(SM_CYDRAG)
+        })
+    }
+
+    pub fn cancel_press(&mut self) {
+        self.press_origin = None;
+        self.drag_point = None;
+        self.pressed = None;
+        if unsafe { GetCapture() } == self.hwnd() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
+    pub fn hover(&mut self, point: POINT) -> Result<bool> {
+        if self.tracking_press() && (self.drag_point.is_some() || self.moved_from_press(point)) {
+            let changed = self.drag_point != Some(point);
+            self.drag_point = Some(point);
+            return Ok(changed);
+        }
         let next = self.hit(point);
         if next != self.hovered {
             self.hovered = next;
             self.paint()?;
         }
-        Ok(())
+        Ok(false)
     }
 
-    pub fn down(&mut self, point: POINT) -> Result<()> {
+    pub fn down(&mut self, point: POINT, allow_drag: bool) -> Result<()> {
+        self.cancel_press();
         let hit = self.hit(point);
         self.hovered = hit;
         self.pressed = hit;
+        if allow_drag && hit.is_some() {
+            self.press_origin = Some(point);
+            unsafe { SetCapture(self.hwnd()) };
+        }
         self.paint()
     }
 
     pub fn release(&mut self, point: POINT, right_click: bool) -> Option<Action> {
-        let pressed = self.pressed.take();
+        let dragged = self.drag_point.is_some() || self.moved_from_press(point);
+        let pressed = self.pressed;
+        self.cancel_press();
+        if dragged && !right_click {
+            return Some(Action::Pin(self.entries.get(pressed?)?.pin.clone(), point));
+        }
         let hit = self.hit(point);
         if !right_click && hit != pressed {
             let _ = self.paint();
@@ -289,7 +345,7 @@ impl Panel {
         let mut icon_pass = Vec::new();
         if self.entries.is_empty() {
             p.text(
-                "暂无其他托盘应用",
+                self.empty_message,
                 [PAD_X, HEADER_H + 2., self.width - PAD_X, HEADER_H + 30.],
                 muted,
                 &self.empty_font,
@@ -395,6 +451,7 @@ fn executable_key(path: &str) -> Option<String> {
 pub(crate) struct DockApps {
     executables: HashSet<String>,
     names: HashSet<String>,
+    tray_pins: HashSet<String>,
 }
 
 impl DockApps {
@@ -402,6 +459,10 @@ impl DockApps {
         let mut apps = Self::default();
         for tile in tiles {
             let app = &tile.app;
+            if app.id.starts_with(PIN_PREFIX) {
+                apps.tray_pins.insert(app.id.to_lowercase());
+                continue;
+            }
             match app.id.as_str() {
                 shell::SETTINGS_ID => {
                     apps.names.extend(["pudding".into(), TRAY_TOOLTIP.to_lowercase()]);
@@ -472,6 +533,23 @@ impl DockApps {
             .filter_map(|(_, path)| executable_key(path));
         if let Some(visible) = self.includes_registered_paths(exact_paths) {
             return visible;
+        }
+        // Explorer may prefix an account tooltip with the registered name,
+        // e.g. "WeGame WeGame: account". Keep conflicting registrations separate.
+        if let Some((heading, _)) = name.split_once([':', '：']) {
+            let heading = heading.trim();
+            let owners = registry
+                .iter()
+                .filter(|(tip, _)| {
+                    let app = clean_tooltip(tip).to_lowercase();
+                    !app.is_empty() && (heading == app || heading.strip_prefix(&app).is_some_and(|rest| {
+                        rest.starts_with(char::is_whitespace) && rest.trim() == app
+                    }))
+                })
+                .filter_map(|(_, path)| executable_key(path));
+            if let Some(visible) = self.includes_registered_paths(owners) {
+                return visible;
+            }
         }
         // Cloud Music prefixes the live song tooltip with its registered app name.
         if name
@@ -577,6 +655,34 @@ mod tests {
         assert!(!visible.contains("聊天", &registry));
         assert!(visible.contains(TRAY_TOOLTIP, &registry));
         assert!(!visible.contains("更多应用", &[]));
+    }
+
+    #[test]
+    fn account_tooltips_match_only_the_registered_app() {
+        let path = r"D:\Apps\WeGame\wegame.exe";
+        let visible = DockApps::visible(&[tile(path, "WeGame", path)]);
+        let mut registry = vec![("WeGame".into(), path.into())];
+        assert!(visible.contains("WeGame WeGame: account", &registry));
+        assert!(visible.contains("WeGame：account", &registry));
+        assert!(!visible.contains("WeGame 下载器: account", &registry));
+        assert!(!DockApps::default().contains("WeGame WeGame: account", &registry));
+        registry.push(("WeGame".into(), r"E:\Second\wegame.exe".into()));
+        assert!(!visible.contains("WeGame WeGame: account", &registry));
+    }
+
+    #[test]
+    fn tray_pin_uses_a_stable_registered_command_and_only_a_unique_launch_target() {
+        let path = r"D:\Tools\Snipaste.exe";
+        let mut registry = vec![(String::new(), path.into())];
+        let app = tray_pin("Snipaste 2.11", &registry);
+        assert_eq!(app.id, tray_pin("Snipaste 3.0", &registry).id);
+        assert_eq!(app.launch_item, path);
+        registry.push((String::new(), r"E:\Tools\Snipaste.exe".into()));
+        let ambiguous = tray_pin("Snipaste 2.11", &registry);
+        assert_eq!(ambiguous.launch_item, ambiguous.id);
+        assert_eq!(ambiguous.image_path, None);
+        let system = tray_pin("托盘命令", &[("托盘命令".into(), r"C:\Windows\explorer.exe".into())]);
+        assert_eq!(system.launch_item, system.id);
     }
 
     #[test]
@@ -801,14 +907,14 @@ fn automation_roots(classes: &[PCWSTR]) -> Vec<HWND> {
         if let Ok(hwnd) = unsafe { FindWindowW(class, None) }
             && !hwnd.0.is_null()
         {
-            // On Windows 11 the hidden taskbar has an empty UIA tree. Its XAML
-            // child still exposes the actual tray buttons and their Invoke action.
-            if !unsafe { IsWindowVisible(hwnd).as_bool() }
-                && let Ok(bridge) = unsafe {
-                    FindWindowExW(Some(hwnd), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
-                }
-            {
+            // An auto-hidden taskbar can retain WS_VISIBLE while only its XAML
+            // content bridge exposes the notification buttons to UI Automation.
+            let mut previous = None;
+            while let Ok(bridge) = unsafe {
+                FindWindowExW(Some(hwnd), previous, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None)
+            } {
                 roots.push(bridge);
+                previous = Some(bridge);
             }
             roots.push(hwnd);
         }
@@ -951,41 +1057,95 @@ fn collect_tray_names(automation: &IUIAutomation, require_enabled: bool) -> Vec<
     names
 }
 
-fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Vec<TrayEntry> {
-    let bridge = TrayBridge::acquire(true);
-    let attempts = if bridge.is_some() { 5 } else { 1 };
+fn tray_pin(label: &str, registry: &[(String, String)]) -> App {
+    // Only a unique registered name or executable stem can become a launch target.
+    // The looser matching used to paint artwork is unsuitable for launching an app.
+    let lower = label.to_lowercase();
+    let mut owner = None;
+    let mut longest = 0;
+    for (tip, path) in registry {
+        if !Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
+            continue;
+        }
+        let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        for name in [clean_tooltip(tip).as_str(), stem] {
+            if name.is_empty() || name.len() < longest {
+                continue;
+            }
+            if lower.strip_prefix(&name.to_lowercase()).is_some_and(|suffix|
+                suffix.is_empty() || suffix.starts_with([' ', '\t', ':', '：', '(', '（']))
+            {
+                if name.len() > longest {
+                    longest = name.len();
+                    owner = Some((name.to_owned(), path.as_str()));
+                } else if owner.as_ref().is_some_and(|(_, p)| !path.eq_ignore_ascii_case(p)) {
+                    owner = None;
+                }
+            }
+        }
+    }
+    let (name, path) = owner.map_or_else(|| (label.to_owned(), None), |(name, path)| {
+        let host = Path::new(path).file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let shared = matches!(host.as_str(), "explorer.exe" | "rundll32.exe" | "dllhost.exe" | "svchost.exe");
+        (name, (!shared).then_some(path))
+    });
+    let id = format!("{PIN_PREFIX}{}", name.to_lowercase());
+    let mut app = App::new(&id, &name, path.unwrap_or(&id));
+    app.image_path = path.map(str::to_owned);
+    app
+}
+
+fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Option<Vec<TrayEntry>> {
     let names = with_automation(|automation| {
-        for attempt in 0..attempts {
+        for attempt in 0..3 {
             if attempt > 0 {
                 std::thread::sleep(Duration::from_millis(35));
             }
-            let names = collect_tray_names(automation, true);
+            let names = collect_tray_names(automation, attempt < 2);
             if !names.is_empty() {
                 return Some(names);
             }
         }
-        let fallback = collect_tray_names(automation, false);
-        Some(fallback)
-    })
-    .unwrap_or_default();
-    drop(bridge);
+        None
+    })?;
 
     let reg = registry_tray_paths();
-    names
-        .into_iter()
-        .filter_map(|raw_name| {
-            let display_name = clean_tooltip(&raw_name);
-            if visible.contains(&display_name, &reg) {
-                return None;
-            }
-            let exe_path = match_exe(&display_name, &reg, hints);
-            Some(TrayEntry {
-                raw_name,
-                display_name,
-                exe_path,
-            })
-        })
-        .collect()
+    let mut entries: Vec<_> = names.into_iter().map(|raw_name| {
+        let display_name = clean_tooltip(&raw_name);
+        let pin = tray_pin(&display_name, &reg);
+        let exe_path = pin.image_path.clone().or_else(|| match_exe(&display_name, &reg, hints));
+        TrayEntry { raw_name, display_name, exe_path, pin }
+    }).collect();
+    let mut counts = HashMap::new();
+    for entry in &entries {
+        *counts.entry(entry.pin.id.clone()).or_insert(0) += 1;
+    }
+    for entry in &mut entries {
+        if counts[&entry.pin.id] > 1 {
+            // Separate commands (or accounts) can share a registered executable.
+            entry.pin.id = format!("{PIN_PREFIX}{}", entry.raw_name.to_lowercase());
+            entry.pin.name = entry.display_name.clone();
+            entry.pin.launch_item = entry.pin.id.clone();
+        }
+    }
+    entries.retain(|entry| {
+        let pin = &entry.pin;
+        let executable_visible = pin.image_path.as_deref().and_then(executable_key)
+            .is_some_and(|key| visible.executables.contains(&key));
+        !executable_visible
+            && !visible.tray_pins.contains(&pin.id)
+            && !visible.tray_pins.contains(&format!("{PIN_PREFIX}{}", entry.raw_name.to_lowercase()))
+            && !visible.contains(&entry.display_name, &reg)
+    });
+    Some(entries)
+}
+
+pub fn invoke_pinned(app: &App) -> Option<bool> {
+    let entries = list_entries(&[], &DockApps::default())?;
+    let target = app.id.strip_prefix(PIN_PREFIX)?;
+    let mut matches = entries.iter().filter(|entry| entry.pin.id == app.id || entry.raw_name.to_lowercase() == target);
+    let entry = matches.next()?;
+    Some(matches.next().is_none() && invoke_icon(&entry.raw_name))
 }
 
 fn find_item(automation: &IUIAutomation, matches: impl Fn(&str) -> bool) -> Option<IUIAutomationElement> {
