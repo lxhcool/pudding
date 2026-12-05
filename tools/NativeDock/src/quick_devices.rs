@@ -51,7 +51,7 @@ fn enumerator() -> Result<IMMDeviceEnumerator> {
     unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }
 }
 
-fn volume_endpoint() -> Result<IAudioEndpointVolume> {
+pub(crate) fn volume_endpoint() -> Result<IAudioEndpointVolume> {
     unsafe {
         enumerator()?
             .GetDefaultAudioEndpoint(eRender, eMultimedia)?
@@ -70,7 +70,11 @@ pub fn read_volume() -> Result<Volume> {
 }
 
 pub fn set_volume(level: f32) -> Result<()> {
-    unsafe { volume_endpoint()?.SetMasterVolumeLevelScalar(level.clamp(0., 1.), std::ptr::null()) }
+    set_endpoint_volume(&volume_endpoint()?, level)
+}
+
+pub(crate) fn set_endpoint_volume(endpoint: &IAudioEndpointVolume, level: f32) -> Result<()> {
+    unsafe { endpoint.SetMasterVolumeLevelScalar(level.clamp(0., 1.), std::ptr::null()) }
 }
 
 pub fn toggle_mute() -> Result<()> {

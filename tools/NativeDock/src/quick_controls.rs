@@ -23,9 +23,10 @@ use windows::{
             DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
             IDWriteTextFormat,
         },
+        Media::Audio::Endpoints::IAudioEndpointVolume,
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_LBUTTON},
             WindowsAndMessaging::GetCursorPos,
         },
     },
@@ -106,6 +107,12 @@ const LEFT: f32 = 10.;
 const RIGHT: f32 = WIDTH - LEFT;
 const VOLUME_LEFT: f32 = 57.;
 const VOLUME_RIGHT: f32 = 249.;
+const VOLUME_THUMB_RADIUS: f32 = 5.;
+
+struct VolumeDrag {
+    endpoint: IAudioEndpointVolume,
+    grab_offset: f32,
+}
 
 #[derive(Clone)]
 enum Device {
@@ -282,6 +289,8 @@ pub struct Panel {
     verify_power_at: Option<Instant>,
     offset: usize,
     user_drag: Option<Hit>,
+    volume_drag: Option<VolumeDrag>,
+    volume_changed_since_scan: bool,
     task: Option<Receiver<Reply>>,
     sensors: Option<Receiver<Snapshot>>,
     overview_light: Option<Receiver<crate::lighting::Result<crate::lighting::Snapshot>>>,
@@ -393,6 +402,8 @@ impl Panel {
             verify_power_at: None,
             offset: 0,
             user_drag: None,
+            volume_drag: None,
+            volume_changed_since_scan: false,
             task: None,
             sensors: None,
             overview_light: None,
@@ -506,6 +517,7 @@ impl Panel {
         self.window.tick(now)
     }
     pub fn begin_close(&mut self) {
+        self.end_volume_drag();
         self.clear_input();
         self.window.begin_close();
     }
@@ -631,7 +643,8 @@ impl Panel {
     }
 
     pub fn hover(&mut self, point: POINT) -> Result<()> {
-        let target = self.hit(point);
+        if self.volume_drag.is_some() { return Ok(()); }
+        let target = self.hit(point).filter(|hit| *hit != Hit::Volume);
         if target != self.hover {
             self.hover = target;
             self.paint()?;
@@ -653,13 +666,65 @@ impl Panel {
         Ok(())
     }
 
+    pub fn wheel(&mut self, point: POINT, delta: i16) -> Result<()> {
+        if self.volume_drag.is_none() && self.hit(point) == Some(Hit::Volume) {
+            if let Some(volume) = self.state.volume {
+                self.set_slider_volume(volume.level + f32::from(delta) / 120. * 0.02)?;
+            }
+            return Ok(());
+        }
+        self.scroll(i32::from(delta) / 120)
+    }
+
+    fn set_slider_volume(&mut self, level: f32) -> Result<()> {
+        let level = level.clamp(0., 1.);
+        let Some(volume) = self.state.volume.as_mut() else { return Ok(()) };
+        if (volume.level - level).abs() < f32::EPSILON { return Ok(()); }
+        let result = match &self.volume_drag {
+            Some(drag) => devices::set_endpoint_volume(&drag.endpoint, level),
+            None => devices::set_volume(level),
+        };
+        if result.is_ok() {
+            volume.level = level;
+            self.volume_changed_since_scan = true;
+            self.paint()?;
+        }
+        Ok(())
+    }
+
+    pub fn dragging_volume(&self) -> bool {
+        self.volume_drag.is_some()
+    }
+
+    fn end_volume_drag(&mut self) {
+        if self.volume_drag.take().is_some() {
+            self.pressed = None;
+            if unsafe { GetCapture() } == self.hwnd() {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+    }
+
     pub fn down(&mut self, point: POINT) -> Result<Option<Change>> {
         let hit = self.hit(point);
         self.pressed = hit;
-        self.hover = hit;
+        self.hover = hit.filter(|hit| *hit != Hit::Volume);
+        if hit == Some(Hit::Volume) {
+            if let Some(volume) = self.state.volume
+                && let Ok(endpoint) = devices::volume_endpoint()
+            {
+                let thumb = VOLUME_LEFT + volume.level * (VOLUME_RIGHT - VOLUME_LEFT);
+                let offset = self.window.client(point).0 - thumb;
+                let grab_offset = if offset.abs() <= VOLUME_THUMB_RADIUS { offset } else { 0. };
+                self.volume_drag = Some(VolumeDrag { endpoint, grab_offset });
+                unsafe { SetCapture(self.hwnd()) };
+                if grab_offset == 0. { return self.drag(point); }
+            }
+            return Ok(None);
+        }
         if matches!(
             hit,
-            Some(Hit::Volume | Hit::Appearance(_) | Hit::Light(lighting_page::Hit::Adjust(_)))
+            Some(Hit::Appearance(_) | Hit::Light(lighting_page::Hit::Adjust(_)))
         ) {
             self.clear_input();
             self.user_drag = hit;
@@ -674,16 +739,12 @@ impl Panel {
 
     pub fn drag(&mut self, point: POINT) -> Result<Option<Change>> {
         let (x, y) = self.window.client(point);
+        if let Some(drag) = &self.volume_drag {
+            let level = (x - drag.grab_offset - VOLUME_LEFT) / (VOLUME_RIGHT - VOLUME_LEFT);
+            self.set_slider_volume((level * 100.).round() / 100.)?;
+            return Ok(None);
+        }
         match self.user_drag {
-            Some(Hit::Volume) if self.state.volume.is_some() => {
-                let level = ((x - VOLUME_LEFT) / (VOLUME_RIGHT - VOLUME_LEFT)).clamp(0., 1.);
-                if devices::set_volume(level).is_ok() {
-                    if let Some(volume) = &mut self.state.volume {
-                        volume.level = level;
-                    }
-                    self.paint()?;
-                }
-            }
             Some(Hit::Appearance(index)) => {
                 let position = f64::from(((x - 19.) / 286.).clamp(0., 1.));
                 match index {
@@ -704,6 +765,11 @@ impl Panel {
     }
 
     pub fn up(&mut self, point: POINT) -> Result<Option<Change>> {
+        if self.volume_drag.is_some() {
+            let change = self.drag(point);
+            self.end_volume_drag();
+            return change;
+        }
         let pressed = self.pressed.take();
         if self.user_drag.is_some() {
             let result = self.drag(point);
@@ -1096,6 +1162,19 @@ impl Panel {
 
     pub fn poll(&mut self, now: Instant) -> Result<()> {
         self.window.tick(now)?;
+        if self.volume_drag.is_some() {
+            let mut cursor = POINT::default();
+            if unsafe { GetCapture() } != self.hwnd() {
+                self.end_volume_drag();
+            } else if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                // An inactive popup can stop receiving pointer messages outside its window.
+                if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
+                    self.up(cursor)?;
+                } else if !self.contains(cursor) {
+                    self.drag(cursor)?;
+                }
+            }
+        }
         let mut changed = false;
         if self.hover.is_some() && self.user_drag.is_none() {
             let mut cursor = POINT::default();
@@ -1115,9 +1194,8 @@ impl Panel {
         if let Some(snapshot) = poll_job(&mut self.sensors)
             && self.task.is_none()
         {
-            let dragged = self.user_drag.is_some();
             self.state = Snapshot {
-                volume: if dragged {
+                volume: if self.volume_drag.is_some() || self.volume_changed_since_scan {
                     self.state.volume
                 } else {
                     snapshot.volume
@@ -1170,7 +1248,14 @@ impl Panel {
                             self.state.night = value;
                             self.message = (!changed).then_some("无法切换夜间模式。");
                         }
-                        Reply::Volume(value) => self.state.volume = value,
+                        Reply::Volume(value) => {
+                            if let (Some(current), Some(actual)) = (&mut self.state.volume, value) {
+                                current.muted = actual.muted;
+                            } else {
+                                self.state.volume = value;
+                            }
+                            self.volume_changed_since_scan = true;
+                        }
                         Reply::Power(power, result) => {
                             let success = result.is_ok();
                             let actual = result.as_ref().ok().and_then(|snapshot| snapshot.power());
@@ -1398,6 +1483,7 @@ impl Panel {
 
     fn read_sensors(&mut self) {
         if self.sensors.is_none() {
+            self.volume_changed_since_scan = false;
             self.sensors = Some(Snapshot::read());
         }
     }
@@ -1989,17 +2075,18 @@ fn paint_audio(
         2.,
         [shade, shade, shade, 38],
     );
-    if x > VOLUME_LEFT + 7. {
+    if x > VOLUME_LEFT {
         p.tile(
-            [VOLUME_LEFT, center - 2., x - 7., center + 2.],
+            [VOLUME_LEFT, center - 2., x, center + 2.],
             2.,
             [52, 211, 153, 255],
         );
     }
     p.tile(
-        [x - 5., center - 5., x + 5., center + 5.],
-        5.,
-        [244, 244, 246, 255],
+        [x - VOLUME_THUMB_RADIUS, center - VOLUME_THUMB_RADIUS,
+         x + VOLUME_THUMB_RADIUS, center + VOLUME_THUMB_RADIUS],
+        VOLUME_THUMB_RADIUS,
+        p.ink(),
     );
     let readout = volume.map_or_else(
         || "—".into(),

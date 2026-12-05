@@ -3469,7 +3469,7 @@ impl Dock {
             || self
                 .quick
                 .as_ref()
-                .is_some_and(|panel| panel.contains(cursor));
+                .is_some_and(|panel| panel.contains(cursor) || panel.dragging_volume());
         let in_popup = in_popup
             || self
                 .status_popup
@@ -6067,7 +6067,7 @@ pub fn run(options: &Options) -> Result<String> {
                     panel.drag(point)?
                 }
                 WM_MOUSEWHEEL => {
-                    panel.scroll(((message.wParam.0 >> 16) as i16 / 120) as i32)?;
+                    panel.wheel(message.pt, (message.wParam.0 >> 16) as i16)?;
                     None
                 }
                 WM_CHAR => panel.input_char(message.wParam.0 as u16)?,
