@@ -86,18 +86,10 @@ pub fn wallpaper(exe: &str, command: &str) -> Result<()> {
     let Some(folder) = Path::new(exe).parent().and_then(Path::to_str) else {
         return Err(Error::from_thread());
     };
-    if command == "open" {
-        let target = Path::new(folder).join("bin").join("wallpaperui.exe");
-        shell::launch(&target.to_string_lossy(), "", folder, "", SW_SHOWNORMAL.0)
-    } else {
-        shell::launch(
-            exe,
-            &format!("-control {command}"),
-            folder,
-            "",
-            SW_SHOWNORMAL.0,
-        )
-    }
+    // An existing player opens its browser when launched again. The UI helper
+    // expects the player to supply its startup context.
+    let args = if command == "open" { String::new() } else { format!("-control {command}") };
+    shell::launch(exe, &args, folder, "", SW_SHOWNORMAL.0)
 }
 
 pub fn windows_shortcut(key: u16) -> bool {

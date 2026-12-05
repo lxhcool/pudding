@@ -461,6 +461,11 @@ impl DockApps {
             let app = &tile.app;
             if app.id.starts_with(PIN_PREFIX) {
                 apps.tray_pins.insert(app.id.to_lowercase());
+                if !app.launch_item.starts_with(PIN_PREFIX)
+                    && let Some(key) = app.image_path.as_deref().and_then(executable_key)
+                {
+                    apps.executables.insert(key);
+                }
                 continue;
             }
             match app.id.as_str() {
@@ -1130,8 +1135,9 @@ fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Option<Vec<Tr
     }
     entries.retain(|entry| {
         let pin = &entry.pin;
-        let executable_visible = pin.image_path.as_deref().and_then(executable_key)
-            .is_some_and(|key| visible.executables.contains(&key));
+        let executable_visible = !pin.launch_item.starts_with(PIN_PREFIX)
+            && pin.image_path.as_deref().and_then(executable_key).is_some_and(|key|
+                visible.executables.iter().any(|path| shell::resident::same_install(path, &key)));
         !executable_visible
             && !visible.tray_pins.contains(&pin.id)
             && !visible.tray_pins.contains(&format!("{PIN_PREFIX}{}", entry.raw_name.to_lowercase()))

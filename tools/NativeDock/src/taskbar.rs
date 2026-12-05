@@ -13,7 +13,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_FAILED,
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_FAILED,
             WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx},
@@ -27,7 +27,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Error, PCWSTR, Result, w},
+    core::{Error, PCWSTR, Result, w},
 };
 
 const RESTORE: PCWSTR = w!("Local\\PuddingRust.Taskbar.Restore");
@@ -604,21 +604,18 @@ fn taskbars() -> Vec<(HWND, u32)> {
     if explorer == 0 {
         return Vec::new();
     }
-    let mut bars = (explorer, Vec::new());
-    unsafe extern "system" fn visit(window: HWND, arg: LPARAM) -> BOOL {
-        let (explorer, windows) = unsafe { &mut *(arg.0 as *mut (u32, Vec<(HWND, u32)>)) };
-        if shell::window_owner(window) == *explorer && is_taskbar(window) {
-            windows.push((window, *explorer));
+    // EnumWindows can omit Explorer's taskbar while a shell flyout is active.
+    let mut bars = Vec::new();
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut previous = None;
+        while let Ok(window) = unsafe { FindWindowExW(None, previous, class, None) } {
+            if shell::window_owner(window) == explorer {
+                bars.push((window, explorer));
+            }
+            previous = Some(window);
         }
-        true.into()
     }
-    let _ = unsafe {
-        EnumWindows(
-            Some(visit),
-            LPARAM((&mut bars as *mut (u32, Vec<(HWND, u32)>)) as isize),
-        )
-    };
-    bars.1
+    bars
 }
 
 fn is_taskbar(window: HWND) -> bool {

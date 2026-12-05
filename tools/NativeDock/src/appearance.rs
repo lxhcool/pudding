@@ -219,6 +219,24 @@ impl App {
     }
 }
 
+fn unique_pins(pins: impl IntoIterator<Item = App>) -> Vec<App> {
+    let mut result: Vec<App> = Vec::new();
+    for app in pins {
+        if app.id.trim().is_empty() || app.name.trim().is_empty() || app.launch_item.trim().is_empty() {
+            continue;
+        }
+        if let Some(index) = result.iter().position(|other| crate::shell::resident::same_pin(other, &app)) {
+            // A normal pin keeps its launcher and original position in the fixed section.
+            if crate::shell::resident::is_resident(&app) || !crate::shell::resident::is_resident(&result[index]) {
+                continue;
+            }
+            result.remove(index);
+        }
+        result.push(app);
+    }
+    result
+}
+
 pub struct Settings {
     root: PathBuf,
     style: PathBuf,
@@ -292,17 +310,7 @@ impl Settings {
             self.preferences = preferences;
         }
         if let Some(pins) = read::<Vec<Option<App>>>(&self.root.join("pins.json")) {
-            let mut unique = std::collections::HashSet::new();
-            let pins: Vec<_> = pins
-                .into_iter()
-                .flatten()
-                .filter(|app| {
-                    !app.id.trim().is_empty()
-                        && !app.name.trim().is_empty()
-                        && !app.launch_item.trim().is_empty()
-                        && unique.insert(app.id.to_lowercase())
-                })
-                .collect();
+            let pins = unique_pins(pins.into_iter().flatten());
             changed |= self.pins != pins;
             self.pins = pins;
         }
@@ -310,6 +318,7 @@ impl Settings {
     }
 
     pub fn save_pins(&mut self, next: Vec<App>) -> std::io::Result<()> {
+        let next = unique_pins(next);
         self.save_json("pins.json", &next)?;
         self.pins = next;
         Ok(())
@@ -397,7 +406,26 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preferences, Season, parse};
+    use super::{App, Preferences, Season, parse, unique_pins};
+
+    #[test]
+    fn resident_alias_keeps_the_regular_pin_in_its_original_slot() {
+        let path = r"C:\Apps\Example\client.exe";
+        let mut normal = App::new("Example.Desktop", "Example", "shell:AppsFolder\\Example.Desktop");
+        normal.image_path = Some(path.into());
+        let mut resident = App::new(path, "Example", path);
+        resident.background = true;
+        let other = App::new("unrelated", "Example", "another.exe");
+        assert_eq!(unique_pins([resident.clone(), other.clone(), normal.clone()]), [other.clone(), normal.clone()]);
+        assert_eq!(unique_pins([other.clone(), normal.clone(), resident]), [other, normal]);
+
+        let tray = |id: &str| {
+            let mut app = App::new(id, "Example", id);
+            app.image_path = Some(path.into());
+            app
+        };
+        assert_eq!(unique_pins([tray("pudding:tray:one"), tray("pudding:tray:two")]).len(), 2);
+    }
 
     #[test]
     fn lighting_is_opt_in_even_with_the_legacy_quick_module_enabled() {

@@ -136,11 +136,7 @@ pub fn pin_tray(settings: &mut Settings, mut app: App, index: usize) -> io::Resu
     settings.refresh();
     let mut pins = settings.pins.clone();
     let mut destination = index;
-    if let Some(old) = pins.iter().position(|pin| {
-        pin.id.eq_ignore_ascii_case(&app.id) || (!pin.id.starts_with(crate::tray_overflow::PIN_PREFIX)
-            && pin.image_path.as_deref().zip(app.image_path.as_deref())
-                .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)))
-    }) {
+    if let Some(old) = pins.iter().position(|pin| crate::shell::resident::same_pin(pin, &app)) {
         let old_slot = pins[..old].iter().filter(|p| !p.background).count();
         app = pins.remove(old);
         if !app.background && old_slot < destination {

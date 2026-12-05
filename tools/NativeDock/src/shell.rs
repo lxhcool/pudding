@@ -1,4 +1,5 @@
 mod process_launch;
+pub(crate) mod resident;
 
 use crate::{appearance::App, desktop};
 use std::{
@@ -563,15 +564,16 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         })
         .collect();
     let processes = background_processes(pins, wallpaper_enabled);
-    if let Some(wallpaper) = processes.wallpaper.as_ref().filter(|image| {
-        !pins
-            .iter()
-            .any(|p| same(p.image_path.as_deref(), Some(image)))
-    }) {
+    let mut wallpaper_pin = None;
+    if let Some(wallpaper) = &processes.wallpaper {
         let mut app = App::new(wallpaper, "Wallpaper Engine", wallpaper);
         app.image_path = Some(wallpaper.clone());
         app.background = true;
-        background.push(Tile::new(app));
+        if let Some(pin) = pins.iter().find(|pin| resident::same_pin(pin, &app)) {
+            wallpaper_pin = Some(pin.id.as_str());
+        } else {
+            background.push(Tile::new(app));
+        }
     }
     let mut names: HashMap<String, String> = HashMap::new();
     for win in windows {
@@ -619,6 +621,24 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
                 continue;
             }
         }
+        if let Some(image) = win.application_image() {
+            // A resident process and its visible UI can be separate executables.
+            // Prefer an exact window or pin match above and require a unique owner here.
+            let mut owners = background.iter_mut().chain(tiles.iter_mut()).filter(|tile| {
+                let Some(path) = resident::image(&tile.app) else { return false };
+                let running = resident::is_resident(&tile.app)
+                    || !tile.windows.is_empty()
+                    || processes.paths.contains(&path.to_lowercase());
+                running && resident::same_install(path, image) && tile.windows.iter().all(|existing| {
+                    existing.app_id.as_ref().zip(win.app_id.as_ref())
+                        .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+                })
+            });
+            if let Some(tile) = owners.next() && owners.next().is_none() {
+                tile.windows.push(win);
+                continue;
+            }
+        }
         let id = win
             .app_id
             .clone()
@@ -662,11 +682,8 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             } else {
                 Indicator::Open
             }
-        } else if tile.app.id == SETTINGS_ID
-            || tile.app.image_path.as_ref().is_some_and(|path| {
-                processes.paths.contains(&path.to_lowercase())
-                    || processes.wallpaper.as_deref() == Some(path)
-            })
+        } else if tile.app.id == SETTINGS_ID || Some(tile.app.id.as_str()) == wallpaper_pin
+            || resident::image(&tile.app).is_some_and(|path| processes.paths.contains(&path.to_lowercase()))
         {
             Indicator::Background
         } else {
@@ -916,7 +933,7 @@ struct Background {
 fn background_processes(pins: &[App], wallpaper_enabled: bool) -> Background {
     let names: HashSet<_> = pins
         .iter()
-        .filter_map(|app| app.image_path.as_deref().and_then(file_name))
+        .filter_map(|app| resident::image(app).and_then(file_name))
         .map(str::to_ascii_lowercase)
         .collect();
     let mut result = Background::default();
@@ -1317,6 +1334,12 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
                 windows::Win32::Foundation::E_FAIL, "托盘应用当前不可用",
             )),
         }
+    }
+    if reopen_background && let Some(player) = app.image_path.as_deref().filter(|path|
+        file_name(path).is_some_and(|n| n.eq_ignore_ascii_case("wallpaper64.exe") || n.eq_ignore_ascii_case("wallpaper32.exe")))
+    {
+        crate::shell_actions::wallpaper(player, "open")?;
+        return Ok(AppLaunch::default());
     }
     if let Some(labels) = chat_tray_labels(app)
         && (reopen_background || app_is_running(app))

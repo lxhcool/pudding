@@ -1068,7 +1068,7 @@ impl Dock {
             screen,
             light,
             surface_light: light,
-            backdrop_samples: [[115, 122, 125]; BACKDROP_SAMPLE_STOPS.len()],
+            backdrop_samples: [if light { [220; 3] } else { [40; 3] }; BACKDROP_SAMPLE_STOPS.len()],
             next_backdrop_sample: Instant::now(),
             auto_hide_offset: 0.,
             auto_hide_revealed: true,
@@ -1159,7 +1159,6 @@ impl Dock {
             unsafe { DragAcceptFiles(dock.surface.0, true) };
         }
         if dock.native && dock.enabled {
-            dock.appbar = Some(app_runtime::AppBar::new(dock.surface.0));
             dock.start_entrance();
             if dock.settings.preferences.hide_windows_taskbar {
                 let _ = dock.taskbar(true);
@@ -1180,6 +1179,13 @@ impl Dock {
             return Ok(());
         }
         let origin = self.animated_origin();
+        let place = |window: &Window, point, width, height| {
+            if self.native && self.taskbar_guard.is_none() && unsafe { IsWindowVisible(window.0).as_bool() } {
+                window.move_to(point, width, height)
+            } else {
+                window.place(point, width, height, HWND_TOPMOST)
+            }
+        };
         if let Some(glass) = &self.glass {
             let width = (self.layout.width * self.scale).round() as i32;
             let height = (self.layout.height * self.scale).round() as i32;
@@ -1193,13 +1199,13 @@ impl Dock {
                 x: origin.x + (self.position.left * self.scale).round() as i32,
                 y: origin.y + (self.position.top * self.scale).round() as i32,
             };
-            self.backdrop.place(where_at, width, height, HWND_TOPMOST)?;
+            place(&self.backdrop, where_at, width, height)?;
         }
-        self.surface.place(
+        place(
+            &self.surface,
             origin,
             self.position.size.0,
             self.position.size.1,
-            HWND_TOPMOST,
         )
     }
 
@@ -1237,45 +1243,31 @@ impl Dock {
             self.dismiss_all_popups();
         }
         self.screen = screen;
-        if self.settings.preferences.auto_hide_dock
-            || self.settings.preferences.smart_hide_dock
-            || self.settings.preferences.follow_cursor_monitor
+        if self.native && self.enabled && self.taskbar_guard.is_some()
+            && !self.settings.preferences.auto_hide_dock
+            && !self.settings.preferences.smart_hide_dock
+            && !self.settings.preferences.follow_cursor_monitor
         {
-            self.appbar = None;
-            if self.taskbar_guard.is_some() {
-                work.bottom = screen.bottom;
+            let appbar = self.appbar.get_or_insert_with(|| app_runtime::AppBar::new(self.surface.0));
+            let mut appearance = self.settings.appearance.clone();
+            if let Some(controls) = self.reservation_controls {
+                appearance.controls = controls;
             }
-            self.work = work;
-        } else {
-            if self.native && self.enabled && self.appbar.is_none() {
-                self.appbar = Some(app_runtime::AppBar::new(self.surface.0));
+            let px = |dip: f64| (dip * self.scale).round() as i32;
+            let reserved = px(appearance.controls.bottom_gap) + px(BACKDROP_BOTTOM)
+                - px(BACKDROP_BOTTOM - appearance.height()) + MAXIMIZED_WINDOW_GAP_PX;
+            if let Some(bounds) = appbar.reserve(screen, reserved) {
+                work.left = bounds.left;
+                work.right = bounds.right;
             }
-            if let Some(appbar) = &mut self.appbar {
-                let mut appearance = self.settings.appearance.clone();
-                if let Some(controls) = self.reservation_controls {
-                    appearance.controls = controls;
-                }
-                // Match the rounded host origin and backdrop top used when placing the Dock.
-                let px = |dip: f64| (dip * self.scale).round() as i32;
-                let reserved = px(appearance.controls.bottom_gap) + px(BACKDROP_BOTTOM)
-                    - px(BACKDROP_BOTTOM - appearance.height()) + MAXIMIZED_WINDOW_GAP_PX;
-                if let Some(bounds) = appbar.reserve(screen, reserved, self.taskbar_guard.is_some()) {
-                    // The AppBar rectangle is the bottom reservation, not the popup viewport.
-                    work.left = bounds.left;
-                    work.right = bounds.right;
-                    work.bottom = bounds.bottom;
-                }
-                if self.taskbar_guard.is_some() {
-                    work.bottom = screen.bottom;
-                }
-                self.work = work;
-            } else {
-                if self.taskbar_guard.is_some() {
-                    work.bottom = screen.bottom;
-                }
-                self.work = work;
-            }
+        } else if self.appbar.take().is_some() {
+            // Removing our AppBar changes rcWork. Use the shell's new edge immediately.
+            work = monitor_info_at(POINT { x: screen.left, y: screen.top }).0;
         }
+        if self.taskbar_guard.is_some() {
+            work.bottom = screen.bottom;
+        }
+        self.work = work;
         let system = strip_width(
             self.settings.preferences.show_notification_bell,
             self.has_music,
@@ -1329,7 +1321,12 @@ impl Dock {
     }
 
     fn sample_backdrop(&mut self) -> bool {
-        let dock_top = self.position.origin.y + (self.position.top * self.scale).round() as i32;
+        if self.entrance.is_some() || self.auto_hide_offset >= 2. * self.scale
+            || !unsafe { IsWindowVisible(self.surface.0).as_bool() }
+        {
+            return false;
+        }
+        let bottom = self.animated_origin().y + (BACKDROP_BOTTOM * self.scale).round() as i32;
         let dock_left =
             self.position.origin.x + (self.position.left * self.scale).round() as i32;
         let dock_w = (self.layout.width * self.scale).round().max(1.) as i32;
@@ -1342,9 +1339,13 @@ impl Dock {
                         .clamp(self.screen.left, (self.screen.right - 1).max(self.screen.left));
                     let mut sum = [0u16; 3];
                     let mut count = 0;
-                    for offset in [8., 14.] {
-                        let y = (dock_top - (offset * self.scale).round() as i32)
-                            .clamp(self.screen.top, (self.screen.bottom - 1).max(self.screen.top));
+                    // Read the composited glass inside the lower padding, below the indicator
+                    // row and above the rim. Pixels above the Dock can belong to a different app.
+                    for offset in [2.75, 3.5] {
+                        let y = bottom - (offset * self.scale).round() as i32;
+                        if self.native && self.editable && WindowFromPoint(POINT { x, y }) != self.surface.0 {
+                            continue;
+                        }
                         let pixel = GetPixel(dc, x, y).0;
                         if pixel != 0xFFFF_FFFF {
                             let [r, g, b, _] = pixel.to_le_bytes();
@@ -1361,15 +1362,9 @@ impl Dock {
                 let _ = ReleaseDC(None, dc);
             }
         }
-        let tint = if self.glass.is_some() {
-            self.settings.appearance.tint(self.light)
-        } else {
-            self.settings.appearance.fallback(self.light)
-        };
-        let bg_luma = samples.iter().copied().map(luma).sum::<f32>() / samples.len() as f32;
-        let [r, g, b, a] = tint;
-        let alpha = f32::from(a) / 255.;
-        let surface_luma = bg_luma * (1. - alpha) + luma([r, g, b]) * alpha;
+        let strip_left = self.strip_left() - self.position.left;
+        let strip_center = (strip_left / self.layout.width + 1.) * 0.5;
+        let surface_luma = dock_luma_at(&samples, strip_center);
         let next = surface_luma >= if self.surface_light { 126. } else { 142. };
         let changed = self.surface_light != next || self.backdrop_samples != samples;
         self.surface_light = next;
@@ -1657,6 +1652,7 @@ impl Dock {
         let remaining = (1. - now.duration_since(start).as_secs_f64() / 0.28).clamp(0., 1.);
         if remaining == 0. {
             self.entrance = None;
+            self.next_backdrop_sample = now;
         }
         let offset = ((self.layout.height + 2.) * self.scale * remaining.powi(3)).round() as i32;
         if offset == self.entrance_offset {
@@ -1994,7 +1990,10 @@ impl Dock {
         if unsafe { GetCursorPos(&mut cursor) }.is_err() {
             return false;
         }
-        let (slot, pointer) = self.pointer(cursor);
+        // A native taskbar flyout can cover a Dock slot. Only react to the actual hit surface.
+        let receives_hover = !self.native || self.taskbar_guard.is_some()
+            || unsafe { WindowFromPoint(cursor) } == self.surface.0;
+        let (slot, pointer) = if receives_hover { self.pointer(cursor) } else { (None, f64::INFINITY) };
         if self.preview_suppressed_slot != slot {
             self.preview_suppressed_slot = None;
         }
@@ -2002,7 +2001,7 @@ impl Dock {
         if changed {
             self.hovered = slot.map(|index| (index, now));
         }
-        let control = self.control_at(cursor);
+        let control = if receives_hover { self.control_at(cursor) } else { None };
         changed |= self.control_hover != control;
         self.control_hover = control;
         let over_preview = if let Some(panel) = &mut self.notice_preview {
@@ -2097,9 +2096,11 @@ impl Dock {
         }
     }
 
-    fn player_tile(&self, index: usize, media: &Media) -> bool {
+    fn can_preview_media(&self, index: usize, media: &Media) -> bool {
         media.player.as_ref().is_some_and(|player| {
-            self.tiles.get(index - 1).is_some_and(|tile| player.matches_tile(tile))
+            self.tiles.get(index - 1).is_some_and(|tile| {
+                tile.windows.len() < 2 && player.matches_tile(tile)
+            })
         })
     }
 
@@ -2114,7 +2115,7 @@ impl Dock {
                 self.settings_preview_window().is_some()
             } else {
                 !tile.windows.is_empty()
-                    || self.player_tile(index, media)
+                    || self.can_preview_media(index, media)
                     || self.tile_attention(tile).is_some()
             }
         })
@@ -2176,7 +2177,7 @@ impl Dock {
                 return;
             }
         }
-        if self.player_tile(index, media) {
+        if self.can_preview_media(index, media) {
             self.park_media_preview();
             let cached = self.cached_media_preview.take();
             let mut anchor = self.preview_anchor(index);
@@ -2237,7 +2238,7 @@ impl Dock {
         };
         if pid == media.pid
             && let Some(index) = self.preview_slot
-            && self.player_tile(index, media)
+            && self.can_preview_media(index, media)
         {
             let caption = String::from_utf16_lossy(&media.title);
             let content = self.media_preview_content(index, &caption, media);
@@ -2481,7 +2482,7 @@ impl Dock {
         {
             return;
         }
-        crate::start_placement::open_with_visible_taskbar(self.backdrop.0);
+        crate::start_placement::toggle_native();
     }
 
     fn open_main(&mut self, feature: Feature) -> Result<()> {
@@ -2686,7 +2687,6 @@ impl Dock {
                 let _ = ShowWindow(self.backdrop.0, SW_HIDE);
             }
         } else if self.native {
-            self.appbar = Some(app_runtime::AppBar::new(self.surface.0));
             self.start_entrance();
         }
         let saved = self
@@ -4084,10 +4084,6 @@ impl Dock {
         let right = left + self.layout.width;
         let radius = self.settings.appearance.corner_radius;
         let indicator_y = p(top + self.layout.indicator_center());
-        let dark_indicators = self.surface_light
-            || (self.light
-                && self.backdrop_samples.iter().copied().map(luma).sum::<f32>()
-                    >= 72. * self.backdrop_samples.len() as f32);
         let wave_visible = self.wave_visible();
         let (wave_x, wave_w) = self.wave_span();
         let canvas = &mut self.visuals.drawing;
@@ -4164,6 +4160,9 @@ impl Dock {
         };
         for (index, slot) in self.slots.iter().enumerate() {
             let (x, y, size) = face(index, slot);
+            let dark_indicators = dock_luma_at(
+                &self.backdrop_samples, (x + size * 0.5 - left) / self.layout.width,
+            ) >= 134.;
             if index == 0 {
                 if self.native_popup_visible
                     || self.native_popup_pending.is_some()
@@ -4654,33 +4653,37 @@ impl Dock {
             } else {
                 color(244, 245, 248, 255)
             };
-            let music_artist_ink = if ink_light {
-                color(76, 84, 100, 235)
-            } else {
-                color(202, 206, 216, 235)
-            };
+            let artist = artist.trim();
+            let title_bottom = if artist.is_empty() { 13.5 } else { 0.5 };
             canvas.formatted_text(
                 &utf16(title),
                 [
                     p(labels),
                     p(center_y - 13.5),
                     p(labels + 96.),
-                    p(center_y + 0.5),
+                    p(center_y + title_bottom),
                 ],
                 music_title_ink,
                 &visuals.title_font,
             );
-            canvas.formatted_text(
-                &utf16(artist),
-                [
-                    p(labels),
-                    p(center_y + 0.5),
-                    p(labels + 96.),
-                    p(center_y + 13.5),
-                ],
-                music_artist_ink,
-                &visuals.artist_font,
-            );
+            if !artist.is_empty() {
+                let music_artist_ink = if ink_light {
+                    color(76, 84, 100, 235)
+                } else {
+                    color(202, 206, 216, 235)
+                };
+                canvas.formatted_text(
+                    &utf16(artist),
+                    [
+                        p(labels),
+                        p(center_y + 0.5),
+                        p(labels + 96.),
+                        p(center_y + 13.5),
+                    ],
+                    music_artist_ink,
+                    &visuals.artist_font,
+                );
+            }
             glyph(&visuals.previous, labels + 112., 12., 0.);
             glyph(
                 if self.music_playing(media) {
@@ -4925,6 +4928,17 @@ fn draw_icon_plate(
 
 fn luma([r, g, b]: [u8; 3]) -> f32 {
     0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
+}
+
+fn dock_luma_at(samples: &[[u8; 3]; BACKDROP_SAMPLE_STOPS.len()], fraction: f64) -> f32 {
+    let x = fraction as f32;
+    let right = BACKDROP_SAMPLE_STOPS.partition_point(|&stop| stop < x);
+    if right == 0 || right == samples.len() {
+        return luma(samples[right.min(samples.len() - 1)]);
+    }
+    let left = right - 1;
+    let blend = (x - BACKDROP_SAMPLE_STOPS[left]) / (BACKDROP_SAMPLE_STOPS[right] - BACKDROP_SAMPLE_STOPS[left]);
+    luma(samples[left]) * (1. - blend) + luma(samples[right]) * blend
 }
 
 fn rim_highlight(rgb: [u8; 3], light: bool) -> [u8; 4] {

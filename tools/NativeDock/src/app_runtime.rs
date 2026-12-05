@@ -160,7 +160,7 @@ pub struct AppBar {
     hwnd: HWND,
     pub message: u32,
     registered: bool,
-    last: Option<(windows::Win32::Foundation::RECT, i32, bool)>,
+    last: Option<(windows::Win32::Foundation::RECT, i32)>,
     position: Option<windows::Win32::Foundation::RECT>,
 }
 
@@ -188,7 +188,6 @@ impl AppBar {
         &mut self,
         screen: windows::Win32::Foundation::RECT,
         height: i32,
-        taskbar_hidden: bool,
     ) -> Option<windows::Win32::Foundation::RECT> {
         if !self.registered {
             self.registered =
@@ -197,7 +196,7 @@ impl AppBar {
         if !self.registered {
             return None;
         }
-        let request = (screen, height, taskbar_hidden);
+        let request = (screen, height);
         if self.last == Some(request) {
             return self.position;
         }
@@ -208,7 +207,7 @@ impl AppBar {
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut state);
         }
-        state.rc.top = reservation_top(screen.bottom, state.rc.bottom, height, taskbar_hidden);
+        state.rc.top = reservation_top(screen.bottom, state.rc.bottom, height);
         self.last = Some(request);
         if self.position != Some(state.rc) {
             unsafe {
@@ -229,14 +228,10 @@ impl AppBar {
     }
 }
 
-fn reservation_top(screen_bottom: i32, available_bottom: i32, height: i32, taskbar_hidden: bool) -> i32 {
+fn reservation_top(screen_bottom: i32, available_bottom: i32, height: i32) -> i32 {
     // Explorer can keep its work-area reservation after the taskbar window is hidden.
     // Count it toward the Dock when the Dock is anchored to the screen edge.
-    if taskbar_hidden {
-        (screen_bottom - height).min(available_bottom)
-    } else {
-        available_bottom - height
-    }
+    (screen_bottom - height).min(available_bottom)
 }
 
 #[cfg(test)]
@@ -245,10 +240,9 @@ mod appbar_tests {
 
     #[test]
     fn hidden_taskbar_counts_toward_the_dock_reservation() {
-        assert_eq!(reservation_top(2160, 2088, 110, true), 2050);
-        assert_eq!(reservation_top(2160, 2160, 110, true), 2050);
-        assert_eq!(reservation_top(2160, 2000, 110, true), 2000);
-        assert_eq!(reservation_top(2160, 2088, 110, false), 1978);
+        assert_eq!(reservation_top(2160, 2088, 110), 2050);
+        assert_eq!(reservation_top(2160, 2160, 110), 2050);
+        assert_eq!(reservation_top(2160, 2000, 110), 2000);
     }
 }
 

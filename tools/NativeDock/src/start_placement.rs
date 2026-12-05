@@ -1,10 +1,6 @@
 use crate::{desktop::WindowMask, shell, shell_actions};
 use std::{
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
     thread,
     time::{Duration, Instant},
 };
@@ -258,7 +254,7 @@ pub(super) fn target(dock: HWND, p: RECT) -> Option<(i32, i32)> {
     Some((left, top))
 }
 
-fn toggle_native() {
+pub fn toggle_native() {
     if !shell_actions::toggle_start() {
         let _ = shell::start_menu();
     }
@@ -302,41 +298,4 @@ pub fn open(dock: Option<HWND>) -> Option<Placement> {
             None
         }
     }
-}
-
-unsafe impl Send for Placement {}
-
-static ACTIVE_PLACEMENT: Mutex<Option<(u64, Placement)>> = Mutex::new(None);
-static PLACEMENT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub fn open_with_visible_taskbar(dock: HWND) {
-    if shell::start_foreground() {
-        toggle_native();
-        return;
-    }
-    let handle = dock.0 as usize;
-    let seq = PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed);
-    thread::spawn(move || {
-        if let Ok(mut active) = ACTIVE_PLACEMENT.lock() {
-            *active = None;
-        }
-        let Some(placement) = open(Some(HWND(handle as *mut _))) else {
-            return;
-        };
-        if let Ok(mut active) = ACTIVE_PLACEMENT.lock() {
-            *active = Some((seq, placement));
-        }
-        while shell::start_foreground() {
-            if PLACEMENT_SEQ.load(Ordering::Relaxed) != seq {
-                return;
-            }
-            thread::sleep(Duration::from_millis(80));
-        }
-        thread::sleep(Duration::from_millis(180));
-        if let Ok(mut active) = ACTIVE_PLACEMENT.lock()
-            && active.as_ref().is_some_and(|(id, _)| *id == seq)
-        {
-            *active = None;
-        }
-    });
 }
