@@ -122,7 +122,7 @@ impl Popup {
         dpi: f32,
         light: bool,
     ) -> Result<Self> {
-        let width = 328.;
+        let width = 336.;
         let scale = dpi * ((bounds[2] - bounds[0]) / width).min(1.0);
         let (w, h) = pixels(width, height - 38., scale);
         let origin = POINT {

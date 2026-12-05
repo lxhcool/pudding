@@ -205,6 +205,8 @@ pub struct App {
     pub image_path: Option<String>,
     #[serde(default)]
     pub background: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_tray: bool,
 }
 
 impl App {
@@ -215,6 +217,7 @@ impl App {
             launch_item: launch_item.into(),
             image_path: None,
             background: false,
+            in_tray: false,
         }
     }
 }
@@ -242,6 +245,7 @@ pub struct Settings {
     style: PathBuf,
     defaults: Appearance,
     saved: Option<Controls>,
+    pub pending_controls: Option<Controls>,
     pub appearance: Appearance,
     pub preferences: Preferences,
     pub pins: Vec<App>,
@@ -260,6 +264,7 @@ impl Settings {
             appearance: defaults,
             defaults: Appearance::default(),
             saved: None,
+            pending_controls: None,
             preferences: Preferences::default(),
             pins: vec![
                 App::new(
@@ -300,7 +305,7 @@ impl Settings {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.saved = None,
             Err(_) => {}
         }
-        if let Some(controls) = self.saved {
+        if let Some(controls) = self.pending_controls.or(self.saved) {
             appearance.controls = controls;
         }
         let mut changed = appearance != self.appearance;
@@ -374,6 +379,7 @@ impl Settings {
         self.save_json("dock-settings.json", &serde_json::json!({
             "iconSize": next.icon_size, "hoverScale": next.hover_scale, "bottomGap": next.bottom_gap
         }))?;
+        self.pending_controls = None;
         self.refresh();
         Ok(())
     }
@@ -407,6 +413,28 @@ fn parse<T: DeserializeOwned>(text: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::{App, Preferences, Season, parse, unique_pins};
+
+    #[test]
+    fn refreshing_during_a_resize_preserves_the_preview_until_commit() {
+        let dir = std::env::temp_dir().join(format!("pudding-resize-{:032x}", unsafe {
+            super::CoCreateGuid().unwrap().to_u128()
+        }));
+        let mut settings = super::Settings::new(dir.clone(), dir.join("style.json"));
+        let mut controls = settings.appearance.controls;
+        controls.icon_size = 24.;
+        settings.set_controls(controls).unwrap();
+        controls.icon_size = 44.;
+        settings.pending_controls = Some(controls);
+        settings.appearance.controls = controls;
+        assert!(!settings.refresh());
+        assert_eq!(settings.appearance.controls, controls);
+        assert_eq!(settings.saved.unwrap().icon_size, 24.);
+        settings.set_controls(controls).unwrap();
+        assert!(!settings.refresh());
+        assert_eq!(settings.appearance.controls, controls);
+        std::fs::remove_file(dir.join("dock-settings.json")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn resident_alias_keeps_the_regular_pin_in_its_original_slot() {

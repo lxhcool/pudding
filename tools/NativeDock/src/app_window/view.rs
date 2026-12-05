@@ -1316,7 +1316,11 @@ impl Paint<'_> {
             );
         }
         self.icon(app, [l + 9., t + 7., l + 31., t + 29.]);
-        self.text(&app.name, [l + 42., t + 1., r - 9., b - 1.], 0, self.c.text);
+        let label_end = if app.in_tray {
+            self.text("托盘", [r - 41., t + 1., r - 6., b - 1.], 1, self.c.quiet);
+            r - 45.
+        } else { r - 9. };
+        self.text(&app.name, [l + 42., t + 1., label_end, b - 1.], 0, self.c.text);
         self.focus(hit, bounds);
         self.hit(hit, bounds, true);
     }

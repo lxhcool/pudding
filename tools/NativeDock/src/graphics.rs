@@ -655,29 +655,6 @@ impl Drawing {
         unsafe { self.target.FillGeometry(shape, brush, None) };
     }
 
-    pub fn fill_scaled_geometry(
-        &self,
-        shape: &ID2D1PathGeometry,
-        brush: &ID2D1LinearGradientBrush,
-        offset: [f32; 2],
-        scale: f32,
-    ) {
-        use windows_numerics::Matrix3x2;
-        unsafe {
-            let mut previous = Matrix3x2::default();
-            self.target.GetTransform(&mut previous);
-            self.target.SetTransform(&Matrix3x2 {
-                M11: scale,
-                M22: scale,
-                M31: offset[0],
-                M32: offset[1],
-                ..Default::default()
-            });
-            self.target.FillGeometry(shape, brush, None);
-            self.target.SetTransform(&previous);
-        }
-    }
-
     pub fn stroke_geometry(
         &self,
         shape: &ID2D1PathGeometry,

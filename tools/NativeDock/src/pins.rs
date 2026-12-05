@@ -94,6 +94,7 @@ pub fn pin_files(
                     .position(|pin| pin.id.eq_ignore_ascii_case(&app.id))
                 {
                     app = section.remove(old);
+                    app.in_tray = false;
                     destination = destination.saturating_sub(usize::from(old < destination));
                 } else if is_shortcut(source) {
                     let copy = settings.copy_shortcut(source)?;
@@ -142,11 +143,27 @@ pub fn pin_tray(settings: &mut Settings, mut app: App, index: usize) -> io::Resu
         if !app.background && old_slot < destination {
             destination -= 1;
         }
-        app.background = false;
     }
+    app.background = false;
+    app.in_tray = false;
     let insert_at = pins.iter().enumerate().filter(|(_, p)| !p.background)
         .nth(destination).map_or(pins.len(), |(i, _)| i);
     pins.insert(insert_at, app);
+    settings.save_pins(pins)
+}
+
+pub fn set_in_tray(settings: &mut Settings, app: &App, in_tray: bool) -> io::Result<()> {
+    settings.refresh();
+    let mut pins = settings.pins.clone();
+    if let Some(pin) = pins.iter_mut().find(|pin| crate::shell::resident::same_pin(pin, app)) {
+        pin.in_tray = in_tray;
+    } else if in_tray && !app.launch_item.is_empty() {
+        let mut pin = app.clone();
+        pin.in_tray = true;
+        pins.push(pin);
+    } else {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "找不到应用入口"));
+    }
     settings.save_pins(pins)
 }
 
@@ -187,6 +204,7 @@ fn from_file(path: &Path, tiles: &[Tile]) -> Option<App> {
             launch_item: source.into(),
             image_path: Some(target.into()),
             background: false,
+            in_tray: false,
         })
     } else {
         let id = format!("shortcut:{source}");
@@ -232,6 +250,32 @@ mod tests {
     use super::*;
     use std::fs;
     use windows::Win32::System::Com::CoCreateGuid;
+
+    #[test]
+    fn stored_apps_keep_their_launcher_and_can_move_back_after_restart() -> io::Result<()> {
+        let id = unsafe { CoCreateGuid() }.map_err(io::Error::other)?.to_u128();
+        let root = std::env::temp_dir().join(format!("pudding-tray-pins-{id:x}"));
+        let load = || Settings::new(root.clone(), root.join("style.json"));
+        let mut settings = load();
+        let first = App::new("a", "示例", "first.exe");
+        let second = App::new("b", "示例", "second.exe");
+        settings.save_pins(vec![first.clone(), second.clone()])?;
+        set_in_tray(&mut settings, &first, true)?;
+        let mut restarted = load();
+        assert!(restarted.pins[0].in_tray);
+        assert_eq!(restarted.pins[0].launch_item, first.launch_item);
+        assert_eq!(restarted.pins[1], second);
+        set_in_tray(&mut restarted, &first, false)?;
+        assert_eq!(load().pins, [first.clone(), second.clone()]);
+
+        let running = App::new("c", "第三个", "third.exe");
+        set_in_tray(&mut restarted, &running, true)?;
+        set_in_tray(&mut restarted, &running, true)?;
+        pin_tray(&mut restarted, running.clone(), 1)?;
+        assert_eq!(load().pins, [first, running, second]);
+        fs::remove_file(root.join("pins.json"))?;
+        fs::remove_dir(root)
+    }
 
     #[test]
     fn reorders_pins_and_copies_dropped_shortcut_without_touching_source() -> io::Result<()> {

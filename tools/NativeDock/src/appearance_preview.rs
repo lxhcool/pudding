@@ -703,7 +703,6 @@ struct Dock {
     main_window: Option<AppWindow>,
     settings_message: Option<(&'static str, bool)>,
     settings_error: Option<String>,
-    pending_controls: Option<(Controls, Instant)>,
     settings_startup: bool,
     appbar: Option<app_runtime::AppBar>,
     reservation_controls: Option<Controls>,
@@ -961,6 +960,7 @@ struct Drag {
     origin: POINT,
     section: Section,
     active: bool,
+    over_tray: bool,
     target: Option<(usize, f64)>,
 }
 
@@ -985,7 +985,8 @@ impl Dock {
         let (work, screen, scale) = display_info();
         let light = light_theme(settings.preferences.theme);
         let enabled = !options.native_app || settings.preferences.dock_enabled;
-        let tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
+        let all_tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
+        let tiles: Vec<_> = all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned().collect();
         let has_music = media.player.is_some();
         let layout = Layout::new(
             &settings.appearance,
@@ -1051,7 +1052,7 @@ impl Dock {
             surface,
             visuals,
             settings,
-            all_tiles: tiles.clone(),
+            all_tiles,
             overflow_tiles: Vec::new(),
             tiles,
             window_scan: None,
@@ -1141,7 +1142,6 @@ impl Dock {
             main_window: None,
             settings_message: None,
             settings_error: None,
-            pending_controls: None,
             settings_startup: app_runtime::startup_enabled(),
             appbar: None,
             reservation_controls: None,
@@ -1170,17 +1170,19 @@ impl Dock {
         dock.layout.arrange(&dock.hover, &mut dock.slots);
         dock.resting_slots.extend_from_slice(&dock.slots);
         dock.sample_backdrop();
-        dock.place()?;
+        dock.place(false)?;
         Ok(dock)
     }
 
-    fn place(&self) -> Result<()> {
+    fn place(&self, keep_z_order: bool) -> Result<()> {
         if !self.enabled || self.window_mode == WindowMode::Fullscreen {
             return Ok(());
         }
         let origin = self.animated_origin();
         let place = |window: &Window, point, width, height| {
-            if self.native && self.taskbar_guard.is_none() && unsafe { IsWindowVisible(window.0).as_bool() } {
+            if (keep_z_order || (self.native && self.taskbar_guard.is_none()))
+                && unsafe { IsWindowVisible(window.0).as_bool() }
+            {
                 window.move_to(point, width, height)
             } else {
                 window.place(point, width, height, HWND_TOPMOST)
@@ -1317,7 +1319,8 @@ impl Dock {
             &mut self.resting_slots,
         );
         self.next_seasonal_frame = Instant::now();
-        self.place()
+        // Resizing the glass must not raise it in front of the icon surface or an open popup.
+        self.place(true)
     }
 
     fn sample_backdrop(&mut self) -> bool {
@@ -1583,7 +1586,7 @@ impl Dock {
         };
         if previous == WindowMode::Fullscreen {
             self.auto_hide_offset = target;
-            self.place()?;
+            self.place(false)?;
             return Ok(true);
         }
         if (self.auto_hide_offset - target).abs() < 0.5 {
@@ -1659,7 +1662,7 @@ impl Dock {
             return Ok(false);
         }
         self.entrance_offset = offset;
-        self.place()?;
+        self.place(false)?;
         Ok(true)
     }
 
@@ -1667,14 +1670,15 @@ impl Dock {
         let max_tiles =
             Layout::max_visible_slots(&self.settings.appearance, work_width, system_width)
                 .saturating_sub(1);
-        if self.all_tiles.len() <= max_tiles || self.all_tiles.len() <= 3 {
-            self.tiles = self.all_tiles.clone();
+        self.tiles.clear();
+        self.tiles.extend(self.all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned());
+        if self.tiles.len() <= max_tiles || self.tiles.len() <= 3 {
             self.overflow_tiles.clear();
             return;
         }
-        let first = self.all_tiles[0].clone();
-        let last = self.all_tiles[self.all_tiles.len() - 1].clone();
-        let middle = &self.all_tiles[1..self.all_tiles.len() - 1];
+        let first = self.tiles[0].clone();
+        let last = self.tiles[self.tiles.len() - 1].clone();
+        let middle = &self.tiles[1..self.tiles.len() - 1];
         let keep_mid = max_tiles.saturating_sub(3);
         let mut visible = Vec::with_capacity(keep_mid + 3);
         let mut hidden = Vec::new();
@@ -1824,14 +1828,10 @@ impl Dock {
 
     fn refresh(&mut self, media: &Media, scan: Option<WindowScan>) -> Result<bool> {
         let lighting_enabled = self.settings.preferences.lighting_enabled;
-        let mut settings_changed = self.settings.refresh();
+        let settings_changed = self.settings.refresh();
         if lighting_enabled != self.settings.preferences.lighting_enabled {
             self.lighting_preference_changed();
             self.sync_main();
-        }
-        if let Some((pending, _)) = self.pending_controls {
-            settings_changed |= self.settings.appearance.controls != pending;
-            self.settings.appearance.controls = pending;
         }
         let (mut tiles, status) = if let Some(scan) = scan {
             if scan.pins != self.settings.pins
@@ -1885,8 +1885,8 @@ impl Dock {
         });
         let structure_changed = !tiles
             .iter()
-            .map(|tile| &tile.app.id)
-            .eq(self.all_tiles.iter().map(|tile| &tile.app.id));
+            .map(|tile| (&tile.app.id, tile.app.in_tray))
+            .eq(self.all_tiles.iter().map(|tile| (&tile.app.id, tile.app.in_tray)));
         let tiles_changed = tiles != self.all_tiles;
         let preview_app = self.preview_slot.and_then(|index| {
             self.tiles.get(index - 1).map(|tile| (index, tile.app.id.clone()))
@@ -2587,14 +2587,7 @@ impl Dock {
                 self.settings_message = (!saved).then_some(("未能保存频谱取色设置。", true));
             }
             Action::Appearance(controls, commit) => {
-                self.pending_controls =
-                    Some((controls, Instant::now() + Duration::from_millis(350)));
-                self.settings.appearance.controls = controls;
-                self.settings_message = Some(("正在保存…", false));
-                self.reflow()?;
-                if commit {
-                    self.save_appearance()?;
-                }
+                return self.adjust_appearance(controls, commit);
             }
             Action::Pins(pins) => {
                 let saved = self.settings.save_pins(pins).is_ok();
@@ -2630,8 +2623,30 @@ impl Dock {
         }
     }
 
+    fn adjust_appearance(&mut self, controls: Controls, commit: bool) -> Result<bool> {
+        let changed = self.settings.appearance.controls != controls;
+        if changed {
+            if self.editable {
+                self.settings.pending_controls = Some(controls);
+                self.settings_message = Some(("正在保存…", false));
+            }
+            if self.quick.as_ref().is_some_and(Panel::adjusting_appearance) {
+                self.reservation_controls.get_or_insert(self.settings.appearance.controls);
+            }
+            self.settings.appearance.controls = controls;
+            self.reflow()?;
+            if let Some(window) = &mut self.main_window {
+                window.invalidate();
+            }
+        }
+        if commit {
+            self.save_appearance()?;
+        }
+        Ok(changed)
+    }
+
     fn save_appearance(&mut self) -> Result<()> {
-        if let Some((controls, _)) = self.pending_controls.take() {
+        if let Some(controls) = self.settings.pending_controls.take() {
             let result = self.settings.set_controls(controls);
             let saved = result.is_ok();
             self.settings_error = result.err().map(|error| error.to_string());
@@ -2832,6 +2847,17 @@ impl Dock {
                     self.tip("未能保存固定应用");
                 }
             }
+            Action::Stored(id, context) => {
+                self.dismiss_tray();
+                if context {
+                    let mut menu = Menu::open(self.instance, menus::stored_app(id), self.scale as f32,
+                        self.light, self.screen, point, false, None)?;
+                    menu.paint(|_| None)?;
+                    self.menu = Some(menu);
+                } else {
+                    self.menu_action(MenuAction::OpenApp(id))?;
+                }
+            }
             Action::LeftClick(name) => {
                 self.dismiss_tray();
                 self.launches.submit(format!("tray:left:{name}"), move || {
@@ -2957,6 +2983,7 @@ impl Dock {
                         self.settings.preferences.auto_hide_dock,
                         self.settings.preferences.smart_hide_dock,
                         self.settings.preferences.follow_cursor_monitor,
+                        &self.settings.pins,
                     )
                 } else if tile.app.id == shell::OVERFLOW_ID {
                     menus::overflow(&self.overflow_tiles)
@@ -2977,6 +3004,7 @@ impl Dock {
                 self.settings.preferences.auto_hide_dock,
                 self.settings.preferences.smart_hide_dock,
                 self.settings.preferences.follow_cursor_monitor,
+                &self.settings.pins,
             ),
         };
         let mut menu = Menu::open(
@@ -3037,7 +3065,7 @@ impl Dock {
             MenuAction::Theme(theme) => {
                 self.light = light_theme(theme);
                 self.sample_backdrop();
-                let _ = self.place();
+                let _ = self.place(false);
                 if self.editable {
                     self.settings.set_preference("Theme", theme.into()).is_ok()
                 } else {
@@ -3132,6 +3160,11 @@ impl Dock {
                 } else {
                     false
                 }
+            }
+            MenuAction::SetInTray(id, in_tray) => {
+                let saved = self.set_tray_placement(&id, in_tray);
+                self.queue_window_scan();
+                saved
             }
             MenuAction::SetPin(id, pinned) => {
                 let item = self
@@ -3232,6 +3265,13 @@ impl Dock {
         self.active_tip = Some((text.into(), Instant::now() + Duration::from_millis(1800)));
     }
 
+    fn set_tray_placement(&mut self, id: &str, in_tray: bool) -> bool {
+        let saved = self.editable && self.all_tiles.iter().find(|tile| tile.app.id == id)
+            .is_some_and(|tile| pins::set_in_tray(&mut self.settings, &tile.app, in_tray).is_ok());
+        if saved { self.sync_main(); }
+        saved
+    }
+
     fn set_pin(&mut self, item: Option<crate::appearance::App>, id: &str, pin: bool) -> bool {
         if !self.editable {
             return false;
@@ -3269,11 +3309,7 @@ impl Dock {
                 }
             }
             QuickChange::Appearance(controls) => {
-                if commit && self.editable {
-                    let _ = self.settings.set_controls(controls);
-                }
-                self.settings.appearance.controls = controls;
-                self.reflow()?;
+                self.adjust_appearance(controls, commit)?;
             }
         }
         Ok(())
@@ -3412,8 +3448,11 @@ impl Dock {
         self.closing_overlays
             .retain(|overlay| !overlay.is_closed());
         if let Some(panel) = &mut self.quick {
-            panel.poll(now)?;
+            let appearance = panel.poll(now)?;
             self.quick_snapshot = panel.snapshot();
+            if let Some((controls, commit)) = appearance {
+                dirty |= self.adjust_appearance(controls, commit)?;
+            }
         }
         if let Some(panel) = &mut self.status_popup {
             panel.poll(now)?;
@@ -3593,7 +3632,8 @@ impl Dock {
                     .map(|path| (tile.app.name.clone(), path.clone()))
             })
             .collect();
-        let mut visible = crate::tray_overflow::DockApps::visible(&self.tiles);
+        let stored: Vec<_> = self.all_tiles.iter().filter(|tile| tile.app.in_tray).collect();
+        let mut visible = crate::tray_overflow::DockApps::visible(self.tiles.iter().chain(stored.iter().copied()));
         if let Some(window) = media.window
             && shell::window_owner(window) == media.pid
             && let Some(executable) = shell::process_image(media.pid)
@@ -3631,6 +3671,7 @@ impl Dock {
             self.settings.appearance.status_tint(self.light),
             &hints,
             &visible,
+            &stored,
         )?;
         self.tray_popup = Some(panel);
         Ok(())
@@ -3858,7 +3899,7 @@ impl Dock {
             return;
         };
         let app = &self.tiles[index - 1].app;
-        if app.id == shell::RECYCLE_ID {
+        if matches!(app.id.as_str(), shell::RECYCLE_ID | shell::OVERFLOW_ID) {
             return;
         }
         let pinned = self
@@ -3867,16 +3908,16 @@ impl Dock {
             .iter()
             .any(|pin| pin.id.eq_ignore_ascii_case(&app.id));
         let section = match (pinned, app.background) {
-            (true, true) => Section::Background,
+            (_, true) => Section::Background,
             (true, false) => Section::Pinned,
             (false, false) => Section::Running,
-            (false, true) => return,
         };
         self.drag = Some(Drag {
             id: app.id.clone(),
             origin: point,
             section,
             active: false,
+            over_tray: false,
             target: None,
         });
         unsafe { SetCapture(self.surface.0) };
@@ -3950,19 +3991,25 @@ impl Dock {
             self.layout.arrange(&self.hover, &mut self.slots);
         }
         let target = self.drop_slot(point, section);
+        let over_tray = self.control_at(point) == Some(Control::Tray);
         let drag = self.drag.as_mut().unwrap();
-        let changed = just_started || drag.target != target;
+        let changed = just_started || drag.target != target || drag.over_tray != over_tray;
+        drag.over_tray = over_tray;
         drag.active = true;
         drag.target = target;
         changed
     }
 
-    fn drag_end(&mut self) -> bool {
+    fn drag_end(&mut self, point: POINT) -> bool {
         let Some(drag) = self.drag.take() else {
             return false;
         };
         let _ = unsafe { ReleaseCapture() };
-        if let Some((index, _)) = drag.target {
+        if drag.active && self.control_at(point) == Some(Control::Tray) {
+            if !self.set_tray_placement(&drag.id, true) {
+                self.tip("无法将图标移入托盘");
+            }
+        } else if let Some((index, _)) = drag.target {
             if drag.section == Section::Running {
                 let mut running: Vec<_> = self
                     .tiles
@@ -4522,7 +4569,7 @@ impl Dock {
         let mut x = self.strip_left();
         let selected = if self.quick.is_some() {
             Some(Control::Quick)
-        } else if self.tray_popup.is_some() {
+        } else if self.tray_popup.is_some() || self.drag.as_ref().is_some_and(|drag| drag.over_tray) {
             Some(Control::Tray)
         } else {
             self.status_popup.as_ref().map(|panel| match panel.kind() {
@@ -5759,12 +5806,13 @@ pub fn run(options: &Options) -> Result<String> {
                     app.feature() == Feature::Dock
                         && app.section() == app_window::Section::Appearance
                 });
-                if appearance_open && dock.reservation_controls.is_none() {
-                    dock.reservation_controls = Some(dock.settings.appearance.controls);
-                } else if !appearance_open && dock.reservation_controls.take().is_some() {
+                let quick_drag = dock.quick.as_ref().is_some_and(Panel::adjusting_appearance);
+                if appearance_open || quick_drag {
+                    dock.reservation_controls.get_or_insert(dock.settings.appearance.controls);
+                } else if dock.reservation_controls.take().is_some() {
                     dock.reflow()?;
                 }
-                if dock.pending_controls.is_some_and(|(_, until)| now >= until) {
+                if !quick_drag && !dock.main_window.as_ref().is_some_and(AppWindow::adjusting_appearance) {
                     dock.save_appearance()?;
                 }
             }
@@ -6067,14 +6115,16 @@ pub fn run(options: &Options) -> Result<String> {
                     panel.drag(point)?
                 }
                 WM_MOUSEWHEEL => {
-                    panel.wheel(message.pt, (message.wParam.0 >> 16) as i16)?;
-                    None
+                    panel.wheel(message.pt, (message.wParam.0 >> 16) as i16)?
                 }
                 WM_CHAR => panel.input_char(message.wParam.0 as u16)?,
                 _ => None,
             };
             if change.is_some() {
-                dock.apply_quick(change, message.message == WM_LBUTTONUP)?;
+                dock.apply_quick(
+                    change,
+                    matches!(message.message, WM_LBUTTONUP | WM_MOUSEWHEEL),
+                )?;
                 dock.paint(&media)?;
             }
         } else if let Some(panel) = dock
@@ -6083,6 +6133,7 @@ pub fn run(options: &Options) -> Result<String> {
             .filter(|panel| message.hwnd == panel.hwnd())
         {
             match message.message {
+                WM_MOUSEWHEEL => panel.turn_page((message.wParam.0 >> 16) as i16)?,
                 WM_MOUSEMOVE => {
                     if panel.hover(mouse_point(&message))? {
                         dock.paint(&media)?;
@@ -6225,7 +6276,7 @@ pub fn run(options: &Options) -> Result<String> {
             dock.pressed = None;
             if std::mem::take(&mut dock.suppress_left_click) {
                 dock.paint(&media)?;
-            } else if dock.drag_end() {
+            } else if dock.drag_end(mouse_point(&message)) {
                 dock.refresh(&media, None)?;
                 dock.paint(&media)?;
             } else {

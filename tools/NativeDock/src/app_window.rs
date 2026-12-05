@@ -24,7 +24,7 @@ use windows::{
             Controls::WM_MOUSELEAVE,
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+                GetCapture, GetDoubleClickTime, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
                 TRACKMOUSEEVENT, TrackMouseEvent, VK_SHIFT,
             },
             WindowsAndMessaging::*,
@@ -272,6 +272,9 @@ impl AppWindow {
     pub fn section(&self) -> Section {
         self.state.section
     }
+    pub fn adjusting_appearance(&self) -> bool {
+        self.state.slide.is_some()
+    }
     pub fn catalog_count(&self) -> usize {
         self.state.catalog.len()
     }
@@ -354,6 +357,10 @@ impl AppWindow {
     }
 
     pub fn poll(&mut self, now: Instant, model: &Model<'_>) -> Result<()> {
+        if self.adjusting_appearance() && unsafe { GetCapture() } != self.hwnd() {
+            self.state.slide = None;
+            self.invalidate();
+        }
         if model.enabled
             && model.settings.preferences.dock_season() != Season::Off
             && self.state.feature == Feature::Dock
@@ -771,12 +778,16 @@ impl AppWindow {
 
     fn adjust(&mut self, x: f32, commit: bool) -> Option<Action> {
         let (index, mut controls) = self.state.slide?;
+        let previous = controls;
         let area = self.areas.iter().find(|a| a.hit == Hit::Slider(index))?;
         let t = f64::from(((x - area.rect[0]) / (area.rect[2] - area.rect[0])).clamp(0., 1.));
         match index {
             0 => controls.icon_size = 16. + (t * 32.).round(),
             1 => controls.hover_scale = 1. + (t * 75.).round() / 100.,
             _ => controls.bottom_gap = (t * 48.).round(),
+        }
+        if previous == controls && !commit {
+            return None;
         }
         self.state.slide = Some((index, controls));
         self.invalidate();

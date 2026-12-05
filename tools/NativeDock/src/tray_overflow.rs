@@ -18,7 +18,7 @@ use windows::{
         Foundation::{ERROR_SUCCESS, HWND, POINT, RECT},
         Graphics::DirectWrite::{
             DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-            DWRITE_TEXT_ALIGNMENT_TRAILING, IDWriteTextFormat,
+            IDWriteTextFormat,
         },
         System::{
             Com::{
@@ -38,8 +38,9 @@ use windows::{
                 GetCapture, ReleaseCapture, SetCapture, SendInput, VIRTUAL_KEY, VK_APPS,
             },
             WindowsAndMessaging::{
-                FindWindowExW, FindWindowW, GetSystemMetrics, IsWindowVisible, SM_CXDRAG, SM_CYDRAG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+                FindWindowExW, FindWindowW, GetCursorPos, GetSystemMetrics, IsWindowVisible,
+                SM_CXDRAG, SM_CYDRAG, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+                SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
             },
         },
     },
@@ -57,6 +58,7 @@ pub enum Action {
     LeftClick(String),
     RightClick(String),
     Pin(App, POINT),
+    Stored(String, bool),
 }
 
 enum TrayIcon {
@@ -64,12 +66,22 @@ enum TrayIcon {
     Native(Icon),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Empty,
+    List,
+    Grid,
+}
+
 pub struct Panel {
     popup: Popup,
     entries: Vec<TrayEntry>,
     empty_message: &'static str,
     icons: HashMap<usize, TrayIcon>,
+    layout: Layout,
+    page: usize,
     title_font: IDWriteTextFormat,
+    item_font: IDWriteTextFormat,
     count_font: IDWriteTextFormat,
     empty_font: IDWriteTextFormat,
     badge_font: IDWriteTextFormat,
@@ -77,45 +89,63 @@ pub struct Panel {
     pressed: Option<usize>,
     press_origin: Option<POINT>,
     drag_point: Option<POINT>,
+    hover_anim: Vec<f32>,
+    last_tick: Instant,
     width: f32,
     cells: Vec<[f32; 4]>,
 }
 
 const MAX_COLS: usize = 4;
 const MAX_ROWS: usize = 5;
-const CELL_W: f32 = 40.;
-const CELL_H: f32 = 40.;
-const ICON_SIZE: f32 = 20.;
-const ICON_MAX_SIZE: f32 = 22.;
-const ICON_INK_SIZE: f32 = 18.5;
-const GAP: f32 = 7.;
-const PAD_X: f32 = 12.;
-const HEADER_H: f32 = 35.;
-const BOTTOM_PADDING: f32 = 12.;
-const MIN_WIDTH: f32 = 108.;
-const EMPTY_WIDTH: f32 = 148.;
+const PAGE_SIZE: usize = MAX_COLS * MAX_ROWS;
+const LIST_MAX: usize = 5;
+const LIST_WIDTH: f32 = 216.;
+const LIST_PAD: f32 = 7.;
+const ROW_H: f32 = 38.;
+const ROW_GAP: f32 = 3.;
+const CELL_W: f32 = 44.;
+const CELL_H: f32 = 44.;
+const ICON_SIZE: f32 = 19.;
+const ICON_MAX_SIZE: f32 = 21.;
+const ICON_INK_SIZE: f32 = 17.5;
+const GAP: f32 = 6.;
+const PAD_X: f32 = 10.;
+const GRID_HEADER_H: f32 = 32.;
+const BOTTOM_PADDING: f32 = 10.;
+const EMPTY_WIDTH: f32 = 168.;
+const EMPTY_HEIGHT: f32 = 46.;
 const CLOUD_MUSIC_TRAY_NAME: &str = "网易云音乐";
 pub const PIN_PREFIX: &str = "pudding:tray:";
 
-fn tray_grid(count: usize) -> (f32, f32, Vec<[f32; 4]>) {
+fn tray_layout(count: usize) -> (Layout, f32, f32, Vec<[f32; 4]>) {
     if count == 0 {
-        return (EMPTY_WIDTH, HEADER_H + 32. + BOTTOM_PADDING, Vec::new());
+        return (Layout::Empty, EMPTY_WIDTH, EMPTY_HEIGHT, Vec::new());
+    }
+    if count <= LIST_MAX {
+        let height = LIST_PAD * 2. + count as f32 * ROW_H + (count - 1) as f32 * ROW_GAP;
+        let cells = (0..count)
+            .map(|index| {
+                let y = LIST_PAD + index as f32 * (ROW_H + ROW_GAP);
+                [LIST_PAD, y, LIST_WIDTH - LIST_PAD, y + ROW_H]
+            })
+            .collect();
+        return (Layout::List, LIST_WIDTH, height, cells);
     }
     let count = count.min(MAX_COLS * MAX_ROWS);
     let cols = count.min(MAX_COLS);
     let rows = count.div_ceil(cols);
     let grid_width = cols as f32 * CELL_W + (cols - 1) as f32 * GAP;
-    let width = (2. * PAD_X + grid_width).max(MIN_WIDTH);
-    let height = HEADER_H + rows as f32 * CELL_H + (rows - 1) as f32 * GAP + BOTTOM_PADDING;
+    let width = 2. * PAD_X + grid_width;
+    let height = GRID_HEADER_H + rows as f32 * CELL_H + (rows - 1) as f32 * GAP + BOTTOM_PADDING;
     let left = (width - grid_width) / 2.;
     let cells = (0..count)
         .map(|index| {
             let x = left + (index % cols) as f32 * (CELL_W + GAP);
-            let y = HEADER_H + (index / cols) as f32 * (CELL_H + GAP);
+            let y = GRID_HEADER_H + (index / cols) as f32 * (CELL_H + GAP);
             [x, y, x + CELL_W, y + CELL_H]
         })
         .collect();
-    (width, height, cells)
+    (Layout::Grid, width, height, cells)
 }
 
 impl Panel {
@@ -128,6 +158,7 @@ impl Panel {
         tint: [u8; 4],
         hints: &[(String, String)],
         visible: &DockApps,
+        stored: &[&Tile],
     ) -> Result<Self> {
         let listed = list_entries(hints, visible);
         let empty_message = if listed.is_some() {
@@ -135,8 +166,14 @@ impl Panel {
         } else {
             "暂未读到托盘图标"
         };
-        let entries = listed.unwrap_or_default();
-        let (width, height, cells) = tray_grid(entries.len());
+        let mut entries: Vec<_> = stored.iter().map(|tile| TrayEntry {
+            raw_name: tile.app.name.clone(),
+            display_name: tile.app.name.clone(),
+            exe_path: tile.app.image_path.clone(),
+            pin: tile.app.clone(),
+        }).collect();
+        entries.extend(listed.unwrap_or_default());
+        let (layout, width, height, cells) = tray_layout(entries.len());
         let mut popup = Popup::new(
             instance,
             w!("Pudding Rust Tray Overflow"),
@@ -147,18 +184,19 @@ impl Panel {
             Some(tint),
         )?;
         popup.place_above(anchor, work, false);
-        let title_font = popup::font(11., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        let count_font = popup::font(10.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        unsafe { count_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)? };
+        let title_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let item_font = popup::font(12.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let count_font = popup::font(10., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        unsafe { count_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
         let empty_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         unsafe { empty_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
-        let badge_font = popup::font(12., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let badge_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
         unsafe { badge_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
         let mut icons = HashMap::new();
-        for (i, entry) in entries.iter().take(cells.len()).enumerate() {
-            if let Some(path) = &entry.exe_path
-                && let Some(icon) = shell::file_icon(path)
-            {
+        for (i, entry) in entries.iter().enumerate() {
+            let icon = stored.get(i).map(|tile| shell::icon(tile))
+                .or_else(|| entry.exe_path.as_deref().and_then(shell::file_icon));
+            if let Some(icon) = icon {
                 let artwork = match popup.canvas.cropped_icon_bitmap(icon.0) {
                     Ok(bitmap) => TrayIcon::Artwork(bitmap),
                     Err(_) => TrayIcon::Native(icon),
@@ -166,12 +204,16 @@ impl Panel {
                 icons.insert(i, artwork);
             }
         }
+        let cell_count = cells.len();
         let mut panel = Self {
             popup,
             entries,
             empty_message,
             icons,
+            layout,
+            page: 0,
             title_font,
+            item_font,
             count_font,
             empty_font,
             badge_font,
@@ -179,6 +221,8 @@ impl Panel {
             pressed: None,
             press_origin: None,
             drag_point: None,
+            hover_anim: vec![0.; cell_count],
+            last_tick: Instant::now(),
             width,
             cells,
         };
@@ -195,7 +239,40 @@ impl Panel {
     }
 
     pub fn tick(&mut self, now: Instant) -> Result<bool> {
-        self.popup.tick(now)
+        let mut active = self.popup.tick(now)?;
+        if self.hovered.is_some() && !self.tracking_press() {
+            let mut cursor = POINT::default();
+            if unsafe { GetCursorPos(&mut cursor) }.is_ok() && self.popup.local(cursor).is_none() {
+                self.hovered = None;
+            }
+        }
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_tick = now;
+        let factor = 1. - (-dt * 18.).exp();
+        let mut dirty = false;
+        for (index, anim) in self.hover_anim.iter_mut().enumerate() {
+            let target = if self.hovered == Some(index) || self.pressed == Some(index) {
+                1.
+            } else {
+                0.
+            };
+            let delta = target - *anim;
+            if delta.abs() > 0.004 {
+                *anim += delta * factor;
+                dirty = true;
+                active = true;
+            } else if (*anim - target).abs() > 0. {
+                *anim = target;
+                dirty = true;
+            }
+        }
+        if dirty && !self.popup.is_closed() {
+            self.paint()?;
+        }
+        Ok(active)
     }
 
     pub fn begin_close(&mut self) {
@@ -211,7 +288,22 @@ impl Panel {
         let (x, y) = self.popup.local(point)?;
         self.cells
             .iter()
+            .take(self.entries.len() - self.page * PAGE_SIZE)
             .position(|bounds| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
+    }
+
+    pub fn turn_page(&mut self, delta: i16) -> Result<()> {
+        let pages = self.entries.len().div_ceil(PAGE_SIZE);
+        if pages < 2 || self.tracking_press() { return Ok(()); }
+        let next = self.page.saturating_add_signed(-isize::from(delta.signum())).min(pages - 1);
+        if next != self.page {
+            self.page = next;
+            self.hovered = None;
+            self.pressed = None;
+            self.hover_anim.fill(0.);
+            self.paint()?;
+        }
+        Ok(())
     }
 
     pub fn drag_point(&self) -> Option<POINT> {
@@ -269,14 +361,17 @@ impl Panel {
         let pressed = self.pressed;
         self.cancel_press();
         if dragged && !right_click {
-            return Some(Action::Pin(self.entries.get(pressed?)?.pin.clone(), point));
+            let entry = self.entries.get(self.page * PAGE_SIZE + pressed?)?;
+            return Some(Action::Pin(entry.pin.clone(), point));
         }
         let hit = self.hit(point);
         if !right_click && hit != pressed {
             let _ = self.paint();
             return None;
         }
-        let name = self.entries.get(hit?)?.raw_name.clone();
+        let entry = self.entries.get(self.page * PAGE_SIZE + hit?)?;
+        if entry.pin.in_tray { return Some(Action::Stored(entry.pin.id.clone(), right_click)); }
+        let name = entry.raw_name.clone();
         if right_click {
             Some(Action::RightClick(name))
         } else {
@@ -290,130 +385,222 @@ impl Panel {
         let ink = p.ink();
         let muted = p.muted();
         let shade = if p.light { 0 } else { 255 };
+        let mut icon_pass = Vec::new();
 
-        let header_color = if p.light {
-            [78, 86, 100, 230]
-        } else {
-            [190, 195, 206, 225]
-        };
-        if let Some(entry) = self.hovered.and_then(|index| self.entries.get(index)) {
-            let label = if entry.display_name.is_empty() {
-                "系统托盘"
-            } else {
-                entry.display_name.as_str()
-            };
-            p.text(
-                label,
-                [PAD_X, 9., self.width - PAD_X, 25.],
-                ink,
-                &self.title_font,
-            );
-        } else {
-            let show_count = !self.cells.is_empty();
-            let title_right = if show_count {
-                self.width - PAD_X - 24.
-            } else {
-                self.width - PAD_X
-            };
-            p.text(
-                "系统托盘",
-                [PAD_X, 9., title_right, 25.],
-                header_color,
-                &self.title_font,
-            );
-            if show_count {
-                let count = self.cells.len().to_string();
-                let count_color = if p.light {
-                    [102, 110, 124, 200]
-                } else {
-                    [156, 162, 174, 200]
-                };
+        match self.layout {
+            Layout::Empty => {
                 p.text(
-                    &count,
-                    [self.width - PAD_X - 24., 9., self.width - PAD_X, 25.],
-                    count_color,
-                    &self.count_font,
+                    self.empty_message,
+                    [10., 0., self.width - 10., EMPTY_HEIGHT],
+                    muted,
+                    &self.empty_font,
                 );
             }
-        }
-        p.tile(
-            [PAD_X, 28., self.width - PAD_X, 29.],
-            0.5,
-            [shade, shade, shade, if p.light { 14 } else { 16 }],
-        );
+            Layout::List => {
+                for (index, (entry, &rect)) in self.entries.iter().zip(&self.cells).enumerate() {
+                    let t = self.hover_anim.get(index).copied().unwrap_or(0.);
+                    let is_pressed = self.pressed == Some(index);
+                    let is_dragging = is_pressed && self.drag_point.is_some();
+                    let bg_alpha = if is_dragging {
+                        if p.light { 16 } else { 22 }
+                    } else if is_pressed {
+                        if p.light { 24 } else { 32 }
+                    } else {
+                        ((if p.light { 14. } else { 19. }) * t).round() as u8
+                    };
+                    if bg_alpha > 0 {
+                        p.tile(rect, 9., [shade, shade, shade, bg_alpha]);
+                    }
+                    if is_dragging {
+                        p.stroke(rect, 9., [16, 185, 129, 175]);
+                    } else if t > 0.05 || is_pressed {
+                        let border_alpha = if is_pressed {
+                            if p.light { 24 } else { 34 }
+                        } else {
+                            ((if p.light { 16. } else { 24. }) * t).round() as u8
+                        };
+                        p.stroke(rect, 9., [shade, shade, shade, border_alpha]);
+                    }
 
-        let mut icon_pass = Vec::new();
-        if self.entries.is_empty() {
-            p.text(
-                self.empty_message,
-                [PAD_X, HEADER_H + 2., self.width - PAD_X, HEADER_H + 30.],
-                muted,
-                &self.empty_font,
-            );
-        } else {
-            for (index, (entry, &rect)) in self.entries.iter().zip(&self.cells).enumerate() {
-                let (bg, border) = if self.pressed == Some(index) {
-                    (
-                        [shade, shade, shade, if p.light { 32 } else { 40 }],
-                        [shade, shade, shade, if p.light { 34 } else { 48 }],
-                    )
-                } else if self.hovered == Some(index) {
-                    (
-                        [shade, shade, shade, if p.light { 20 } else { 28 }],
-                        [shade, shade, shade, if p.light { 28 } else { 42 }],
-                    )
+                    let cy = (rect[1] + rect[3]) / 2.;
+                    let icon_cx = rect[0] + 20.;
+                    let well = centered_bounds([icon_cx, cy], [28., 28.]);
+                    let well_alpha = if p.light {
+                        (6. + 6. * t).round() as u8
+                    } else {
+                        (10. + 8. * t).round() as u8
+                    };
+                    p.tile(well, 8., [shade, shade, shade, well_alpha]);
+
+                    let scale_factor = if is_pressed {
+                        0.94
+                    } else {
+                        1. + 0.07 * t
+                    };
+                    self.paint_entry_icon(index, entry, [icon_cx, cy], scale_factor, &mut icon_pass);
+
+                    let label = if entry.display_name.is_empty() {
+                        "托盘应用"
+                    } else {
+                        entry.display_name.as_str()
+                    };
+                    p.text(
+                        label,
+                        [rect[0] + 40., rect[1], rect[2] - 22., rect[3]],
+                        ink,
+                        &self.item_font,
+                    );
+
+                    // Subtle 6-dot drag handle on hover hints drag-to-pin capability.
+                    if t > 0.05 {
+                        let dot_alpha = ((if p.light { 80. } else { 96. }) * t).round() as u8;
+                        let gx = rect[2] - 14.;
+                        for row in -1..=1 {
+                            for col in 0..=1 {
+                                let dx = gx + col as f32 * 4.;
+                                let dy = cy + row as f32 * 4.;
+                                p.tile(
+                                    [dx - 0.9, dy - 0.9, dx + 0.9, dy + 0.9],
+                                    0.9,
+                                    [shade, shade, shade, dot_alpha],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Layout::Grid => {
+                let start = self.page * PAGE_SIZE;
+                let pages = self.entries.len().div_ceil(PAGE_SIZE);
+                let header_color = if p.light {
+                    [78, 86, 100, 230]
                 } else {
-                    (
-                        [shade, shade, shade, if p.light { 8 } else { 12 }],
-                        [shade, shade, shade, if p.light { 12 } else { 16 }],
-                    )
+                    [196, 202, 214, 226]
                 };
-                p.tile(rect, 10., bg);
-                p.stroke(rect, 10., border);
-                let center = [rect[0] + CELL_W / 2., rect[1] + CELL_H / 2.];
-                let badge = centered_bounds(center, [ICON_SIZE; 2]);
-                match self.icons.get(&index) {
-                    Some(TrayIcon::Artwork(image)) => {
-                        let size = unsafe { image.bitmap.GetPixelSize() };
-                        let width = size.width as f32;
-                        let height = size.height as f32;
-                        let longest = width.max(height);
-                        // A small lift for sparse artwork keeps it legible beside solid icons.
-                        let scale = (ICON_INK_SIZE / image.ink_area.sqrt())
-                            .clamp(ICON_SIZE / longest, ICON_MAX_SIZE / longest);
-                        let bounds = centered_bounds(center, [width * scale, height * scale]);
-                        p.canvas
-                            .bitmap(&image.bitmap, bounds.map(|value| p.pixel(value)));
+                if let Some(entry) = self.hovered.and_then(|index| self.entries.get(start + index)) {
+                    let label = if entry.display_name.is_empty() {
+                        "系统托盘"
+                    } else {
+                        entry.display_name.as_str()
+                    };
+                    p.text(
+                        label,
+                        [PAD_X + 2., 7., self.width - PAD_X - 2., 25.],
+                        ink,
+                        &self.title_font,
+                    );
+                } else {
+                    let pill_w = if pages > 1 { 42. } else if self.cells.len() >= 10 { 24. } else { 20. };
+                    p.text(
+                        if pages > 1 { "系统托盘 · 滚轮翻页" } else { "系统托盘" },
+                        [PAD_X + 2., 7., self.width - PAD_X - pill_w - 6., 25.],
+                        header_color,
+                        &self.title_font,
+                    );
+                    let count = if pages > 1 { format!("{}/{}", self.page + 1, pages) } else { self.entries.len().to_string() };
+                    let pill = [self.width - PAD_X - pill_w, 8.5, self.width - PAD_X, 23.5];
+                    p.tile(
+                        pill,
+                        7.5,
+                        [shade, shade, shade, if p.light { 12 } else { 18 }],
+                    );
+                    p.text(&count, pill, muted, &self.count_font);
+                }
+
+                for (index, (entry, &rect)) in self.entries[start..].iter().zip(&self.cells).enumerate() {
+                    let t = self.hover_anim.get(index).copied().unwrap_or(0.);
+                    let is_pressed = self.pressed == Some(index);
+                    let is_dragging = is_pressed && self.drag_point.is_some();
+                    let bg_alpha = if is_dragging {
+                        if p.light { 18 } else { 22 }
+                    } else if is_pressed {
+                        if p.light { 26 } else { 34 }
+                    } else {
+                        let base = if p.light { 4. } else { 6. };
+                        let top = if p.light { 18. } else { 24. };
+                        (base + (top - base) * t).round() as u8
+                    };
+                    p.tile(rect, 11., [shade, shade, shade, bg_alpha]);
+                    if is_dragging {
+                        p.stroke(rect, 11., [16, 185, 129, 175]);
+                    } else if t > 0.02 || is_pressed {
+                        let border_alpha = if is_pressed {
+                            if p.light { 28 } else { 38 }
+                        } else {
+                            ((if p.light { 20. } else { 28. }) * t).round() as u8
+                        };
+                        p.stroke(rect, 11., [shade, shade, shade, border_alpha]);
                     }
-                    Some(TrayIcon::Native(icon)) => icon_pass.push((icon.0, badge[0], badge[1])),
-                    None => {
-                        let initial = entry
-                            .display_name
-                            .chars()
-                            .next()
-                            .map(|c| c.to_uppercase().to_string())
-                            .unwrap_or_else(|| "•".into());
-                        p.tile(
-                            badge,
-                            ICON_SIZE / 2.,
-                            [shade, shade, shade, if p.light { 16 } else { 22 }],
-                        );
-                        p.text(&initial, badge, ink, &self.badge_font);
-                    }
+                    let scale_factor = if is_pressed {
+                        0.93
+                    } else {
+                        1. + 0.08 * t
+                    };
+                    let center = [
+                        (rect[0] + rect[2]) / 2.,
+                        (rect[1] + rect[3]) / 2.,
+                    ];
+                    self.paint_entry_icon(start + index, entry, center, scale_factor, &mut icon_pass);
                 }
             }
         }
 
         p.canvas.finish()?;
-        for (hicon, x, y) in icon_pass {
+        for (hicon, x, y, size) in icon_pass {
             p.canvas.icon(
                 hicon,
                 p.pixel(x).round() as i32,
                 p.pixel(y).round() as i32,
-                p.pixel(ICON_SIZE).round() as i32,
+                p.pixel(size).round() as i32,
             );
         }
         self.popup.show()
+    }
+
+    fn paint_entry_icon(
+        &self,
+        index: usize,
+        entry: &TrayEntry,
+        center: [f32; 2],
+        scale_factor: f32,
+        icon_pass: &mut Vec<(windows::Win32::UI::WindowsAndMessaging::HICON, f32, f32, f32)>,
+    ) {
+        let p = &self.popup;
+        let shade = if p.light { 0 } else { 255 };
+        let scaled_icon = ICON_SIZE * scale_factor;
+        let badge = centered_bounds(center, [scaled_icon; 2]);
+        match self.icons.get(&index) {
+            Some(TrayIcon::Artwork(image)) => {
+                let size = unsafe { image.bitmap.GetPixelSize() };
+                let width = size.width as f32;
+                let height = size.height as f32;
+                let longest = width.max(height);
+                // A small lift for sparse artwork keeps it legible beside solid icons.
+                let scale = (ICON_INK_SIZE / image.ink_area.sqrt())
+                    .clamp(ICON_SIZE / longest, ICON_MAX_SIZE / longest)
+                    * scale_factor;
+                let bounds = centered_bounds(center, [width * scale, height * scale]);
+                p.canvas
+                    .bitmap(&image.bitmap, bounds.map(|value| p.pixel(value)));
+            }
+            Some(TrayIcon::Native(icon)) => {
+                icon_pass.push((icon.0, badge[0], badge[1], scaled_icon))
+            }
+            None => {
+                let initial = entry
+                    .display_name
+                    .chars()
+                    .next()
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "•".into());
+                p.tile(
+                    badge,
+                    scaled_icon / 2.,
+                    [shade, shade, shade, if p.light { 16 } else { 22 }],
+                );
+                p.text(&initial, badge, p.ink(), &self.badge_font);
+            }
+        }
     }
 }
 
@@ -455,7 +642,7 @@ pub(crate) struct DockApps {
 }
 
 impl DockApps {
-    pub(crate) fn visible(tiles: &[Tile]) -> Self {
+    pub(crate) fn visible<'a>(tiles: impl IntoIterator<Item = &'a Tile>) -> Self {
         let mut apps = Self::default();
         for tile in tiles {
             let app = &tile.app;
@@ -603,23 +790,21 @@ mod tests {
     }
 
     #[test]
-    fn tray_grid_fits_visible_cells_and_wraps_after_four_columns() {
-        let (width, height, empty) = tray_grid(0);
-        assert_eq!((width, height), (148., 79.));
+    fn tray_layout_switches_from_rows_to_a_four_column_grid() {
+        let (layout, width, height, empty) = tray_layout(0);
+        assert!(layout == Layout::Empty);
+        assert_eq!((width, height), (EMPTY_WIDTH, EMPTY_HEIGHT));
         assert!(empty.is_empty());
-
-        let (width, height, one) = tray_grid(1);
-        assert_eq!((width, height), (108., 87.));
-        assert_eq!(one, [[34., 35., 74., 75.]]);
-
-        let (width, height, two) = tray_grid(2);
-        assert_eq!((width, height), (111., 87.));
-        assert_eq!(two, [[12., 35., 52., 75.], [59., 35., 99., 75.]]);
-
-        let (width, height, five) = tray_grid(5);
-        assert_eq!((width, height), (205., 134.));
-        assert_eq!(five[4], [12., 82., 52., 122.]);
-        assert_eq!(tray_grid(100).2.len(), MAX_COLS * MAX_ROWS);
+        let (layout, width, height, five) = tray_layout(5);
+        assert!(layout == Layout::List);
+        assert_eq!(width, LIST_WIDTH);
+        assert_eq!(five[0], [LIST_PAD, LIST_PAD, width - LIST_PAD, LIST_PAD + ROW_H]);
+        assert_eq!(five[4][3] + LIST_PAD, height);
+        let (layout, _, _, six) = tray_layout(6);
+        assert!(layout == Layout::Grid);
+        assert_eq!(six[0][0], six[4][0]);
+        assert_eq!(six[4][1], six[0][3] + GAP);
+        assert_eq!(tray_layout(100).3.len(), MAX_COLS * MAX_ROWS);
     }
     use crate::{appearance::App, shell::Indicator};
 
@@ -1115,7 +1300,8 @@ fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Option<Vec<Tr
     })?;
 
     let reg = registry_tray_paths();
-    let mut entries: Vec<_> = names.into_iter().map(|raw_name| {
+    let mut entries: Vec<_> = names.into_iter()
+        .map(|raw_name| {
         let display_name = clean_tooltip(&raw_name);
         let pin = tray_pin(&display_name, &reg);
         let exe_path = pin.image_path.clone().or_else(|| match_exe(&display_name, &reg, hints));

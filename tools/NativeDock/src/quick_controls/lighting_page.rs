@@ -1148,11 +1148,11 @@ impl State {
             let save_hover = hover == Some(PanelHit::Light(Hit::SaveRecipe));
             p.tile(
                 save_rect,
-                7.,
+                8.,
                 if save_hover {
-                    [16, 185, 129, 225]
+                    [16, 185, 129, 235]
                 } else {
-                    [16, 185, 129, 185]
+                    [16, 185, 129, 195]
                 },
             );
             p.text("保存", save_rect, [255, 255, 255, 255], center);
@@ -1302,7 +1302,8 @@ fn progress(value: u32, min: u32, max: u32) -> f32 {
 
 fn knob(p: &Popup, y: f32, progress: f32) {
     let x = TRACK_LEFT + (TRACK_RIGHT - TRACK_LEFT) * progress.clamp(0., 1.);
-    p.tile([x - 5., y - 5., x + 5., y + 5.], 5., [246, 247, 249, 255]);
+    p.tile([x - 6.5, y - 5.5, x + 6.5, y + 7.5], 6.5, [0, 0, 0, 52]);
+    p.tile([x - 6.5, y - 6.5, x + 6.5, y + 6.5], 6.5, [255, 255, 255, 255]);
 }
 
 fn rgba(rgb: u32) -> [u8; 4] {

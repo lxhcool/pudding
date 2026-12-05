@@ -34,6 +34,7 @@ pub enum Action {
         verb: String,
     },
     OpenApp(String),
+    SetInTray(String, bool),
     SetPin(String, bool),
     ChooseWindow(String, bool),
     CloseAll(String),
@@ -204,13 +205,14 @@ pub fn dock(
     auto_hide: bool,
     smart_hide: bool,
     follow_monitor: bool,
+    pins: &[crate::appearance::App],
 ) -> Vec<Item> {
     let themes = ["跟随系统", "黑夜", "白天"]
         .into_iter()
         .enumerate()
         .map(|(i, name)| checked_plain(name, i == usize::from(theme), Action::Theme(i as u8)))
         .collect();
-    vec![
+    let mut rows = vec![
         icon("打开 Pudding…", "Home", Action::Home),
         icon("Dock 设置…", "Settings", Action::DockSettings),
         icon("常驻应用…", "Pin", Action::Background),
@@ -224,7 +226,17 @@ pub fn dock(
         Item::Separator,
         danger("关闭 Dock", "Close", Action::CloseDock),
         danger("退出 Pudding", "Exit", Action::ExitPudding),
-    ]
+    ];
+    let restore: Vec<_> = pins.iter().filter(|app| app.in_tray)
+        .map(|app| plain(&app.name, Action::SetInTray(app.id.clone(), false))).collect();
+    if !restore.is_empty() {
+        rows.insert(3, submenu("移回 Dock", Some("Pin"), restore));
+    }
+    rows
+}
+
+pub fn stored_app(id: String) -> Vec<Item> {
+    vec![icon("移回 Dock", "Pin", Action::SetInTray(id, false))]
 }
 
 pub fn overflow(tiles: &[Tile]) -> Vec<Item> {
@@ -374,6 +386,9 @@ pub fn app(tile: &Tile, pinned: bool, exiting: bool) -> Vec<Item> {
         row.action = None;
     }
     rows.push(pin);
+    if !app.launch_item.is_empty() {
+        rows.push(icon("移入托盘", "Taskbar", Action::SetInTray(app_id.clone(), true)));
+    }
     if wallpaper && !pinned {
         rows.push(plain("隐藏此常驻图标", Action::HideWallpaper));
     }

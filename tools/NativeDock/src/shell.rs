@@ -122,6 +122,7 @@ pub fn installed_apps() -> Vec<App> {
                 name,
                 image_path,
                 background: false,
+                in_tray: false,
             });
         }
         let mut named: Vec<_> = apps
@@ -660,6 +661,7 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             launch_item,
             image_path: win.application_image().map(str::to_owned),
             background: false,
+            in_tray: false,
         });
         tile.windows.push(win);
         tiles.push(tile);
@@ -1011,6 +1013,7 @@ pub fn background_apps() -> Vec<App> {
                         launch_item: path.clone(),
                         image_path: Some(path),
                         background: true,
+                        in_tray: false,
                     });
                 }
             }
