@@ -3,9 +3,9 @@ use crate::{
     app_runtime::{self, Feature},
     app_window::{self, AppWindow},
     appearance::{App, Controls, Season, Settings},
-    desktop::{self, Preview, Window},
+    desktop::{self, DragImage, Preview, Window},
     glyphs::{self, Glyph},
-    graphics::{Drawing, Glass, color, rgba_color},
+    graphics::{Drawing, Glass, color, draw_attention_dot, rgba_color},
     layout::{Hover, IconPlacement, Layout},
     media_control::{self, Command as MusicCommand},
     media_preview::{self, MediaPreview},
@@ -672,6 +672,7 @@ struct Dock {
     music_tracks_followed: u32,
     editable: bool,
     drag: Option<Drag>,
+    reload_tray: bool,
     running_order: HashMap<String, usize>,
     flashing: HashSet<usize>,
     wechat_badge: WeChatBadge,
@@ -960,6 +961,8 @@ struct Drag {
     origin: POINT,
     section: Section,
     active: bool,
+    image: Option<DragImage>,
+    tray_hover_since: Option<Instant>,
     over_tray: bool,
     target: Option<(usize, f64)>,
 }
@@ -1111,6 +1114,7 @@ impl Dock {
             music_tracks_followed: 0,
             editable,
             drag: None,
+            reload_tray: false,
             running_order: HashMap::new(),
             flashing: HashSet::new(),
             wechat_badge: WeChatBadge::new(),
@@ -2225,7 +2229,7 @@ impl Dock {
             && app_id.as_deref() == Some(&tile.app.id)
         {
             if !shell::activate_running(tile, false)
-                && !self.launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
+                && !self.launch_app(tile.app.clone(), false)
             {
                 self.tip("无法打开应用");
             }
@@ -2316,7 +2320,7 @@ impl Dock {
                     }
                 }
                 Some(index)
-                    if self.tiles[index - 1].windows.len() > 1
+                    if self.tiles[index - 1].windows.iter().filter(|w| w.visible()).nth(1).is_some()
                         && shell::chat_tray_labels(&self.tiles[index - 1].app).is_none()
                         && self.tiles[index - 1].indicator != Indicator::Active =>
                 {
@@ -2334,7 +2338,7 @@ impl Dock {
                     let tile = &self.tiles[index - 1];
                     if !shell::activate_running(tile, true)
                         && !self
-                            .launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
+                            .launch_app(tile.app.clone(), false)
                     {
                         self.tip("无法打开应用");
                     }
@@ -2345,8 +2349,9 @@ impl Dock {
         Ok(())
     }
 
-    fn launch_app(&mut self, app: App, reopen_background: bool) -> bool {
+    fn launch_app(&mut self, app: App, new_window: bool) -> bool {
         let tile = self.all_tiles.iter().find(|tile| tile.app.id == app.id);
+        let known_running = tile.is_some_and(|t| t.indicator != Indicator::Closed);
         let track = tile.is_some_and(|tile| {
             tile.indicator == Indicator::Closed
                 && !tile.windows.iter().any(|window| window.valid())
@@ -2374,12 +2379,12 @@ impl Dock {
         if !self
             .launches
             .submit_app(format!("app:{}", app.id), move || {
-                if let Some(signal) = cold_signal
-                    && !shell::app_is_running(&launching)
-                {
+                let running = known_running || shell::app_is_running(&launching);
+                if let Some(signal) = cold_signal && !running {
                     let _ = signal.set(Instant::now());
                 }
-                shell::open_app(&launching, reopen_background).ok()
+                let reopen = running && (!new_window || shell::chat_tray_labels(&launching).is_some());
+                shell::open_app(&launching, reopen).ok()
             })
         {
             return false;
@@ -2675,6 +2680,7 @@ impl Dock {
             self.set_window_mode(mode);
         }
         if !enabled {
+            self.cancel_dock_drag();
             self.appbar = None;
             self.seasonal_overlay = None;
             self.entrance = None;
@@ -2848,13 +2854,15 @@ impl Dock {
                 }
             }
             Action::Stored(id, context) => {
-                self.dismiss_tray();
                 if context {
+                    let (anchor, left) = panel.menu_anchor(point);
+                    self.dismiss_menu();
                     let mut menu = Menu::open(self.instance, menus::stored_app(id), self.scale as f32,
-                        self.light, self.screen, point, false, None)?;
+                        self.light, self.screen, anchor, false, Some(left))?;
                     menu.paint(|_| None)?;
                     self.menu = Some(menu);
                 } else {
+                    self.dismiss_tray();
                     self.menu_action(MenuAction::OpenApp(id))?;
                 }
             }
@@ -2865,7 +2873,7 @@ impl Dock {
                 });
             }
             Action::RightClick(name) => {
-                self.dismiss_tray();
+                self.dismiss_menu();
                 self.launches.submit(format!("tray:right:{name}"), move || {
                     crate::tray_overflow::context_icon(&name)
                 });
@@ -3156,7 +3164,7 @@ impl Dock {
             MenuAction::OpenApp(id) => {
                 if let Some(tile) = self.all_tiles.iter().find(|tile| tile.app.id == id) {
                     shell::activate_running(tile, false)
-                        || self.launch_app(tile.app.clone(), tile.indicator == Indicator::Background)
+                        || self.launch_app(tile.app.clone(), false)
                 } else {
                     false
                 }
@@ -3268,7 +3276,10 @@ impl Dock {
     fn set_tray_placement(&mut self, id: &str, in_tray: bool) -> bool {
         let saved = self.editable && self.all_tiles.iter().find(|tile| tile.app.id == id)
             .is_some_and(|tile| pins::set_in_tray(&mut self.settings, &tile.app, in_tray).is_ok());
-        if saved { self.sync_main(); }
+        if saved {
+            self.reload_tray = self.tray_popup.is_some();
+            self.sync_main();
+        }
         saved
     }
 
@@ -3522,6 +3533,10 @@ impl Dock {
         let in_dock = ((0. ..self.layout.width).contains(&x)
             && (0. ..self.layout.height).contains(&y))
             || self.pointer(cursor).0.is_some();
+        if changed[0] && self.tray_popup.is_some() && self.menu.is_some() {
+            self.dismiss_menu();
+            return Ok(true);
+        }
         if changed[0] && !self.quick.as_ref().is_some_and(|panel| panel.typing())
             || (changed[4] || changed[5]) && !(in_popup || in_dock)
         {
@@ -3622,6 +3637,10 @@ impl Dock {
             self.dismiss_tray();
             return Ok(());
         }
+        self.show_tray_overflow(media)
+    }
+
+    fn show_tray_overflow(&mut self, media: &Media) -> Result<()> {
         let mut hints: Vec<(String, String)> = self
             .all_tiles
             .iter()
@@ -3672,6 +3691,7 @@ impl Dock {
             &hints,
             &visible,
             &stored,
+            |tile| self.tile_attention(tile).is_some(),
         )?;
         self.tray_popup = Some(panel);
         Ok(())
@@ -3917,6 +3937,8 @@ impl Dock {
             origin: point,
             section,
             active: false,
+            image: None,
+            tray_hover_since: None,
             over_tray: false,
             target: None,
         });
@@ -3984,6 +4006,14 @@ impl Dock {
         }
         let section = drag.section;
         if just_started {
+            let icon = self.icons.get(&drag.id).map(|entry| entry.icon.0);
+            let name = self.tiles.iter().find(|tile| tile.app.id == drag.id)
+                .map_or("", |tile| tile.app.name.as_str());
+            let size = (self.settings.appearance.controls.icon_size + 4.).clamp(32., 72.);
+            let image = DragImage::show(self.instance, point, (size * self.scale).round() as i32,
+                icon, name, self.surface_light).ok();
+            self.drag.as_mut().unwrap().image = image;
+            self.hide_caption();
             self.preview.hide();
             self.dismiss_preview();
             self.hovered = None;
@@ -3991,8 +4021,16 @@ impl Dock {
             self.layout.arrange(&self.hover, &mut self.slots);
         }
         let target = self.drop_slot(point, section);
-        let over_tray = self.control_at(point) == Some(Control::Tray);
+        let over_tray = self.tray_drop_target(point);
         let drag = self.drag.as_mut().unwrap();
+        if let Some(image) = &mut drag.image {
+            image.follow(point);
+        }
+        if over_tray && !drag.over_tray {
+            drag.tray_hover_since = Some(Instant::now());
+        } else if !over_tray {
+            drag.tray_hover_since = None;
+        }
         let changed = just_started || drag.target != target || drag.over_tray != over_tray;
         drag.over_tray = over_tray;
         drag.active = true;
@@ -4000,16 +4038,62 @@ impl Dock {
         changed
     }
 
+    fn tray_drop_target(&self, point: POINT) -> bool {
+        self.control_at(point) == Some(Control::Tray)
+            || self.tray_popup.as_ref().is_some_and(|panel| panel.contains(point))
+    }
+
+    fn cancel_dock_drag(&mut self) {
+        if self.drag.take().is_some() {
+            self.pressed = None;
+            self.suppress_left_click = true;
+            if unsafe { GetCapture() } == self.surface.0 {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        }
+    }
+
+    fn poll_dock_drag(&mut self, now: Instant, media: &Media) -> Result<bool> {
+        let Some(drag) = &self.drag else { return Ok(false) };
+        if unsafe { GetCapture() } != self.surface.0 || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+            self.cancel_dock_drag();
+            return Ok(true);
+        }
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point)? };
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
+            // Outside our window a no-activate capture may never receive the button-up.
+            if drag.active && unsafe { WindowFromPoint(point) } != self.surface.0 {
+                self.drag_end(point);
+                self.pressed = None;
+                self.suppress_left_click = true;
+                self.refresh(media, None)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        let changed = self.drag_move(point);
+        if self.tray_popup.is_none() && self.drag.as_ref().and_then(|d| d.tray_hover_since)
+            .is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_millis(300)) {
+            self.show_tray_overflow(media)?;
+            if let Some(image) = self.drag.as_ref().and_then(|d| d.image.as_ref()) {
+                image.raise();
+            }
+            return Ok(true);
+        }
+        Ok(changed)
+    }
+
     fn drag_end(&mut self, point: POINT) -> bool {
         let Some(drag) = self.drag.take() else {
             return false;
         };
         let _ = unsafe { ReleaseCapture() };
-        if drag.active && self.control_at(point) == Some(Control::Tray) {
+        if drag.active && self.tray_drop_target(point) {
             if !self.set_tray_placement(&drag.id, true) {
                 self.tip("无法将图标移入托盘");
             }
-        } else if let Some((index, _)) = drag.target {
+        } else if drag.active && let Some((index, _)) = self.drop_slot(point, drag.section) {
             if drag.section == Section::Running {
                 let mut running: Vec<_> = self
                     .tiles
@@ -4226,6 +4310,11 @@ impl Dock {
                 draw_start(canvas, &self.visuals.start_mark, p(x), p(y), p(size))?;
             } else {
                 let tile = &self.tiles[index - 1];
+                if self.drag.as_ref().is_some_and(|d| d.image.is_some() && d.id == tile.app.id) {
+                    let shade = if dark_indicators { 0 } else { 255 };
+                    canvas.tile([p(x), p(y), p(x + size), p(y + size)], p(size * 0.24), color(shade, shade, shade, 24));
+                    continue;
+                }
                 if index > 1 {
                     let prev = &self.tiles[index - 2];
                     let before_utility = tile.app.id == shell::OVERFLOW_ID
@@ -4366,7 +4455,16 @@ impl Dock {
                 );
             }
         }
-        self.paint_status(media)?;
+        let mut stored = self.all_tiles.iter().filter(|tile| tile.app.in_tray);
+        let tray_unread = if let Some(panel) = &mut self.tray_popup {
+            let unread: HashSet<_> = stored.filter(|tile| needs_attention(tile))
+                .map(|tile| tile.app.id.as_str()).collect();
+            panel.update_unread(&unread)?;
+            !unread.is_empty()
+        } else {
+            stored.any(needs_attention)
+        };
+        self.paint_status(media, tray_unread)?;
         if !self.popup_open()
             && let Some((text, _)) = &self.active_tip
         {
@@ -4392,15 +4490,11 @@ impl Dock {
             .and_then(|point| self.drop_slot(point, Section::Pinned));
         if let Some((_, marker)) = tray_target.or_else(|| self.drag.as_ref().and_then(|drag| drag.target)) {
             let x = left + marker;
-            let ink = if self.light {
-                [16, 185, 129, 255]
-            } else {
-                [52, 211, 153, 255]
-            };
+            let shade = if self.surface_light { 25 } else { 235 };
             self.visuals.drawing.tile(
-                [p(x - 1.5), p(top + 8.), p(x + 1.5), p(bottom - 8.)],
-                p(1.5),
-                rgba_color(ink),
+                [p(x - 1.), p(top + 12.), p(x + 1.), p(bottom - 12.)],
+                p(1.),
+                color(shade, shade, shade, 145),
             );
         }
         let canvas = &self.visuals.drawing;
@@ -4408,6 +4502,7 @@ impl Dock {
         for (index, (tile, slot)) in self.tiles.iter().zip(self.slots.iter().skip(1)).enumerate() {
             if let Some(entry) = self.icons.get(&tile.app.id)
                 && entry.bitmap.is_none()
+                && !self.drag.as_ref().is_some_and(|d| d.image.is_some() && d.id == tile.app.id)
             {
                 let (x, y, size) = face(index + 1, slot);
                 let pad = size * 0.14;
@@ -4561,7 +4656,7 @@ impl Dock {
         color(shade, shade, shade, alpha)
     }
 
-    fn paint_status(&self, media: &Media) -> Result<()> {
+    fn paint_status(&self, media: &Media, tray_unread: bool) -> Result<()> {
         let p = |number| (number * self.scale) as f32;
         let visuals = &self.visuals;
         let canvas = &visuals.drawing;
@@ -4750,6 +4845,9 @@ impl Dock {
         let cy = p(center_y);
         canvas.line([cx - p(5.), cy + p(2.5)], [cx, cy - p(2.5)], p(1.4), ink);
         canvas.line([cx, cy - p(2.5)], [cx + p(5.), cy + p(2.5)], p(1.4), ink);
+        if tray_unread {
+            draw_attention_dot(canvas, [cx + p(7.), cy - p(6.)], p(3.2), p(1.), ink_light);
+        }
         x += TRAY_WIDTH;
         let input_left = x + INPUT_BUTTON_LEFT;
         let input_right = x + INPUT_BUTTON_RIGHT;
@@ -5078,21 +5176,6 @@ fn draw_feathered_divider(
     let half = (0.5 * scale).max(0.5);
     canvas.fill_gradient([x - half, top_y, x + half, bot_y], half, &grad);
     Ok(())
-}
-
-fn draw_attention_dot(canvas: &Drawing, [x, y]: [f32; 2], radius: f32, rim: f32, light: bool) {
-    let outline = if light {
-        color(255, 241, 242, 248)
-    } else {
-        color(32, 20, 29, 245)
-    };
-    let outer = radius + rim;
-    canvas.tile([x - outer, y - outer, x + outer, y + outer], outer, outline);
-    canvas.tile(
-        [x - radius, y - radius, x + radius, y + radius],
-        radius,
-        color(249, 75, 93, 255),
-    );
 }
 
 fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y: f32, scale: f32) {
@@ -5866,8 +5949,14 @@ pub fn run(options: &Options) -> Result<String> {
                     dirty |= dock.settle_popup_hover(elapsed);
                 }
             }
+            dirty |= dock.poll_dock_drag(now, &media)?;
             dirty |= dock.poll_tray_drag(&media)?;
             dirty |= dock.poll_popups(now, options.duration.is_some())?;
+            if std::mem::take(&mut dock.reload_tray) && dock.tray_popup.is_some() {
+                dock.refresh(&media, None)?;
+                dock.show_tray_overflow(&media)?;
+                dirty = true;
+            }
             if dock.popup_open() {
                 if dock.caption.as_ref().is_some_and(|caption| caption.origin.is_some()) {
                     dock.hide_caption();
@@ -6141,6 +6230,7 @@ pub fn run(options: &Options) -> Result<String> {
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                     panel.down(mouse_point(&message), dock.editable && message.message == WM_LBUTTONDOWN)?;
+                    dock.dismiss_menu();
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
                     dock.finish_tray_press(mouse_point(&message), message.message == WM_RBUTTONUP, &media)?;
@@ -6232,20 +6322,21 @@ pub fn run(options: &Options) -> Result<String> {
                 && tile.app.id != shell::RECYCLE_ID
             {
                 let app = tile.app.clone();
-                if !dock.launch_app(app, false) {
+                if !dock.launch_app(app, true) {
                     dock.tip("无法新开窗口");
                 }
                 dock.paint(&media)?;
             }
         } else if message.hwnd == dock.surface.0 && message.message == WM_LBUTTONDOWN {
             let point = mouse_point(&message);
+            dock.suppress_left_click = false;
             if dock.menu.is_some() || dock.submenu.is_some() {
                 dock.dismiss_menu();
                 dock.suppress_left_click = true;
                 dock.paint(&media)?;
             } else if (dock.quick.is_some()
                 || dock.status_popup.is_some()
-                || dock.tray_popup.is_some())
+                || (dock.tray_popup.is_some() && !dock.pointer(point).0.is_some_and(|i| i > 1)))
                 && dock.control_at(point).is_none()
             {
                 dock.dismiss_quick();
@@ -6292,10 +6383,12 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
             }
         } else if message.message == WM_KEYDOWN && message.wParam.0 as u32 == 0x1b {
-            if dock.drag.take().is_some() {
-                let _ = unsafe { ReleaseCapture() };
-                dock.paint(&media)?;
+            if dock.tray_popup.is_some() && dock.menu.is_some() {
+                dock.dismiss_menu();
+                continue;
             }
+            dock.cancel_dock_drag();
+            dock.paint(&media)?;
             dock.dismiss_preview();
             dock.preview_suppressed_slot = dock.hovered.map(|(index, _)| index);
             dock.dismiss_menu();

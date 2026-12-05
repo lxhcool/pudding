@@ -28,7 +28,7 @@ use windows::{
             },
         },
         UI::{
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
+            Input::KeyboardAndMouse::{GetAsyncKeyState, IsWindowEnabled, VK_LBUTTON},
             WindowsAndMessaging::*,
         },
     },
@@ -215,6 +215,69 @@ impl Drop for Window {
     }
 }
 
+/// The layered window retains its pixels after upload. Moving it needs no repaint.
+pub struct DragImage {
+    window: Window,
+    size: i32,
+    point: POINT,
+}
+
+impl DragImage {
+    pub fn show(
+        instance: HINSTANCE, point: POINT, size: i32, icon: Option<HICON>, name: &str, light: bool,
+    ) -> Result<Self> {
+        let window = Window::new(instance, w!("Pudding Drag Icon"), WS_EX_LAYERED | WS_EX_TRANSPARENT)?;
+        let mut canvas = Drawing::new(size, size)?;
+        let n = size as f32;
+        let bounds = [n * 0.04, n * 0.03, n * 0.96, n * 0.95];
+        let radius = n * 0.23;
+        canvas.begin(None, color(0, 0, 0, 0))?;
+        canvas.tile([bounds[0], n * 0.07, bounds[2], n * 0.99], radius, color(0, 0, 0, 55));
+        canvas.tile(bounds, radius, if light { color(249, 250, 251, 245) } else { color(47, 49, 54, 245) });
+        let mut native = None;
+        if let Some(icon) = icon {
+            if let Ok(image) = canvas.cropped_icon_bitmap(icon) {
+                let pixels = unsafe { image.bitmap.GetPixelSize() };
+                let factor = n * 0.75 / pixels.width.max(pixels.height).max(1) as f32;
+                let (w, h) = (pixels.width as f32 * factor, pixels.height as f32 * factor);
+                canvas.bitmap(&image.bitmap, [(n-w)/2., (n-h)/2., (n+w)/2., (n+h)/2.]);
+            } else {
+                native = Some(icon);
+            }
+        } else {
+            let font = crate::popup::font(n * 0.48, 1., DWRITE_FONT_WEIGHT_MEDIUM)?;
+            unsafe { font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
+            let initial = name.chars().next().unwrap_or('•').to_string();
+            let shade = if light { 32 } else { 244 };
+            canvas.formatted_text(&initial.encode_utf16().collect::<Vec<_>>(), bounds, color(shade, shade, shade, 255), &font);
+        }
+        canvas.finish()?;
+        if let Some(icon) = native {
+            let pad = size / 8;
+            canvas.icon(icon, pad, pad, size - pad * 2);
+        }
+        let image = Self { window, size, point };
+        let origin = image.origin(point);
+        canvas.show(image.window.0, origin, None)?;
+        image.window.place(origin, size, size, HWND_TOPMOST)?;
+        Ok(image)
+    }
+
+    fn origin(&self, point: POINT) -> POINT {
+        POINT { x: point.x - self.size / 2, y: point.y - self.size * 3 / 4 }
+    }
+
+    pub fn follow(&mut self, point: POINT) {
+        if point != self.point && self.window.move_to(self.origin(point), self.size, self.size).is_ok() {
+            self.point = point;
+        }
+    }
+
+    pub fn raise(&self) {
+        let _ = self.window.place(self.origin(self.point), self.size, self.size, HWND_TOPMOST);
+    }
+}
+
 pub struct AppTile {
     pid: u32,
     pub icon: HICON,
@@ -362,14 +425,21 @@ pub fn window_icon(hwnd: HWND) -> HICON {
     }
 }
 
-pub fn activate(window: HWND) {
-    if unsafe { IsWindow(Some(window)).as_bool() } {
-        unsafe {
-            if IsIconic(window).as_bool() {
-                let _ = ShowWindowAsync(window, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(window);
+pub fn activate(window: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(window).as_bool() {
+            return false;
         }
+        if IsIconic(window).as_bool() && !ShowWindowAsync(window, SW_RESTORE).as_bool() {
+            return false;
+        }
+        let popup = GetLastActivePopup(window);
+        let target = if !IsWindowEnabled(window).as_bool() && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            window
+        };
+        SetForegroundWindow(target).as_bool() || GetForegroundWindow() == target
     }
 }
 

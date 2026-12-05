@@ -399,6 +399,21 @@ pub struct Drawing {
     bounds: RECT,
 }
 
+pub fn draw_attention_dot(canvas: &Drawing, [x, y]: [f32; 2], radius: f32, rim: f32, light: bool) {
+    let outline = if light {
+        color(255, 241, 242, 248)
+    } else {
+        color(32, 20, 29, 245)
+    };
+    let outer = radius + rim;
+    canvas.tile([x - outer, y - outer, x + outer, y + outer], outer, outline);
+    canvas.tile(
+        [x - radius, y - radius, x + radius, y + radius],
+        radius,
+        color(249, 75, 93, 255),
+    );
+}
+
 impl Drawing {
     pub fn new(width: i32, height: i32) -> Result<Self> {
         Self::with_alpha(width, height, true)

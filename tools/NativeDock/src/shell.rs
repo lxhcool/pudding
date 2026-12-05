@@ -388,7 +388,15 @@ fn snapshot(include_hidden: bool, recover_dialogs: bool) -> Vec<OpenWindow> {
                 return true.into();
             }
         }
-        let host_image = info.image.as_deref().and_then(wegame_webhelper_host);
+        if class == "vguiPopupWindow"
+            && matches!(title.as_str(), "无标题" | "無標題" | "Untitled")
+            && info.image.as_deref().and_then(file_name).is_some_and(|n| n.eq_ignore_ascii_case("steam.exe"))
+        {
+            return true.into();
+        }
+        let host_image = info.image.as_deref().and_then(|path| {
+            wegame_webhelper_host(path).or_else(|| steam_webhelper_host(path))
+        });
         let window = OpenWindow {
             handle: hwnd,
             owner: pid,
@@ -730,6 +738,24 @@ fn wegame_webhelper_host(image: &str) -> Option<String> {
         return None;
     }
     let client = folder.parent()?.join("wegame.exe");
+    client.is_file().then(|| client.to_string_lossy().into_owned())
+}
+
+fn steam_webhelper_host(image: &str) -> Option<String> {
+    let helper = Path::new(image);
+    if !helper.file_name()?.eq_ignore_ascii_case("steamwebhelper.exe") {
+        return None;
+    }
+    let arch = helper.parent()?;
+    let cef = arch.parent()?;
+    let bin = cef.parent()?;
+    if !arch.file_name()?.to_str()?.to_ascii_lowercase().starts_with("cef.win")
+        || !cef.file_name()?.eq_ignore_ascii_case("cef")
+        || !bin.file_name()?.eq_ignore_ascii_case("bin")
+    {
+        return None;
+    }
+    let client = bin.parent()?.join("steam.exe");
     client.is_file().then(|| client.to_string_lossy().into_owned())
 }
 
@@ -1303,15 +1329,7 @@ pub fn activate_running(tile: &Tile, toggle: bool) -> bool {
         }
         return true;
     }
-    if chat_tray_labels(&tile.app).is_some() {
-        return false;
-    }
-    if let Some(window) = windows.next() {
-        desktop::activate(window.handle);
-        true
-    } else {
-        false
-    }
+    windows.next().is_some_and(|window| desktop::activate(window.handle))
 }
 
 #[derive(Default)]
@@ -1328,6 +1346,55 @@ impl AppLaunch {
     }
 }
 
+fn confirm_reopened_window(app: &App) -> windows::core::Result<AppLaunch> {
+    // Tray invocation and Steam's open command acknowledge dispatch before their UI is ready.
+    for delay in [0, 80, 160, 320, 640, 800] {
+        thread::sleep(std::time::Duration::from_millis(delay));
+        if snapshot(false, true).iter().any(|w| matches_window(app, w)
+            && w.visible() && !unsafe { IsIconic(w.handle).as_bool() })
+        {
+            return Ok(AppLaunch::default());
+        }
+    }
+    Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "应用尚未显示窗口"))
+}
+
+fn reveal_main_window(window: &OpenWindow) -> bool {
+    if !window.valid() || !unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool() {
+        return false;
+    }
+    for delay in [0, 20, 50, 100] {
+        thread::sleep(std::time::Duration::from_millis(delay));
+        if window.visible() && desktop::activate(window.handle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn reopen_steam(app: &App, client: &str) -> windows::core::Result<AppLaunch> {
+    let library = snapshot(true, false).into_iter().find(|w| {
+        let mut class = [0u16; 32];
+        w.title == "Steam" && same(w.host_image.as_deref(), Some(client)) && w.valid()
+            && unsafe { GetClassNameW(w.handle, &mut class) } > 0 && string(&class) == "SDL_app"
+    });
+    if let Some(library) = library
+        && !library.visible()
+        && reveal_main_window(&library)
+    {
+        return Ok(AppLaunch::default());
+    }
+    if !crate::tray_overflow::invoke_registered_app(app) {
+        let mut command = std::process::Command::new(client);
+        if let Some(dir) = Path::new(client).parent() {
+            command.current_dir(dir);
+        }
+        let child = command.arg("steam://open/main").spawn()?;
+        let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+    }
+    confirm_reopened_window(app)
+}
+
 pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<AppLaunch> {
     if app.id.starts_with(crate::tray_overflow::PIN_PREFIX) {
         match crate::tray_overflow::invoke_pinned(app) {
@@ -1338,25 +1405,37 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
             )),
         }
     }
-    if reopen_background && let Some(player) = app.image_path.as_deref().filter(|path|
+    if !reopen_background {
+        return launch_app(app);
+    }
+    let windows = snapshot(false, true);
+    let existing = windows.iter().find(|w| matches_window(app, w) && w.visible());
+    if existing.is_some_and(|window| desktop::activate(window.handle)) {
+        return Ok(AppLaunch::default());
+    }
+    if let Some(client) = resident::image(app)
+        .filter(|path| file_name(path).is_some_and(|name| name.eq_ignore_ascii_case("steam.exe")))
+    {
+        return reopen_steam(app, client);
+    }
+    if let Some(player) = app.image_path.as_deref().filter(|path|
         file_name(path).is_some_and(|n| n.eq_ignore_ascii_case("wallpaper64.exe") || n.eq_ignore_ascii_case("wallpaper32.exe")))
     {
         crate::shell_actions::wallpaper(player, "open")?;
         return Ok(AppLaunch::default());
     }
-    if let Some(labels) = chat_tray_labels(app)
-        && (reopen_background || app_is_running(app))
-    {
+    if let Some(labels) = chat_tray_labels(app) {
         if crate::tray_overflow::invoke_chat(labels) {
-            return Ok(AppLaunch::default());
+            return confirm_reopened_window(app);
         }
-        if let Some(window) = snapshot(false, true).iter().find(|window| matches_window(app, window) && window.visible()) {
-            desktop::activate(window.handle);
+        if let Some(window) = snapshot(false, true).iter().find(|window| matches_window(app, window) && window.visible())
+            && desktop::activate(window.handle)
+        {
             return Ok(AppLaunch::default());
         }
         // A QQ process can own several large, hidden windows and a second launch
         // can open a separate login. Only the app's tray action can choose here.
-        if !reopen_background || app_is_running(app) {
+        if app_is_running(app) {
             return Err(windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "未找到应用的托盘入口",
@@ -1364,14 +1443,31 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
         }
         return launch_app(app);
     }
-    if reopen_background
-        && let Some(window) = snapshot(true, false)
-            .iter()
-            .find(|window| matches_window(app, window) && window.valid())
-        && unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool()
-    {
-        desktop::activate(window.handle);
+    if crate::tray_overflow::invoke_registered_app(app) {
         return Ok(AppLaunch::default());
+    }
+    if existing.is_some_and(OpenWindow::visible) {
+        return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "窗口未能切换到前台"));
+    }
+    // Some clients have no tray command. Require one unowned application window
+    // with a normal frame; helpers may share its process and caption.
+    let hidden = snapshot(true, false);
+    let mut candidates = hidden.iter().filter(|w| {
+        if !matches_window(app, w) || !w.valid() || w.visible() {
+            return false;
+        }
+        let ex = unsafe { GetWindowLongPtrW(w.handle, GWL_EXSTYLE) } as u32;
+        let style = unsafe { GetWindowLongPtrW(w.handle, GWL_STYLE) } as u32;
+        let frame = WS_CAPTION.0 | WS_SYSMENU.0;
+        let app_frame = (ex & WS_EX_APPWINDOW.0 != 0 && style & frame == frame)
+            || style & WS_OVERLAPPEDWINDOW.0 == WS_OVERLAPPEDWINDOW.0;
+        app_frame && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+            && unsafe { GetWindow(w.handle, GW_OWNER) }.is_err()
+    });
+    if let Some(window) = candidates.next() && candidates.next().is_none() {
+        return reveal_main_window(window).then(AppLaunch::default).ok_or_else(|| {
+            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "窗口未能切换到前台")
+        });
     }
     launch_app(app)
 }
@@ -1506,6 +1602,20 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
 mod launch_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn steam_ui_groups_with_its_client_but_games_remain_independent() {
+        let root = std::env::temp_dir().join(format!("pudding-steam-test-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let client = root.join("steam.exe");
+        std::fs::write(&client, []).unwrap();
+        let helper = root.join(r"bin\cef\cef.win64\steamwebhelper.exe");
+        assert_eq!(steam_webhelper_host(helper.to_str().unwrap()).as_deref(), client.to_str());
+        let game = root.join(r"steamapps\common\game\steamwebhelper.exe");
+        assert_eq!(steam_webhelper_host(game.to_str().unwrap()), None);
+        std::fs::remove_file(client).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn wegame_webhelper_uses_the_client_in_its_own_installation() {

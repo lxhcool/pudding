@@ -1,8 +1,8 @@
 use crate::{
     appearance::App,
     app_runtime::TRAY_TOOLTIP,
-    desktop::WindowMask,
-    graphics::CroppedIcon,
+    desktop::{DragImage, WindowMask},
+    graphics::{CroppedIcon, draw_attention_dot},
     media_control,
     popup::{self, Popup},
     shell::{self, Icon, Tile},
@@ -15,7 +15,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_SUCCESS, HWND, POINT, RECT},
+        Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, POINT, RECT},
         Graphics::DirectWrite::{
             DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
             IDWriteTextFormat,
@@ -52,6 +52,7 @@ struct TrayEntry {
     display_name: String,
     exe_path: Option<String>,
     pin: App,
+    unread: bool,
 }
 
 pub enum Action {
@@ -61,9 +62,9 @@ pub enum Action {
     Stored(String, bool),
 }
 
-enum TrayIcon {
-    Artwork(CroppedIcon),
-    Native(Icon),
+struct TrayIcon {
+    native: Icon,
+    artwork: Option<CroppedIcon>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,7 @@ enum Layout {
 }
 
 pub struct Panel {
+    instance: HINSTANCE,
     popup: Popup,
     entries: Vec<TrayEntry>,
     empty_message: &'static str,
@@ -89,6 +91,7 @@ pub struct Panel {
     pressed: Option<usize>,
     press_origin: Option<POINT>,
     drag_point: Option<POINT>,
+    drag_image: Option<DragImage>,
     hover_anim: Vec<f32>,
     last_tick: Instant,
     width: f32,
@@ -159,6 +162,7 @@ impl Panel {
         hints: &[(String, String)],
         visible: &DockApps,
         stored: &[&Tile],
+        is_unread: impl Fn(&Tile) -> bool,
     ) -> Result<Self> {
         let listed = list_entries(hints, visible);
         let empty_message = if listed.is_some() {
@@ -171,6 +175,7 @@ impl Panel {
             display_name: tile.app.name.clone(),
             exe_path: tile.app.image_path.clone(),
             pin: tile.app.clone(),
+            unread: is_unread(tile),
         }).collect();
         entries.extend(listed.unwrap_or_default());
         let (layout, width, height, cells) = tray_layout(entries.len());
@@ -197,15 +202,13 @@ impl Panel {
             let icon = stored.get(i).map(|tile| shell::icon(tile))
                 .or_else(|| entry.exe_path.as_deref().and_then(shell::file_icon));
             if let Some(icon) = icon {
-                let artwork = match popup.canvas.cropped_icon_bitmap(icon.0) {
-                    Ok(bitmap) => TrayIcon::Artwork(bitmap),
-                    Err(_) => TrayIcon::Native(icon),
-                };
-                icons.insert(i, artwork);
+                let artwork = popup.canvas.cropped_icon_bitmap(icon.0).ok();
+                icons.insert(i, TrayIcon { native: icon, artwork });
             }
         }
         let cell_count = cells.len();
         let mut panel = Self {
+            instance,
             popup,
             entries,
             empty_message,
@@ -221,6 +224,7 @@ impl Panel {
             pressed: None,
             press_origin: None,
             drag_point: None,
+            drag_image: None,
             hover_anim: vec![0.; cell_count],
             last_tick: Instant::now(),
             width,
@@ -236,6 +240,16 @@ impl Panel {
 
     pub fn contains(&self, point: POINT) -> bool {
         self.popup.local(point).is_some()
+    }
+
+    pub fn menu_anchor(&self, point: POINT) -> (POINT, i32) {
+        let top = self.hit(point).map_or(0., |i| self.cells[i][1]);
+        let gap = self.popup.pixel(3.).round() as i32;
+        let origin = self.popup.origin;
+        (POINT {
+            x: origin.x + self.popup.pixel(self.width).round() as i32 + gap,
+            y: origin.y + self.popup.pixel(top).round() as i32,
+        }, origin.x - gap)
     }
 
     pub fn tick(&mut self, now: Instant) -> Result<bool> {
@@ -292,6 +306,19 @@ impl Panel {
             .position(|bounds| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
     }
 
+    pub fn update_unread(&mut self, ids: &HashSet<&str>) -> Result<()> {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            let unread = entry.pin.in_tray && ids.contains(entry.pin.id.as_str());
+            changed |= entry.unread != unread;
+            entry.unread = unread;
+        }
+        if changed {
+            self.paint()?;
+        }
+        Ok(())
+    }
+
     pub fn turn_page(&mut self, delta: i16) -> Result<()> {
         let pages = self.entries.len().div_ceil(PAGE_SIZE);
         if pages < 2 || self.tracking_press() { return Ok(()); }
@@ -322,6 +349,7 @@ impl Panel {
     }
 
     pub fn cancel_press(&mut self) {
+        self.drag_image = None;
         self.press_origin = None;
         self.drag_point = None;
         self.pressed = None;
@@ -332,8 +360,19 @@ impl Panel {
 
     pub fn hover(&mut self, point: POINT) -> Result<bool> {
         if self.tracking_press() && (self.drag_point.is_some() || self.moved_from_press(point)) {
+            let started = self.drag_point.is_none();
             let changed = self.drag_point != Some(point);
             self.drag_point = Some(point);
+            if started && let Some(index) = self.pressed.map(|i| self.page * PAGE_SIZE + i) {
+                self.drag_image = DragImage::show(
+                    self.instance, point, self.popup.pixel(36.).round() as i32,
+                    self.icons.get(&index).map(|icon| icon.native.0),
+                    &self.entries[index].display_name, self.popup.light,
+                ).ok();
+                self.paint()?;
+            } else if let Some(image) = &mut self.drag_image {
+                image.follow(point);
+            }
             return Ok(changed);
         }
         let next = self.hit(point);
@@ -412,7 +451,7 @@ impl Panel {
                         p.tile(rect, 9., [shade, shade, shade, bg_alpha]);
                     }
                     if is_dragging {
-                        p.stroke(rect, 9., [16, 185, 129, 175]);
+                        p.stroke(rect, 9., [shade, shade, shade, 45]);
                     } else if t > 0.05 || is_pressed {
                         let border_alpha = if is_pressed {
                             if p.light { 24 } else { 34 }
@@ -437,7 +476,9 @@ impl Panel {
                     } else {
                         1. + 0.07 * t
                     };
-                    self.paint_entry_icon(index, entry, [icon_cx, cy], scale_factor, &mut icon_pass);
+                    if !is_dragging || self.drag_image.is_none() {
+                        self.paint_entry_icon(index, entry, [icon_cx, cy], scale_factor, &mut icon_pass);
+                    }
 
                     let label = if entry.display_name.is_empty() {
                         "托盘应用"
@@ -522,7 +563,7 @@ impl Panel {
                     };
                     p.tile(rect, 11., [shade, shade, shade, bg_alpha]);
                     if is_dragging {
-                        p.stroke(rect, 11., [16, 185, 129, 175]);
+                        p.stroke(rect, 11., [shade, shade, shade, 45]);
                     } else if t > 0.02 || is_pressed {
                         let border_alpha = if is_pressed {
                             if p.light { 28 } else { 38 }
@@ -540,7 +581,9 @@ impl Panel {
                         (rect[0] + rect[2]) / 2.,
                         (rect[1] + rect[3]) / 2.,
                     ];
-                    self.paint_entry_icon(start + index, entry, center, scale_factor, &mut icon_pass);
+                    if !is_dragging || self.drag_image.is_none() {
+                        self.paint_entry_icon(start + index, entry, center, scale_factor, &mut icon_pass);
+                    }
                 }
             }
         }
@@ -570,7 +613,7 @@ impl Panel {
         let scaled_icon = ICON_SIZE * scale_factor;
         let badge = centered_bounds(center, [scaled_icon; 2]);
         match self.icons.get(&index) {
-            Some(TrayIcon::Artwork(image)) => {
+            Some(TrayIcon { artwork: Some(image), .. }) => {
                 let size = unsafe { image.bitmap.GetPixelSize() };
                 let width = size.width as f32;
                 let height = size.height as f32;
@@ -583,8 +626,8 @@ impl Panel {
                 p.canvas
                     .bitmap(&image.bitmap, bounds.map(|value| p.pixel(value)));
             }
-            Some(TrayIcon::Native(icon)) => {
-                icon_pass.push((icon.0, badge[0], badge[1], scaled_icon))
+            Some(icon) => {
+                icon_pass.push((icon.native.0, badge[0], badge[1], scaled_icon))
             }
             None => {
                 let initial = entry
@@ -600,6 +643,10 @@ impl Panel {
                 );
                 p.text(&initial, badge, p.ink(), &self.badge_font);
             }
+        }
+        if entry.unread {
+            let corner = [p.pixel(center[0] + 12.), p.pixel(center[1] - 11.)];
+            draw_attention_dot(&p.canvas, corner, p.pixel(3.), p.pixel(1.), p.light);
         }
     }
 }
@@ -1305,7 +1352,7 @@ fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Option<Vec<Tr
         let display_name = clean_tooltip(&raw_name);
         let pin = tray_pin(&display_name, &reg);
         let exe_path = pin.image_path.clone().or_else(|| match_exe(&display_name, &reg, hints));
-        TrayEntry { raw_name, display_name, exe_path, pin }
+        TrayEntry { raw_name, display_name, exe_path, pin, unread: false }
     }).collect();
     let mut counts = HashMap::new();
     for entry in &entries {
@@ -1333,11 +1380,23 @@ fn list_entries(hints: &[(String, String)], visible: &DockApps) -> Option<Vec<Tr
 }
 
 pub fn invoke_pinned(app: &App) -> Option<bool> {
-    let entries = list_entries(&[], &DockApps::default())?;
     let target = app.id.strip_prefix(PIN_PREFIX)?;
-    let mut matches = entries.iter().filter(|entry| entry.pin.id == app.id || entry.raw_name.to_lowercase() == target);
+    invoke_listed(|entry| entry.pin.id == app.id || entry.raw_name.to_lowercase() == target)
+}
+
+pub(crate) fn invoke_registered_app(app: &App) -> bool {
+    let Some(path) = app.image_path.as_deref().and_then(executable_key)
+        .or_else(|| executable_key(&app.launch_item)) else { return false };
+    invoke_listed(|entry| entry.pin.image_path.as_deref().and_then(executable_key).as_ref() == Some(&path))
+        == Some(true)
+}
+
+fn invoke_listed(matches_app: impl Fn(&TrayEntry) -> bool) -> Option<bool> {
+    let bridge = TrayBridge::acquire(true);
+    let entries = list_entries(&[], &DockApps::default())?;
+    let mut matches = entries.iter().filter(|entry| matches_app(entry));
     let entry = matches.next()?;
-    Some(matches.next().is_none() && invoke_icon(&entry.raw_name))
+    Some(matches.next().is_none() && invoke_matching(|name| name.eq_ignore_ascii_case(&entry.raw_name), bridge))
 }
 
 fn find_item(automation: &IUIAutomation, matches: impl Fn(&str) -> bool) -> Option<IUIAutomationElement> {
@@ -1373,7 +1432,7 @@ fn find_item(automation: &IUIAutomation, matches: impl Fn(&str) -> bool) -> Opti
 
 fn find_item_retry(
     automation: &IUIAutomation,
-    target: &str,
+    matches: impl Fn(&str) -> bool,
     bridged: bool,
 ) -> Option<IUIAutomationElement> {
     let attempts = if bridged { 4 } else { 1 };
@@ -1381,7 +1440,7 @@ fn find_item_retry(
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(35));
         }
-        if let Some(item) = find_item(automation, |name| name.eq_ignore_ascii_case(target)) {
+        if let Some(item) = find_item(automation, &matches) {
             return Some(item);
         }
     }
@@ -1389,11 +1448,7 @@ fn find_item_retry(
 }
 
 pub(crate) fn invoke_chat(labels: &[&str]) -> bool {
-    with_automation(|automation| {
-        let item = find_item(automation, |name| chat_tooltip_matches(name, labels))?;
-        let pattern = unsafe { item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }.ok()?;
-        unsafe { pattern.Invoke() }.ok()
-    }).is_some()
+    invoke_matching(|name| chat_tooltip_matches(name, labels), TrayBridge::acquire(true))
 }
 
 fn chat_tooltip_matches(tooltip: &str, labels: &[&str]) -> bool {
@@ -1404,10 +1459,13 @@ fn chat_tooltip_matches(tooltip: &str, labels: &[&str]) -> bool {
 }
 
 pub fn invoke_icon(target: &str) -> bool {
-    let bridge = TrayBridge::acquire(true);
+    invoke_matching(|name| name.eq_ignore_ascii_case(target), TrayBridge::acquire(true))
+}
+
+fn invoke_matching(matches: impl Fn(&str) -> bool, bridge: Option<TrayBridge>) -> bool {
     let bridged = bridge.is_some();
     let ok = with_automation(|automation| {
-        let item = find_item_retry(automation, target, bridged)?;
+        let item = find_item_retry(automation, matches, bridged)?;
         if let Ok(pattern) =
             unsafe { item.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
         {
@@ -1427,7 +1485,7 @@ pub fn context_icon(target: &str) -> bool {
     let bridge = TrayBridge::acquire(false);
     let bridged = bridge.is_some();
     let ok = with_automation(|automation| {
-        let item = find_item_retry(automation, target, bridged)?;
+        let item = find_item_retry(automation, |name| name.eq_ignore_ascii_case(target), bridged)?;
         if unsafe { item.SetFocus() }.is_ok() {
             std::thread::sleep(Duration::from_millis(30));
             let key = |up: bool| INPUT {
