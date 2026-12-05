@@ -20,15 +20,7 @@ pub const POPUP_GAP: f64 = 8.;
 pub const OPEN_DURATION: Duration = Duration::from_millis(185);
 pub const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const OPEN_OFFSET_UP: f32 = 12.;
-const OPEN_OFFSET_RIGHT: f32 = 10.;
 const CLOSE_OFFSET_UP: f32 = 9.;
-const CLOSE_OFFSET_RIGHT: f32 = 7.;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RevealDirection {
-    Up,
-    Right,
-}
 
 #[derive(Clone, Copy)]
 enum MotionPhase {
@@ -67,7 +59,7 @@ pub struct Popup {
     pub light: bool,
     status_tint: Option<[u8; 4]>,
     embedded: bool,
-    direction: RevealDirection,
+    slide_up: bool,
     motion: MotionPhase,
     shown: bool,
 }
@@ -108,7 +100,7 @@ impl Popup {
             light,
             status_tint,
             embedded: false,
-            direction: RevealDirection::Up,
+            slide_up: true,
             motion: MotionPhase::Unshown,
             shown: false,
         })
@@ -153,14 +145,23 @@ impl Popup {
             light,
             status_tint: None,
             embedded: true,
-            direction: RevealDirection::Up,
+            slide_up: true,
             motion: MotionPhase::Open,
             shown: true,
         })
     }
 
-    pub fn set_direction(&mut self, direction: RevealDirection) {
-        self.direction = direction;
+    pub fn fade_in_place(&mut self, origin: POINT) {
+        self.origin = origin;
+        self.slide_up = false;
+    }
+
+    pub fn bounds(&self) -> RECT {
+        let (width, height) = pixels(self.width, self.height, self.scale);
+        RECT {
+            left: self.origin.x, top: self.origin.y,
+            right: self.origin.x + width, bottom: self.origin.y + height,
+        }
     }
 
     pub fn place_above(&mut self, anchor: POINT, work: RECT, align_right: bool) {
@@ -284,22 +285,12 @@ impl Popup {
 
     fn motion_state(&self, now: Instant) -> (f32, f32) {
         match self.motion {
-            MotionPhase::Unshown => {
-                let start = match self.direction {
-                    RevealDirection::Up => OPEN_OFFSET_UP,
-                    RevealDirection::Right => -OPEN_OFFSET_RIGHT,
-                };
-                (start, 0.)
-            }
+            MotionPhase::Unshown => (OPEN_OFFSET_UP, 0.),
             MotionPhase::Opening { started } => {
                 let t = (now.saturating_duration_since(started).as_secs_f32()
                     / OPEN_DURATION.as_secs_f32())
                 .clamp(0., 1.);
-                let start = match self.direction {
-                    RevealDirection::Up => OPEN_OFFSET_UP,
-                    RevealDirection::Right => -OPEN_OFFSET_RIGHT,
-                };
-                let offset = start * (1. - ease_out_cubic(t));
+                let offset = OPEN_OFFSET_UP * (1. - ease_out_cubic(t));
                 let alpha = ease_out_cubic((t / 0.72).min(1.));
                 (offset, alpha)
             }
@@ -313,11 +304,7 @@ impl Popup {
                     / CLOSE_DURATION.as_secs_f32())
                 .clamp(0., 1.);
                 let eased = ease_out_quad(t);
-                let target = match self.direction {
-                    RevealDirection::Up => CLOSE_OFFSET_UP,
-                    RevealDirection::Right => -CLOSE_OFFSET_RIGHT,
-                };
-                let offset = from_offset + (target - from_offset) * eased;
+                let offset = from_offset + (CLOSE_OFFSET_UP - from_offset) * eased;
                 let alpha = from_alpha * (1. - eased);
                 (offset, alpha)
             }
@@ -353,17 +340,10 @@ impl Popup {
         } else {
             (offset, alpha)
         };
-        let shift = (offset * self.scale).round() as i32;
-        let origin = match self.direction {
-            RevealDirection::Up => POINT {
-                x: self.origin.x,
-                y: self.origin.y + shift,
-            },
-            RevealDirection::Right => POINT {
-                x: self.origin.x + shift,
-                y: self.origin.y,
-            },
-        };
+        let mut origin = self.origin;
+        if self.slide_up {
+            origin.y += (offset * self.scale).round() as i32;
+        }
         let alpha_byte = (alpha * 255.).round().clamp(1., 255.) as u8;
         let (width, height) = pixels(self.width, self.height, self.scale);
         if let Some(glass) = &self.glass {

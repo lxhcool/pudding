@@ -242,14 +242,10 @@ impl Panel {
         self.popup.local(point).is_some()
     }
 
-    pub fn menu_anchor(&self, point: POINT) -> (POINT, i32) {
+    pub fn menu_anchor(&self, point: POINT) -> (POINT, RECT) {
         let top = self.hit(point).map_or(0., |i| self.cells[i][1]);
-        let gap = self.popup.pixel(3.).round() as i32;
         let origin = self.popup.origin;
-        (POINT {
-            x: origin.x + self.popup.pixel(self.width).round() as i32 + gap,
-            y: origin.y + self.popup.pixel(top).round() as i32,
-        }, origin.x - gap)
+        (POINT { x: origin.x, y: origin.y + self.popup.pixel(top).round() as i32 }, self.popup.bounds())
     }
 
     pub fn tick(&mut self, now: Instant) -> Result<bool> {

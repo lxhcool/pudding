@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "pudding-native-dock"
-version = "0.1.261"
+version = "0.1.262"
 dependencies = [
  "aes",
  "base64",

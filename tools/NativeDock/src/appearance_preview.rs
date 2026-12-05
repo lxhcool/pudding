@@ -2855,10 +2855,10 @@ impl Dock {
             }
             Action::Stored(id, context) => {
                 if context {
-                    let (anchor, left) = panel.menu_anchor(point);
+                    let (anchor, parent) = panel.menu_anchor(point);
                     self.dismiss_menu();
                     let mut menu = Menu::open(self.instance, menus::stored_app(id), self.scale as f32,
-                        self.light, self.screen, anchor, false, Some(left))?;
+                        self.light, self.screen, anchor, false, Some(parent))?;
                     menu.paint(|_| None)?;
                     self.menu = Some(menu);
                 } else {
@@ -3033,7 +3033,7 @@ impl Dock {
 
     fn choose_menu(&mut self, choice: Option<Selection>) -> Result<()> {
         match choice {
-            Some(Selection::Submenu(rows, point, parent_left)) => {
+            Some(Selection::Submenu(rows, point, parent)) => {
                 let mut menu = Menu::open(
                     self.instance,
                     rows,
@@ -3042,7 +3042,7 @@ impl Dock {
                     self.work,
                     point,
                     true,
-                    Some(parent_left),
+                    Some(parent),
                 )?;
                 menu.paint(|_| None)?;
                 self.submenu = Some(menu);

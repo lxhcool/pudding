@@ -455,7 +455,7 @@ pub fn app(tile: &Tile, pinned: bool, exiting: bool) -> Vec<Item> {
 
 pub enum Selection {
     Action(Action),
-    Submenu(Vec<Item>, POINT, i32),
+    Submenu(Vec<Item>, POINT, RECT),
 }
 
 pub struct Menu {
@@ -472,6 +472,57 @@ pub struct Menu {
 }
 
 const MENU_PADDING: f32 = 7.;
+const SUBMENU_GAP: f32 = 6.;
+
+fn submenu_bounds(work: RECT, parent: RECT, row_y: i32, width: i32, height: i32, gap: i32) -> RECT {
+    let width = width.min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    let right = (work.right - parent.right - gap).max(0);
+    let left = (parent.left - work.left - gap).max(0);
+    let above = (parent.top - work.top - gap).max(0);
+    let below = (work.bottom - parent.bottom - gap).max(0);
+
+    // On a narrow display, use the space above or below before truncating labels.
+    if right.max(left) < width && (above.max(below) >= height || right.max(left) == 0) {
+        let height = height.min(above.max(below));
+        let x = parent.left.clamp(work.left, work.right - width);
+        let y = if above >= height { parent.top - gap - height } else { parent.bottom + gap };
+        return RECT { left: x, top: y, right: x + width, bottom: y + height };
+    }
+
+    let width = width.min(right.max(left));
+    let x = if right >= width { parent.right + gap } else { parent.left - gap - width };
+    let y = row_y.clamp(work.top, work.bottom - height);
+    RECT { left: x, top: y, right: x + width, bottom: y + height }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
+        RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn submenu_keeps_its_gap_on_either_side_and_at_the_work_area_edge() {
+        let work = rect([-800, 0, 0, 600]);
+        let parent = rect([-570, 100, -370, 360]);
+        assert_eq!(submenu_bounds(work, parent, 200, 180, 120, 9), rect([-361, 200, -181, 320]));
+        let parent = rect([-240, 380, -40, 560]);
+        assert_eq!(submenu_bounds(work, parent, 510, 180, 120, 9), rect([-429, 480, -249, 600]));
+    }
+
+    #[test]
+    fn narrow_work_area_uses_free_space_without_covering_the_parent() {
+        let work = rect([0, 0, 400, 600]);
+        let parent = rect([80, 260, 300, 600]);
+        assert_eq!(submenu_bounds(work, parent, 300, 200, 120, 6), rect([80, 134, 280, 254]));
+        let work = rect([0, 0, 400, 220]);
+        let parent = rect([100, 20, 260, 210]);
+        assert_eq!(submenu_bounds(work, parent, 140, 180, 120, 6), rect([266, 100, 400, 220]));
+    }
+}
 
 impl Menu {
     pub fn open(
@@ -482,7 +533,7 @@ impl Menu {
         work: RECT,
         anchor: POINT,
         simple: bool,
-        parent_left: Option<i32>,
+        parent: Option<RECT>,
     ) -> Result<Self> {
         let normal = popup::font(13., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let heading = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -511,13 +562,20 @@ impl Menu {
             })
             .fold(if simple { 148. } else { 173.333 }, f32::max)
             .min(340.);
-        let available_bottom = if parent_left.is_some() {
+        let available_bottom = if parent.is_some() {
             work.bottom
         } else {
             anchor.y
         };
         let height = (rows.iter().map(Item::height).sum::<f32>() + 2. * MENU_PADDING)
             .min(((available_bottom - work.top) as f32 / scale).max(40.));
+        let bounds = parent.map(|parent| submenu_bounds(
+            work, parent, anchor.y, (width * scale).round() as i32,
+            (height * scale).round() as i32, (SUBMENU_GAP * scale).round() as i32,
+        ));
+        let (width, height) = bounds.map_or((width, height), |r| (
+            (r.right - r.left) as f32 / scale, (r.bottom - r.top) as f32 / scale,
+        ));
         let mut popup = Popup::new(
             instance,
             w!("Pudding Rust Context Menu"),
@@ -527,17 +585,10 @@ impl Menu {
             light,
             None,
         )?;
-        popup.place_above(anchor, work, false);
-        if let Some(parent_left) = parent_left {
-            popup.set_direction(popup::RevealDirection::Right);
-            let width = popup.pixel(width).round() as i32;
-            if anchor.x + width > work.right && parent_left - width >= work.left {
-                popup.origin.x = parent_left - width;
-            }
-            popup.origin.y = anchor.y.clamp(
-                work.top,
-                (work.bottom - popup.pixel(height).round() as i32).max(work.top),
-            );
+        if let Some(r) = bounds {
+            popup.fade_in_place(POINT { x: r.left, y: r.top });
+        } else {
+            popup.place_above(anchor, work, false);
         }
         let mut view = Self {
             popup,
@@ -629,10 +680,10 @@ impl Menu {
             Some(Selection::Submenu(
                 row.submenu.clone(),
                 POINT {
-                    x: self.popup.origin.x + self.popup.pixel(self.popup.width).round() as i32 - 2,
+                    x: self.popup.origin.x,
                     y: self.popup.origin.y + self.popup.pixel(y - MENU_PADDING).round() as i32,
                 },
-                self.popup.origin.x + 2,
+                self.popup.bounds(),
             ))
         } else {
             row.action.clone().map(Selection::Action)
