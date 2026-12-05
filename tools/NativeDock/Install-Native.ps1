@@ -6,205 +6,48 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $published = (Resolve-Path -LiteralPath $PublishedDirectory).Path
-$source = Join-Path $published 'Pudding.exe'
-$local = [Environment]::GetFolderPath('LocalApplicationData')
-$desktop = [Environment]::GetFolderPath('DesktopDirectory')
-$shortcut = Join-Path $desktop 'Pudding.lnk'
-$product = Join-Path $local 'Pudding'
-$installed = Join-Path $product "app-rust-$Version"
-$target = Join-Path $installed 'Pudding.exe'
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$runName = 'PuddingDock'
 
-if ([Diagnostics.FileVersionInfo]::GetVersionInfo($source).ProductVersion -ne $Version) {
-    throw 'The publish output does not match the requested version.'
-}
-
-if (-not ('PuddingDeploymentWindow' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class PuddingDeploymentWindow {
-    private delegate bool WindowVisitor(IntPtr window, IntPtr state);
-    [DllImport("user32.dll")] private static extern bool EnumWindows(WindowVisitor visitor, IntPtr state);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder text, int size);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr window, StringBuilder text, int size);
-    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
-    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
-    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam, uint flags, uint timeout, out UIntPtr result);
-    public static IntPtr[] Find(string title, bool visibleOnly) {
-        var matches = new List<IntPtr>();
-        var text = new StringBuilder(128);
-        EnumWindows(delegate(IntPtr window, IntPtr state) {
-            if (visibleOnly && !IsWindowVisible(window)) return true;
-            GetClassName(window, text, text.Capacity);
-            if (text.ToString() != "PuddingNativeDockPrototype") return true;
-            GetWindowText(window, text, text.Capacity);
-            if (text.ToString() == title) matches.Add(window);
-            return true;
-        }, IntPtr.Zero);
-        return matches.ToArray();
-    }
-    public static uint Owner(IntPtr window) {
-        uint process;
-        GetWindowThreadProcessId(window, out process);
-        return process;
-    }
-    public static bool Ready(IntPtr window, uint process) {
-        UIntPtr result;
-        return Owner(window) == process && SendMessageTimeout(window, 0, UIntPtr.Zero, IntPtr.Zero, 2, 250, out result) != IntPtr.Zero;
-    }
-    public static bool Close(IntPtr window, uint process) {
-        return Owner(window) == process && PostMessage(window, 0x10, UIntPtr.Zero, IntPtr.Zero);
-    }
-}
-'@
-}
-
-$shell = New-Object -ComObject WScript.Shell
-$priorTarget = if (Test-Path -LiteralPath $shortcut) { $shell.CreateShortcut($shortcut).TargetPath }
-$startup = Get-ItemPropertyValue -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue
-$startupEnabled = $startup -is [string] -and $startup.Length -gt 0
-$backup = Join-Path $product ('rollback-' + $Version + '-' + [guid]::NewGuid().ToString('N').Substring(0,8))
-[void](New-Item -ItemType Directory -Path $installed -Force)
-[void](New-Item -ItemType Directory -Path $backup -Force)
-$backupLink = Join-Path $backup 'Pudding.lnk'
-if (Test-Path -LiteralPath $shortcut) {
-    Copy-Item -LiteralPath $shortcut -Destination $backupLink
-}
-[pscustomobject]@{ Target = $priorTarget; Startup = $startup } |
-    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $backup 'previous.json') -Encoding UTF8
-
-function Start-PuddingCommand([string]$file, [string]$argument) {
-    $info = [Diagnostics.ProcessStartInfo]::new($file, $argument)
-    $info.UseShellExecute = $false
-    $info.CreateNoWindow = $true
-    $info.WorkingDirectory = Split-Path -Parent $file
-    [Diagnostics.Process]::Start($info)
-}
-
-function Same-Executable([string]$first, [string]$second) {
-    if (!$first -or !$second -or !(Test-Path -LiteralPath $first) -or !(Test-Path -LiteralPath $second)) {
-        return $false
-    }
-    if ($first -eq $second) { return $true }
-    return (Get-FileHash -LiteralPath $first).Hash -eq (Get-FileHash -LiteralPath $second).Hash
-}
-
-function Get-PuddingRuntime {
-    foreach ($window in [PuddingDeploymentWindow]::Find('Pudding Rust Runtime', $false)) {
-        $owner = [PuddingDeploymentWindow]::Owner($window)
-        if (!$owner) { continue }
-        $process = Get-Process -Id $owner -ErrorAction SilentlyContinue
-        if ($process) { [pscustomobject]@{ Window = $window; Process = $process } }
-    }
-}
-
-function Stop-PuddingRuntime($runtime) {
-    $process = $runtime.Process
-    foreach ($window in [PuddingDeploymentWindow]::Find('Pudding Dock', $false)) {
-        if ([PuddingDeploymentWindow]::Close($window, $process.Id)) { break }
-    }
-    if (!$process.WaitForExit(8000)) {
-        throw "Pudding did not exit after a close request (PID $($process.Id), $($process.Path))."
-    }
-}
-
-$previous = Get-PuddingRuntime | Select-Object -First 1
-$previousPath = if ($previous) { $previous.Process.Path }
-if ($previous) {
-    $installPattern = '^' + [regex]::Escape($product) + '\\app-rust-\d+\.\d+\.\d+\\Pudding\.exe$'
-    if (!$previousPath -or ($previousPath -ne $priorTarget -and $previousPath -notmatch $installPattern)) {
-        throw "A different Pudding instance owns the runtime (PID $($previous.Process.Id), $previousPath)."
-    }
-    Stop-PuddingRuntime $previous
-}
-
-$dockExpected = $true
-$preferences = Join-Path $product 'preferences.json'
-if (Test-Path -LiteralPath $preferences) {
-    try {
-        $prefs = Get-Content -LiteralPath $preferences -Raw | ConvertFrom-Json
-        if ($prefs.DockEnabled -is [bool]) { $dockExpected = $prefs.DockEnabled }
-    } catch {
-        Write-Verbose 'Could not read the saved Dock enabled state. Using the application default.'
-    }
-}
-
-$modified = $false
+# Packaged callers can see private copies of both LocalAppData and HKCU\Run.
+# Stage outside AppData and let a local Windows process perform the whole
+# install, including launching the shortcut and checking the sign-in entry.
+$profileDirectory = [Environment]::GetFolderPath('UserProfile')
+$stage = Join-Path $profileDirectory ('.pudding-install-' + [guid]::NewGuid().ToString('N'))
+$worker = $null
+[void](New-Item -ItemType Directory -Path $stage)
 try {
-    Copy-Item -LiteralPath $source -Destination $target -Force
-    Copy-Item -LiteralPath (Join-Path $published 'dock-style.json') -Destination $installed -Force
-    if (!(Same-Executable $source $target)) { throw 'The installed executable differs from the packaged file.' }
-
-    $entry = $shell.CreateShortcut($shortcut)
-    $entry.TargetPath = $target
-    $entry.WorkingDirectory = $installed
-    $entry.Arguments = ''
-    $entry.IconLocation = "$target,0"
-    $entry.Description = 'Pudding'
-    $modified = $true
-    $entry.Save()
-    if ($startupEnabled) {
-        Set-ItemProperty -LiteralPath $runKey -Name $runName -Value ('"' + $target + '" --background')
-    }
-    if ($shell.CreateShortcut($shortcut).TargetPath -ne $target) {
-        throw 'The desktop shortcut did not save the installed target.'
+    $installer = 'Install-NativeDesktop.ps1'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $installer) -Destination $stage
+    foreach ($file in 'Pudding.exe', 'dock-style.json') {
+        Copy-Item -LiteralPath (Join-Path $published $file) -Destination $stage
     }
 
-    $launch = [Diagnostics.ProcessStartInfo]::new($shortcut)
-    $launch.UseShellExecute = $true
-    $launcher = [Diagnostics.Process]::Start($launch)
-    $native = $null
-    $dockVisible = $false
-    $deadline = [DateTime]::UtcNow.AddSeconds(20)
-    do {
-        $native = Get-PuddingRuntime | Where-Object { $_.Process.Path -eq $target -and
-            [PuddingDeploymentWindow]::Ready($_.Window, $_.Process.Id) } | Select-Object -First 1
-        if ($native) {
-            $dockVisible = $null -ne ([PuddingDeploymentWindow]::Find('Pudding Dock', $true) |
-                Where-Object { [PuddingDeploymentWindow]::Owner($_) -eq $native.Process.Id } | Select-Object -First 1)
-            if ($dockExpected -eq $dockVisible) { break }
-        } elseif ($launcher -and $launcher.HasExited -and $launcher.ExitCode -ne 0) {
-            throw "The desktop shortcut process exited with code $($launcher.ExitCode)."
-        }
-        Start-Sleep -Milliseconds 125
-    } while ([DateTime]::UtcNow -lt $deadline)
-    if (!$native) {
-        $active = Get-PuddingRuntime | Select-Object -First 1
-        if ($active -and $active.Process.Path -ne $target) {
-            throw "The shortcut reached a different running Pudding: $($active.Process.Path)."
-        }
-        throw "The desktop shortcut did not start a responsive Pudding runtime at $target."
+    $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $sessionId = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    $command = '"{0}" -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{1}" -UserSid {2} -SessionId {3} -Version {4}' -f
+        $powershell, (Join-Path $stage $installer), $sid, $sessionId, $Version
+    $startupInfo = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+    $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+        CommandLine = $command
+        CurrentDirectory = $stage
+        ProcessStartupInformation = $startupInfo
     }
-    if ($dockExpected -ne $dockVisible) { throw 'The installed Dock did not match the saved enabled state.' }
-    [pscustomobject]@{
-        ProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($target).ProductVersion
-        Shortcut = $shortcut
-        InstalledExecutable = $target
-        DesktopLaunchVerified = $true
-        DockVisible = $dockVisible
-        StartupPreserved = (!$startupEnabled -or ((Get-ItemPropertyValue -LiteralPath $runKey -Name $runName) -eq ('"' + $target + '" --background')))
-        PreviousVersionBackup = $backup
-    }
-} catch {
-    if ($modified) {
-        $newRuntime = Get-PuddingRuntime | Where-Object { $_.Process.Path -eq $target } | Select-Object -First 1
-        if ($newRuntime) {
-            try { Stop-PuddingRuntime $newRuntime } catch { Write-Warning $_ }
+    if ($created.ReturnValue -ne 0) { throw "Windows could not start the desktop installer (code $($created.ReturnValue))." }
+    $worker = Get-Process -Id $created.ProcessId -ErrorAction SilentlyContinue
+    if ($worker) { $worker.WaitForExit() }
+
+    $errorFile = Join-Path $stage 'error.txt'
+    if (Test-Path -LiteralPath $errorFile) { throw (Get-Content -LiteralPath $errorFile -Raw) }
+    $result = Join-Path $stage 'result.xml'
+    if (!(Test-Path -LiteralPath $result)) { throw 'The desktop installer exited without confirming the installation.' }
+    Import-Clixml -LiteralPath $result
+} finally {
+    if (!$worker -or $worker.HasExited) {
+        foreach ($file in 'Install-NativeDesktop.ps1', 'Pudding.exe', 'dock-style.json', 'error.txt', 'result.xml') {
+            $path = Join-Path $stage $file
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
         }
-        if (Test-Path -LiteralPath $backupLink) {
-            Copy-Item -LiteralPath $backupLink -Destination $shortcut -Force
-        } elseif (Test-Path -LiteralPath $shortcut) {
-            Remove-Item -LiteralPath $shortcut
-        }
-        if ($startupEnabled) { Set-ItemProperty -LiteralPath $runKey -Name $runName -Value $startup }
+        [IO.Directory]::Delete($stage)
     }
-    if ($previousPath -and (Test-Path -LiteralPath $previousPath) -and !(Get-PuddingRuntime)) {
-        [void](Start-PuddingCommand $previousPath '--background')
-    }
-    throw
+    if ($worker) { $worker.Dispose() }
 }
