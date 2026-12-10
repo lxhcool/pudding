@@ -30,6 +30,7 @@ mod start_placement;
 mod status_panels;
 mod taskbar;
 mod tray_overflow;
+mod tray_notifications;
 mod unread_badge;
 
 use audio::Audio;

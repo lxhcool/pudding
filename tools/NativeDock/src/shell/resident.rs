@@ -48,7 +48,7 @@ pub(super) fn product(path: &str) -> Option<Product> {
     value
 }
 
-pub(super) fn image(app: &App) -> Option<&str> {
+pub(crate) fn image(app: &App) -> Option<&str> {
     app.image_path
         .as_deref()
         .filter(|p| absolute_executable(p))

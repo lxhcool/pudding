@@ -20,7 +20,7 @@ use crate::{
     shell_actions,
     spectrum::BANDS,
     status_panels::{self, Kind as StatusKind, NoticeKey},
-    taskbar,
+    taskbar, tray_overflow::{self, NativeMenu, NativeMenuAnchor},
     unread_badge::WeChatBadge,
 };
 use std::{
@@ -57,8 +57,8 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_DOWN,
-                VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_UP,
+                GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_DOWN,
+                VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_UP,
             },
             Shell::{DragAcceptFiles, HDROP},
             WindowsAndMessaging::*,
@@ -612,6 +612,7 @@ struct Dock {
     start_mouse_down: bool,
     suppress_left_click: bool,
     menu_slot: Option<usize>,
+    tray_menu: Option<NativeMenu>,
     launches: shell::Launches,
     icons: HashMap<String, TileIcon>,
     layout: Layout,
@@ -1054,6 +1055,7 @@ impl Dock {
             start_mouse_down: false,
             suppress_left_click: false,
             menu_slot: None,
+            tray_menu: None,
             launches: shell::Launches::default(),
             icons: HashMap::new(),
             layout,
@@ -1906,6 +1908,7 @@ impl Dock {
             self.preview.hide();
             self.hovered = None;
             self.preview_suppressed_slot = None;
+            self.reload_tray |= self.tray_popup.is_some();
         }
         if tiles_changed {
             self.all_tiles = tiles;
@@ -2321,7 +2324,7 @@ impl Dock {
                     let _ = self.open_main(Feature::Dock);
                 }
                 Some(index) if self.tiles[index - 1].app.id == shell::OVERFLOW_ID => {
-                    let _ = self.open_context(Some(index), screen_point);
+                    let _ = self.open_context(Some(index), screen_point, false);
                 }
                 Some(index) => {
                     self.dismiss_preview();
@@ -2831,7 +2834,7 @@ impl Dock {
         }
     }
 
-    fn finish_tray_press(&mut self, point: POINT, right: bool, media: &Media) -> Result<()> {
+    fn finish_tray_press(&mut self, point: POINT, right: bool, shift: bool, media: &Media) -> Result<()> {
         use crate::tray_overflow::Action;
         let Some(panel) = self.tray_popup.as_mut() else { return Ok(()) };
         let Some(action) = panel.release(point, right) else { return Ok(()) };
@@ -2848,32 +2851,63 @@ impl Dock {
                     self.tip("未能保存固定应用");
                 }
             }
-            Action::Stored(id, context) => {
-                if context {
-                    let (anchor, parent) = panel.menu_anchor(point);
+            Action::Stored(id) => {
+                self.dismiss_tray();
+                self.menu_action(MenuAction::OpenApp(id))?;
+            }
+            Action::LeftClick(target, cell) => {
+                self.dismiss_tray();
+                self.launches.submit(format!("tray:left:{}", target.name), move || target.click(point, cell));
+            }
+            Action::Context(entry) => {
+                let (anchor, parent) = panel.menu_anchor(point);
+                let panel_hwnd = panel.hwnd();
+                if !shift && let Some(target) = entry.target.clone() {
+                    let previous = self.tray_menu.take();
                     self.dismiss_menu();
-                    let mut menu = Menu::open(self.instance, menus::stored_app(id), self.scale as f32,
-                        self.light, self.screen, anchor, false, menus::Placement::Beside(parent))?;
-                    menu.paint(|_| None)?;
-                    self.menu = Some(menu);
+                    if let Some(previous) = previous {
+                        previous.cancel(panel_hwnd);
+                    }
+                    let menu_point = tray_overflow::icon_menu_point(entry.cell);
+                    if self.open_native_tray_menu(
+                        target,
+                        menu_point,
+                        entry.cell,
+                        NativeMenuAnchor::Beside(parent),
+                    ) {
+                        return Ok(());
+                    }
+                }
+                let work = monitor_info_at(point).0;
+                let exit_image = entry.stored.as_ref().and_then(|id| {
+                    self.all_tiles.iter().find(|tile| tile.app.id == *id)
+                        .and_then(tray_overflow::stored_exit_image)
+                }).or(entry.exit_image);
+                let exiting = exit_image.as_ref().is_some_and(|image| self.exiting.contains_key(image));
+                let open = if let Some(id) = &entry.stored {
+                    Some(MenuAction::OpenApp(id.clone()))
                 } else {
-                    self.dismiss_tray();
-                    self.menu_action(MenuAction::OpenApp(id))?;
+                    entry.target.map(|target| MenuAction::OpenTrayIcon(target, entry.cell))
+                };
+                let rows = menus::tray_app(&entry.name, entry.image.as_deref(), open, entry.stored, exit_image, exiting);
+                if !rows.is_empty() {
+                    self.open_tray_menu(rows, anchor, parent, work)?;
                 }
             }
-            Action::LeftClick(name) => {
-                self.dismiss_tray();
-                self.launches.submit(format!("tray:left:{name}"), move || {
-                    crate::tray_overflow::invoke_icon(&name)
-                });
-            }
-            Action::RightClick(name) => {
-                self.dismiss_menu();
-                self.launches.submit(format!("tray:right:{name}"), move || {
-                    crate::tray_overflow::context_icon(&name)
-                });
-            }
         }
+        Ok(())
+    }
+
+    fn open_tray_menu(&mut self, rows: Vec<menus::Item>, anchor: POINT, parent: RECT, work: RECT) -> Result<()> {
+        let previous = self.tray_menu.take();
+        self.dismiss_menu();
+        let mut menu = Menu::open(self.instance, rows, self.scale as f32,
+            self.light, work, anchor, false, menus::Placement::Beside(parent))?;
+        menu.paint(|_| None)?;
+        if let Some(previous) = previous {
+            previous.cancel(menu.hwnd());
+        }
+        self.menu = Some(menu);
         Ok(())
     }
 
@@ -2881,19 +2915,28 @@ impl Dock {
         let Some(panel) = self.tray_popup.as_mut().filter(|p| p.tracking_press()) else {
             return Ok(false);
         };
-        if unsafe { GetCapture() } != panel.hwnd()
-            || unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
+        if unsafe { GetAsyncKeyState(i32::from(VK_ESCAPE.0)) } < 0 {
             panel.cancel_press();
             panel.paint()?;
             return Ok(true);
         }
         let mut point = POINT::default();
         unsafe { GetCursorPos(&mut point)? };
+        // Inside the popup, the queued mouse-up carries the actual release coordinates.
+        // A later cursor sample can already be on a different row.
+        if panel.contains(point) && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
+            return Ok(false);
+        }
+        if unsafe { GetCapture() } != panel.hwnd() && !panel.contains(point) {
+            panel.cancel_press();
+            panel.paint()?;
+            return Ok(true);
+        }
         if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } < 0 {
             return panel.hover(point);
         }
         // A no-activate popup can stop receiving mouse messages outside the Dock.
-        self.finish_tray_press(point, false, media)?;
+        self.finish_tray_press(point, false, false, media)?;
         Ok(true)
     }
 
@@ -2911,11 +2954,45 @@ impl Dock {
     }
 
     fn dismiss_all_popups(&mut self) {
+        self.dismiss_native_tray_menu();
         self.dismiss_quick();
         self.dismiss_status();
         self.dismiss_tray();
         self.dismiss_menu();
         self.dismiss_preview();
+    }
+
+    fn dismiss_native_tray_menu(&mut self) -> bool {
+        let Some(menu) = self.tray_menu.take() else { return false };
+        menu.cancel(self.surface.0);
+        if self.menu.is_none() {
+            self.menu_slot = None;
+        }
+        true
+    }
+
+    fn dismiss_native_tray_menu_outside(&mut self, point: POINT) -> bool {
+        self.tray_menu.as_ref().is_some_and(|menu| !menu.contains(point))
+            && self.dismiss_native_tray_menu()
+    }
+
+    fn open_native_tray_menu(
+        &mut self, target: tray_overflow::TrayTarget, point: POINT, cell: RECT, anchor: NativeMenuAnchor,
+    ) -> bool {
+        let (work, _, scale) = monitor_info_at(point);
+        let gap = (6. * scale).round() as i32;
+        self.tray_menu = NativeMenu::open(target, point, cell, anchor, work, gap);
+        self.tray_menu.is_some()
+    }
+
+    fn dock_tile_bounds(&self, index: usize) -> RECT {
+        let slot = self.slots[index];
+        let x = |value: f64| self.position.origin.x + ((self.position.left + value) * self.scale).round() as i32;
+        let y = |value: f64| self.position.origin.y + ((self.position.top + value) * self.scale).round() as i32;
+        RECT {
+            left: x(slot.left), top: y(slot.top),
+            right: x(slot.left + slot.size), bottom: y(slot.top + slot.size),
+        }
     }
 
     fn open_quick(&mut self, page: QuickPage) -> Result<()> {
@@ -2950,16 +3027,45 @@ impl Dock {
         Ok(())
     }
 
-    fn open_context(&mut self, slot: Option<usize>, point: POINT) -> Result<()> {
+    fn open_context(&mut self, slot: Option<usize>, point: POINT, shift: bool) -> Result<()> {
+        let mut previous = self.tray_menu.take();
         self.hide_caption();
         self.dismiss_status();
         self.dismiss_tray();
         self.dismiss_quick();
-        self.dismiss_tray();
         self.dismiss_menu();
         self.dismiss_preview();
         self.hovered = slot.map(|index| (index, Instant::now()));
         self.menu_slot = slot;
+        let native_target = if shift {
+            slot.filter(|&index| index > 0)
+                .and_then(|index| self.tiles.get(index - 1).map(|tile| (index, tile)))
+                .filter(|(_, tile)| {
+                    tile.app.id != shell::SETTINGS_ID
+                        && tile.app.id != shell::OVERFLOW_ID
+                        && tile.app.id != shell::RECYCLE_ID
+                })
+                .and_then(|(index, tile)| {
+                    tray_overflow::target_for_tile(tile).map(|target| (index, target))
+                })
+        } else {
+            None
+        };
+        if let Some((index, target)) = native_target {
+            if let Some(previous) = previous.take() {
+                previous.cancel(self.surface.0);
+            }
+            let cell = self.dock_tile_bounds(index);
+            let menu_point = tray_overflow::icon_menu_point(cell);
+            if self.open_native_tray_menu(
+                target,
+                menu_point,
+                cell,
+                NativeMenuAnchor::Above(cell),
+            ) {
+                return Ok(());
+            }
+        }
         let mut work = self.work;
         let anchor = if let Some(index) = slot {
             let mut anchor = self.menu_tile_anchor(index);
@@ -3022,6 +3128,9 @@ impl Dock {
         )?;
         let icon = |id: &str| self.icons.get(id).map(|entry| entry.icon.0);
         menu.paint(icon)?;
+        if let Some(previous) = previous {
+            previous.cancel(menu.hwnd());
+        }
         self.menu = Some(menu);
         Ok(())
     }
@@ -3245,15 +3354,27 @@ impl Dock {
                         .set_preference("ShowWallpaperEngine", false.into())
                         .is_ok()
             }
-            MenuAction::TrayIcon(name) => {
-                self.launches
-                    .submit(format!("tray:{name}"), move || {
-                        crate::tray_overflow::invoke_icon(&name)
-                    })
+            MenuAction::OpenTrayIcon(target, cell) => {
+                self.dismiss_tray();
+                let point = tray_overflow::icon_menu_point(cell);
+                self.launches.submit(format!("tray:left:{}", target.name), move || target.click(point, cell))
             }
-            MenuAction::OpenSystemTray => {
-                self.launches
-                    .submit("tray:native".into(), crate::tray_overflow::open_native_overflow)
+            MenuAction::ExitTrayApp(image) => {
+                if shell_actions::has_tray_exit_target(&image) {
+                    self.exiting.entry(image.clone()).or_insert_with(|| {
+                        let windows: Vec<_> = self.all_tiles.iter().flat_map(|tile| &tile.windows)
+                            .filter(|window| window.image.as_ref().is_some_and(|path| path.eq_ignore_ascii_case(&image))
+                                && shell::process_image(window.owner).is_some_and(|path| path.eq_ignore_ascii_case(&image)))
+                            .cloned()
+                            .collect();
+                        shell_actions::exit_application(&windows, vec![image])
+                    });
+                    self.tip("正在退出应用…");
+                } else {
+                    self.reload_tray |= self.tray_popup.is_some();
+                    self.tip("应用当前无法退出");
+                }
+                true
             }
             MenuAction::WindowsShortcut(key) => shell_actions::windows_shortcut(key.into()),
             MenuAction::InputMode(target, chinese) => {
@@ -3399,6 +3520,13 @@ impl Dock {
 
     fn poll_popups(&mut self, now: Instant, automatic: bool) -> Result<bool> {
         let mut dirty = self.wechat_badge.poll(now, &self.all_tiles);
+        if self.tray_menu.as_mut().is_some_and(|menu| !menu.poll(now)) {
+            self.tray_menu = None;
+            if self.menu.is_none() {
+                self.menu_slot = None;
+            }
+            dirty = true;
+        }
         if dirty && self.notice_prefetch.is_none() {
             self.next_notice_prefetch = now;
         }
@@ -3418,19 +3546,28 @@ impl Dock {
             dirty = true;
         }
         let mut failed = false;
+        let mut exit_finished = false;
         self.exiting
             .retain(|_, receiver| match receiver.try_recv() {
                 Ok(success) => {
                     failed |= !success;
-                    dirty = true;
+                    exit_finished = true;
                     false
                 }
                 Err(TryRecvError::Disconnected) => {
                     failed = true;
+                    exit_finished = true;
                     false
                 }
                 Err(TryRecvError::Empty) => true,
             });
+        if exit_finished {
+            self.reload_tray |= self.tray_popup.is_some();
+            if !failed && self.active_tip.as_ref().is_some_and(|(text, _)| text == "正在退出应用…") {
+                self.active_tip = None;
+            }
+            dirty = true;
+        }
         if failed {
             self.tip("应用尚未退出");
             dirty = true;
@@ -3497,6 +3634,7 @@ impl Dock {
         }
         if automatic
             || (self.menu.is_none()
+                && self.tray_menu.is_none()
                 && self.quick.is_none()
                 && self.status_popup.is_none()
                 && self.tray_popup.is_none())
@@ -3518,7 +3656,14 @@ impl Dock {
             .map(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0);
         let changed = std::array::from_fn::<_, 6, _>(|i| keys[i] && !self.popup_keys[i]);
         self.popup_keys = keys;
-        let in_popup = self.menu.as_ref().is_some_and(|menu| menu.contains(cursor))
+        if changed[0] && self.dismiss_native_tray_menu() {
+            return Ok(true);
+        }
+        if changed[4] || changed[5] {
+            dirty |= self.dismiss_native_tray_menu_outside(cursor);
+        }
+        let in_popup = self.tray_menu.as_ref().is_some_and(|menu| menu.contains(cursor))
+            || self.menu.as_ref().is_some_and(|menu| menu.contains(cursor))
             || self
                 .submenu
                 .as_ref()
@@ -3663,40 +3808,8 @@ impl Dock {
         self.show_tray_overflow(media)
     }
 
-    fn show_tray_overflow(&mut self, media: &Media) -> Result<()> {
-        let mut hints: Vec<(String, String)> = self
-            .all_tiles
-            .iter()
-            .filter_map(|tile| {
-                tile.app
-                    .image_path
-                    .as_ref()
-                    .map(|path| (tile.app.name.clone(), path.clone()))
-            })
-            .collect();
+    fn show_tray_overflow(&mut self, _media: &Media) -> Result<()> {
         let stored: Vec<_> = self.all_tiles.iter().filter(|tile| tile.app.in_tray).collect();
-        let mut visible = crate::tray_overflow::DockApps::visible(self.tiles.iter().chain(stored.iter().copied()));
-        if let Some(window) = media.window
-            && shell::window_owner(window) == media.pid
-            && let Some(executable) = shell::process_image(media.pid)
-        {
-            let caption = String::from_utf16_lossy(&desktop::window_title(window));
-            let track = self
-                .music_track
-                .as_ref()
-                .map(|track| (track.title.as_str(), track.artist.as_str()));
-            visible.add_player_labels(&executable, &caption, track);
-            if let Some((title, artist)) = track {
-                for label in [title, artist] {
-                    if !label.trim().is_empty() {
-                        hints.push((label.to_owned(), executable.clone()));
-                    }
-                }
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            hints.push(("Pudding".into(), exe.to_string_lossy().into_owned()));
-        }
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
         let left_x = self.position.origin.x
             + ((self.strip_left() + offset + TRAY_BUTTON_LEFT) * self.scale).round() as i32;
@@ -3711,8 +3824,6 @@ impl Dock {
             self.scale as f32,
             self.light,
             self.settings.appearance.status_tint(self.light),
-            &hints,
-            &visible,
             &stored,
             |tile| self.tile_attention(tile).is_some(),
         )?;
@@ -4551,6 +4662,7 @@ impl Dock {
     fn popup_open(&self) -> bool {
         self.native_popup_pending.is_some()
             || self.native_popup_visible
+            || self.tray_menu.is_some()
             || self.menu.is_some()
             || self.submenu.is_some()
             || self.quick.is_some()
@@ -4569,8 +4681,7 @@ impl Dock {
         let native = if self.taskbar_guard.is_some() {
             // The guard exposes a transparent taskbar for the lifetime of either
             // native menu, including the transition between Start and Search.
-            unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
-                .ok()
+            taskbar::primary()
                 .is_some_and(|bar| unsafe { IsWindowVisible(bar).as_bool() })
         } else {
             let foreground = unsafe { GetForegroundWindow() };
@@ -5751,6 +5862,9 @@ pub fn run(options: &Options) -> Result<String> {
     } else {
         None
     };
+    if options.native_app {
+        crate::tray_notifications::start();
+    }
     let mut media = Media::new();
     let mut dock = Dock::new(options, &media)?;
     dock.observe_notice_focus(unsafe { GetForegroundWindow() });
@@ -5776,8 +5890,8 @@ pub fn run(options: &Options) -> Result<String> {
             y: anchor.y,
         };
         match target {
-            "dock" => dock.open_context(None, point)?,
-            "start" => dock.open_context(Some(0), point)?,
+            "dock" => dock.open_context(None, point, false)?,
+            "start" => dock.open_context(Some(0), point, false)?,
             "quick" => dock.open_quick(QuickPage::Overview)?,
             "wifi" => dock.open_quick(QuickPage::Wifi)?,
             "bluetooth" => dock.open_quick(QuickPage::Bluetooth)?,
@@ -5792,7 +5906,7 @@ pub fn run(options: &Options) -> Result<String> {
                     .iter()
                     .position(|tile| tile.app.id.eq_ignore_ascii_case(&other[4..]))
                 {
-                    dock.open_context(Some(i + 1), point)?;
+                    dock.open_context(Some(i + 1), point, false)?;
                 }
             }
             _ => {}
@@ -5826,6 +5940,13 @@ pub fn run(options: &Options) -> Result<String> {
         }
         if status == 0 || (message.hwnd == dock.surface.0 && message.message == WM_CLOSE) {
             break;
+        }
+        if matches!(message.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
+            && dock.tray_menu.is_some()
+            && (message.hwnd == dock.surface.0
+                || dock.tray_popup.as_ref().is_some_and(|panel| panel.hwnd() == message.hwnd))
+        {
+            dock.dismiss_native_tray_menu_outside(mouse_point(&message));
         }
         if shell_hook != 0 && message.message == shell_hook {
             let code = message.wParam.0 as u32;
@@ -5968,6 +6089,7 @@ pub fn run(options: &Options) -> Result<String> {
                 {
                     dirty |= dock.hover(now, elapsed, &media);
                 } else if dock.menu.is_some()
+                    || dock.tray_menu.is_some()
                     || dock.quick.is_some()
                     || dock.status_popup.is_some()
                     || dock.tray_popup.is_some()
@@ -5979,8 +6101,16 @@ pub fn run(options: &Options) -> Result<String> {
             dirty |= dock.poll_dock_drag(now, &media)?;
             dirty |= dock.poll_tray_drag(&media)?;
             dirty |= dock.poll_popups(now, options.duration.is_some())?;
-            if std::mem::take(&mut dock.reload_tray) && dock.tray_popup.is_some() {
+            if dock.tray_menu.is_none() && dock.tray_popup.as_ref().is_none_or(|panel| !panel.tracking_press())
+                && std::mem::take(&mut dock.reload_tray) && dock.tray_popup.is_some()
+            {
+                dock.dismiss_menu();
                 dock.refresh(&media, None)?;
+                dock.show_tray_overflow(&media)?;
+                dirty = true;
+            } else if dock.tray_menu.is_none() && dock.menu.is_none() && dock.tray_popup.as_ref().is_some_and(|panel| {
+                !panel.tracking_press() && panel.registrations_changed()
+            }) {
                 dock.show_tray_overflow(&media)?;
                 dirty = true;
             }
@@ -6151,11 +6281,12 @@ pub fn run(options: &Options) -> Result<String> {
             dock.paint(&media)?;
         } else if message.message == WM_RBUTTONUP && message.hwnd == dock.surface.0 {
             let point = mouse_point(&message);
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
             let slot = dock
                 .context_press
                 .take()
                 .unwrap_or_else(|| dock.pointer(point).0);
-            dock.open_context(slot, point)?;
+            dock.open_context(slot, point, shift)?;
             dock.paint(&media)?;
         } else if dock
             .submenu
@@ -6249,7 +6380,10 @@ pub fn run(options: &Options) -> Result<String> {
             .filter(|panel| message.hwnd == panel.hwnd())
         {
             match message.message {
-                WM_MOUSEWHEEL => panel.turn_page((message.wParam.0 >> 16) as i16)?,
+                WM_MOUSEWHEEL => {
+                    panel.turn_page((message.wParam.0 >> 16) as i16)?;
+                    dock.dismiss_menu();
+                }
                 WM_MOUSEMOVE => {
                     if panel.hover(mouse_point(&message))? {
                         dock.paint(&media)?;
@@ -6260,7 +6394,8 @@ pub fn run(options: &Options) -> Result<String> {
                     dock.dismiss_menu();
                 }
                 WM_LBUTTONUP | WM_RBUTTONUP => {
-                    dock.finish_tray_press(mouse_point(&message), message.message == WM_RBUTTONUP, &media)?;
+                    let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                    dock.finish_tray_press(mouse_point(&message), message.message == WM_RBUTTONUP, shift, &media)?;
                     dock.paint(&media)?;
                 }
                 _ => {}
@@ -6410,6 +6545,10 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
             }
         } else if message.message == WM_KEYDOWN && message.wParam.0 as u32 == 0x1b {
+            if dock.dismiss_native_tray_menu() {
+                dock.paint(&media)?;
+                continue;
+            }
             if dock.tray_popup.is_some() && dock.menu.is_some() {
                 dock.dismiss_menu();
                 continue;

@@ -157,8 +157,7 @@ impl Drop for Guard {
 
 pub fn visible() -> bool {
     unsafe {
-        FindWindowW(w!("Shell_TrayWnd"), None)
-            .ok()
+        primary()
             .is_some_and(|window| {
                 if !IsWindowVisible(window).as_bool() {
                     return false;
@@ -380,7 +379,7 @@ struct NativeStart {
 
 impl NativeStart {
     fn show() -> Option<Self> {
-        let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.ok()?;
+        let bar = primary()?;
         // Start uses the taskbar for its animation and layout. Keep the tray
         // available to Windows while preventing it from painting or taking input.
         let mask = WindowMask::begin(bar, false)?;
@@ -591,16 +590,23 @@ fn set_visibility(window: HWND, show: bool) -> bool {
     }
 }
 
+pub(crate) fn primary() -> Option<HWND> {
+    let explorer = shell::window_owner(unsafe { GetShellWindow() });
+    if explorer == 0 {
+        return None;
+    }
+    let mut previous = None;
+    while let Ok(window) = unsafe { FindWindowExW(None, previous, w!("Shell_TrayWnd"), None) } {
+        if shell::window_owner(window) == explorer {
+            return Some(window);
+        }
+        previous = Some(window);
+    }
+    None
+}
+
 fn taskbars() -> Vec<(HWND, u32)> {
-    let explorer = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
-        .ok()
-        .map(shell::window_owner)
-        .filter(|&pid| pid != 0)
-        .or_else(|| {
-            let pid = shell::window_owner(unsafe { GetShellWindow() });
-            (pid != 0).then_some(pid)
-        })
-        .unwrap_or(0);
+    let explorer = shell::window_owner(unsafe { GetShellWindow() });
     if explorer == 0 {
         return Vec::new();
     }
@@ -619,7 +625,7 @@ fn taskbars() -> Vec<(HWND, u32)> {
 }
 
 fn is_taskbar(window: HWND) -> bool {
-    if window.is_invalid() {
+    if window.is_invalid() || shell::window_owner(window) != shell::window_owner(unsafe { GetShellWindow() }) {
         return false;
     }
     let mut class = [0u16; 40];

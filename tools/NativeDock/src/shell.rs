@@ -1200,9 +1200,17 @@ pub fn can_exit(tile: &Tile) -> bool {
     !exit_images(tile).is_empty()
 }
 
-pub fn exit_images(tile: &Tile) -> Vec<String> {
+pub(crate) fn can_exit_image(image: &str) -> bool {
     let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let system_prefix = format!("{}\\", system_root.trim_end_matches('\\').to_lowercase());
+    let lower = image.to_lowercase();
+    Path::new(image).is_absolute()
+        && lower.ends_with(".exe")
+        && !lower.starts_with(&system_prefix)
+        && !lower.ends_with("\\msedgewebview2.exe")
+}
+
+pub fn exit_images(tile: &Tile) -> Vec<String> {
     let mut unique = HashSet::new();
     tile.windows
         .iter()
@@ -1213,14 +1221,7 @@ pub fn exit_images(tile: &Tile) -> Vec<String> {
                 .iter()
                 .filter(|_| tile.indicator == Indicator::Background),
         )
-        .filter(|image| {
-            let lower = image.to_lowercase();
-            Path::new(image).is_absolute()
-                && lower.ends_with(".exe")
-                && !lower.starts_with(&system_prefix)
-                && !lower.ends_with("\\msedgewebview2.exe")
-                && unique.insert(lower)
-        })
+        .filter(|image| can_exit_image(image) && unique.insert(image.to_lowercase()))
         .cloned()
         .collect()
 }

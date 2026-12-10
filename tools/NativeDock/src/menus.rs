@@ -46,8 +46,8 @@ pub enum Action {
     Jump(jump_list::Entry),
     Wallpaper(String, String),
     HideWallpaper,
-    TrayIcon(String),
-    OpenSystemTray,
+    OpenTrayIcon(crate::tray_overflow::TrayTarget, RECT),
+    ExitTrayApp(String),
     WindowsShortcut(u8),
     InputMode(crate::input_method::Target, bool),
     InputProfile(crate::input_method::Target, windows::Win32::UI::TextServices::TF_INPUTPROCESSORPROFILE),
@@ -251,8 +251,43 @@ pub fn dock(
     rows
 }
 
-pub fn stored_app(id: String) -> Vec<Item> {
-    vec![icon("移回 Dock", "Pin", Action::SetInTray(id, false))]
+pub fn tray_app(
+    name: &str,
+    image: Option<&str>,
+    open: Option<Action>,
+    id: Option<String>,
+    exit_image: Option<String>,
+    exiting: bool,
+) -> Vec<Item> {
+    let mut rows = Vec::new();
+    if let Some(open) = open {
+        let icon = image.map_or(IconKind::Glyph("Taskbar"), |path| IconKind::File(path.into()));
+        rows.push(Row::create(name, icon, open));
+    }
+    if let Some(id) = id {
+        rows.push(icon("移回 Dock", "Pin", Action::SetInTray(id, false)));
+    }
+    if let Some(path) = image.filter(|path| Path::new(path).is_file()) {
+        append_file_items(&mut rows, path);
+    }
+    if let Some(image) = exit_image {
+        if !rows.is_empty() {
+            rows.push(Item::Separator);
+        }
+        rows.push(exit_app(Action::ExitTrayApp(image), exiting));
+    }
+    rows
+}
+
+fn append_file_items(rows: &mut Vec<Item>, path: &str) {
+    if !rows.is_empty() {
+        rows.push(Item::Separator);
+    }
+    rows.extend([
+        icon("打开文件所在的位置", "Folder", Action::OpenLocation(path.into())),
+        icon("复制文件地址", "CopyPath", Action::CopyPath(path.into())),
+        icon("属性", "Properties", Action::Properties(path.into())),
+    ]);
 }
 
 pub fn overflow(tiles: &[Tile]) -> Vec<Item> {
@@ -270,21 +305,6 @@ pub fn overflow(tiles: &[Tile]) -> Vec<Item> {
             Action::OpenApp(tile.app.id.clone()),
         ));
     }
-    rows
-}
-
-#[allow(dead_code)]
-pub fn tray_overflow(icons: &[String]) -> Vec<Item> {
-    let mut rows = vec![Item::Heading("系统托盘".into())];
-    if icons.is_empty() {
-        rows.push(Item::Heading("暂无可读取的托盘图标".into()));
-    } else {
-        for name in icons {
-            rows.push(plain(name, Action::TrayIcon(name.clone())));
-        }
-    }
-    rows.push(Item::Separator);
-    rows.push(icon("打开系统托盘", "Taskbar", Action::OpenSystemTray));
     rows
 }
 
@@ -416,18 +436,7 @@ pub fn app(tile: &Tile, pinned: bool, exiting: bool) -> Vec<Item> {
         ));
     }
     if let Some(path) = file {
-        rows.push(Item::Separator);
-        rows.push(icon(
-            "打开文件所在的位置",
-            "Folder",
-            Action::OpenLocation(path.clone()),
-        ));
-        rows.push(icon(
-            "复制文件地址",
-            "CopyPath",
-            Action::CopyPath(path.clone()),
-        ));
-        rows.push(icon("属性", "Properties", Action::Properties(path.clone())));
+        append_file_items(&mut rows, path);
     }
     if !tile.windows.is_empty() || exiting || shell::can_exit(tile) {
         rows.push(Item::Separator);
@@ -452,21 +461,17 @@ pub fn app(tile: &Tile, pinned: bool, exiting: bool) -> Vec<Item> {
         ));
     }
     if exiting || shell::can_exit(tile) {
-        let mut exit = danger(
-            if exiting {
-                "正在退出…"
-            } else {
-                "退出应用"
-            },
-            "Exit",
-            Action::ExitApp(app_id.clone()),
-        );
-        if exiting && let Item::Row(row) = &mut exit {
-            row.action = None;
-        }
-        rows.push(exit);
+        rows.push(exit_app(Action::ExitApp(app_id.clone()), exiting));
     }
     rows
+}
+
+fn exit_app(action: Action, exiting: bool) -> Item {
+    let mut item = danger(if exiting { "正在退出…" } else { "退出应用" }, "Exit", action);
+    if exiting && let Item::Row(row) = &mut item {
+        row.action = None;
+    }
+    item
 }
 
 pub enum Selection {
@@ -496,7 +501,7 @@ pub struct Menu {
 const MENU_PADDING: f32 = 7.;
 const SUBMENU_GAP: f32 = 6.;
 
-fn submenu_bounds(work: RECT, parent: RECT, row_y: i32, width: i32, height: i32, gap: i32) -> RECT {
+pub(crate) fn submenu_bounds(work: RECT, parent: RECT, row_y: i32, width: i32, height: i32, gap: i32) -> RECT {
     let width = width.min(work.right - work.left);
     let height = height.min(work.bottom - work.top);
     let right = (work.right - parent.right - gap).max(0);

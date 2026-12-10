@@ -138,6 +138,21 @@ fn keystroke(keys: &[u16]) -> bool {
     unsafe { SendInput(&sequence, size_of::<INPUT>() as i32) == sequence.len() as u32 }
 }
 
+pub(crate) fn has_tray_exit_target(image: &str) -> bool {
+    if !shell::can_exit_image(image) || is_protected_system_image(image) {
+        return false;
+    }
+    let processes = matching_processes(&[image.to_owned()], &[]);
+    let mut running = processes.iter().filter(|process| process.running()).peekable();
+    running.peek().is_some() && running.all(|process| {
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_TERMINATE, false, process.pid) }) else {
+            return false;
+        };
+        let _ = unsafe { CloseHandle(handle) };
+        true
+    })
+}
+
 pub fn exit_application(windows: &[OpenWindow], mut images: Vec<String>) -> Receiver<bool> {
     for window in windows {
         let _ = close(window);
@@ -222,6 +237,8 @@ fn is_protected_system_image(path: &str) -> bool {
     };
     [
         "explorer.exe",
+        "rundll32.exe",
+        "dllhost.exe",
         "applicationframehost.exe",
         "sihost.exe",
         "dwm.exe",
