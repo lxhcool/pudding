@@ -22,10 +22,7 @@
                               VerticalAlignment="Center" AutomationProperties.Name="Dock 开关"/>
                 </StackPanel>
             </Border>
-            <StackPanel>
-                <TextBlock Text="Dock" FontSize="24" FontWeight="SemiBold"/>
-                <TextBlock Text="自定义底部停靠栏的行为、外观与固定应用。" Foreground="{DynamicResource ShellQuiet}" Margin="0,6,0,0"/>
-            </StackPanel>
+            <TextBlock Text="Dock" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
 
         <!-- Single-Level Segmented Navigation -->
@@ -66,10 +63,7 @@
                         <DockPanel Margin="20,16">
                             <CheckBox x:Name="NotificationBellSwitch" DockPanel.Dock="Right" Style="{DynamicResource ShellSwitch}"
                                       Click="OnNotificationBellChanged" VerticalAlignment="Center" AutomationProperties.Name="显示通知图标"/>
-                            <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                                <TextBlock Text="显示通知图标" FontSize="14" FontWeight="Medium"/>
-                                <TextBlock Text="在 Dock 右侧显示通知铃铛与新消息提示点" Foreground="{DynamicResource ShellQuiet}" FontSize="12" Margin="0,4,0,0"/>
-                            </StackPanel>
+                            <TextBlock Text="显示通知图标" FontSize="14" FontWeight="Medium" VerticalAlignment="Center"/>
                         </DockPanel>
                     </StackPanel>
                 </Border>
@@ -79,10 +73,7 @@
                     <DockPanel Margin="20,16">
                         <CheckBox x:Name="StartupSwitch" DockPanel.Dock="Right" Style="{DynamicResource ShellSwitch}"
                                   Click="OnStartupChanged" VerticalAlignment="Center" AutomationProperties.Name="随 Windows 登录启动"/>
-                        <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                            <TextBlock Text="随 Windows 登录启动" FontSize="14" FontWeight="Medium"/>
-                            <TextBlock Text="登录系统后自动在后台启动 Pudding 并恢复 Dock" Foreground="{DynamicResource ShellQuiet}" FontSize="12" Margin="0,4,0,0"/>
-                        </StackPanel>
+                        <TextBlock Text="随 Windows 登录启动" FontSize="14" FontWeight="Medium" VerticalAlignment="Center"/>
                     </DockPanel>
                 </Border>
             </StackPanel>
@@ -106,10 +97,8 @@
                     </Viewbox>
                 </Border>
                 <TextBlock Text="Dock 当前已关闭" FontSize="16" FontWeight="SemiBold" HorizontalAlignment="Center"/>
-                <TextBlock Text="启用 Dock 后，即可实时预览外观并管理固定应用。" Foreground="{DynamicResource ShellQuiet}"
-                           HorizontalAlignment="Center" Margin="0,6,0,18"/>
                 <Button Content="启用 Dock" Style="{DynamicResource ShellPrimaryButton}" Click="OnEnableFromEmpty"
-                        HorizontalAlignment="Center" Padding="18,8"/>
+                        HorizontalAlignment="Center" Padding="18,8" Margin="0,14,0,0"/>
             </StackPanel>
         </Border>
     </Grid>

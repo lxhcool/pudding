@@ -5,6 +5,7 @@ use std::{
 };
 use windows::Win32::System::{Com::CoCreateGuid, SystemInformation::GetLocalTime};
 
+pub const BASE_ICON_SIZE: f64 = 32.;
 pub const DOCK_LOWER_PADDING: f64 = 2.;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -21,12 +22,12 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            height: 54.,
-            corner_radius: 17.,
-            horizontal_padding: 12.,
+            height: 58.,
+            corner_radius: 16.,
+            horizontal_padding: 18.,
             background: "#C41A1C20".into(),
             controls: Controls {
-                icon_size: 32.,
+                dock_scale: 1.,
                 hover_scale: 1.1,
                 bottom_gap: 10.,
             },
@@ -36,7 +37,7 @@ impl Default for Appearance {
 
 impl Appearance {
     pub fn height(&self) -> f64 {
-        (self.controls.icon_size + 22.).max(48.) + DOCK_LOWER_PADDING
+        self.height + DOCK_LOWER_PADDING
     }
 
     pub fn tint(&self, light: bool) -> [u8; 4] {
@@ -55,12 +56,8 @@ impl Appearance {
         }
     }
 
-    pub fn status_tint(&self, light: bool) -> [u8; 4] {
-        if light {
-            return [248, 250, 253, 136];
-        }
-        let [r, g, b, _] = self.color().unwrap_or([22, 25, 30, 204]);
-        [r, g, b, 132]
+    pub fn status_tint(&self) -> [u8; 4] {
+        crate::popup::DARK_SURFACE_TINT
     }
 
     fn color(&self) -> Option<[u8; 4]> {
@@ -83,17 +80,40 @@ impl Appearance {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(from = "StoredControls",rename_all="camelCase")]
 pub struct Controls {
-    pub icon_size: f64,
+    pub dock_scale: f64,
     pub hover_scale: f64,
     pub bottom_gap: f64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredControls {
+    dock_scale: Option<f64>,
+    icon_size: Option<f64>,
+    hover_scale: f64,
+    bottom_gap: f64,
+}
+
+impl From<StoredControls> for Controls {
+    fn from(saved: StoredControls) -> Self {
+        Self {
+            dock_scale: saved.dock_scale.unwrap_or_else(|| saved.icon_size.unwrap_or(BASE_ICON_SIZE) / BASE_ICON_SIZE),
+            hover_scale: saved.hover_scale,
+            bottom_gap: saved.bottom_gap,
+        }
+    }
+}
+
 impl Controls {
-    fn valid(self) -> bool {
-        (16. ..=48.).contains(&self.icon_size)
+    pub fn set_size_percent(&mut self, percent: f64) {
+        self.dock_scale = percent.round().clamp(50., 150.) / 100.;
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        (0.5 ..=1.5).contains(&self.dock_scale)
             && (1. ..=1.75).contains(&self.hover_scale)
             && (0. ..=48.).contains(&self.bottom_gap)
     }
@@ -131,9 +151,10 @@ impl Season {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Preferences {
+    pub workspace: crate::workspace::Config,
     pub desktop_clock: crate::desktop_clock::ClockConfig,
     #[serde(alias = "dockEnabled")]
     pub dock_enabled: bool,
@@ -168,6 +189,7 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            workspace: Default::default(),
             desktop_clock: crate::desktop_clock::ClockConfig::default(),
             dock_enabled: true,
             lighting_enabled: false,
@@ -176,7 +198,7 @@ impl Default for Preferences {
             theme: 0,
             dock_season: None,
             legacy_snowfall: None,
-            hide_windows_taskbar: true,
+            hide_windows_taskbar: false,
             auto_hide_dock: false,
             smart_hide_dock: false,
             follow_cursor_monitor: false,
@@ -243,7 +265,8 @@ fn unique_pins(pins: impl IntoIterator<Item = App>) -> Vec<App> {
 }
 
 pub struct Settings {
-    root: PathBuf,
+    pub welcome:bool,
+    pub(crate) root: PathBuf,
     style: PathBuf,
     defaults: Appearance,
     saved: Option<Controls>,
@@ -254,6 +277,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn start_layout_snapshot(&self) -> PathBuf {
+        self.root.join("windows-start-layout.json")
+    }
+
     pub fn default_controls(&self) -> Controls {
         self.defaults.controls
     }
@@ -261,6 +288,7 @@ impl Settings {
     pub fn new(root: PathBuf, style: PathBuf) -> Self {
         let defaults = parse(include_str!("../../../dock-style.json")).unwrap_or_default();
         let mut settings = Self {
+            welcome: !root.join("preferences.json").exists() && !root.join("pins.json").exists() && !root.join("dock-settings.json").exists(),
             root,
             style,
             appearance: defaults,
@@ -312,7 +340,8 @@ impl Settings {
         }
         let mut changed = appearance != self.appearance;
         self.appearance = appearance;
-        if let Some(preferences) = read::<Preferences>(&self.root.join("preferences.json")) {
+        if let Some(mut preferences) = read::<Preferences>(&self.root.join("preferences.json")) {
+            if !preferences.workspace.valid() {preferences.workspace=Default::default();}
             changed |= self.preferences != preferences;
             self.preferences = preferences;
         }
@@ -332,11 +361,16 @@ impl Settings {
     }
 
     pub fn set_preference(&mut self, name: &str, value: serde_json::Value) -> std::io::Result<()> {
+        return self.set_preferences(&[(name,value)]);
+    }
+    pub fn set_preferences(&mut self, fields:&[(&str,serde_json::Value)]) -> std::io::Result<()> {
         let path = self.root.join("preferences.json");
         let mut data =
             read::<serde_json::Map<String, serde_json::Value>>(&path).unwrap_or_default();
-        data.retain(|key, _| !key.eq_ignore_ascii_case(name));
-        data.insert(name.to_string(), value);
+        for (name,value) in fields {
+            data.retain(|key, _| !key.eq_ignore_ascii_case(name));
+            data.insert(name.to_string(), value.clone());
+        }
         self.save_json("preferences.json", &data)?;
         self.refresh();
         Ok(())
@@ -379,7 +413,8 @@ impl Settings {
             ));
         }
         self.save_json("dock-settings.json", &serde_json::json!({
-            "iconSize": next.icon_size, "hoverScale": next.hover_scale, "bottomGap": next.bottom_gap
+            "dockScale": next.dock_scale,
+            "iconSize": next.dock_scale * BASE_ICON_SIZE, "hoverScale": next.hover_scale, "bottomGap": next.bottom_gap
         }))?;
         self.pending_controls = None;
         self.refresh();
@@ -417,20 +452,29 @@ mod tests {
     use super::{App, Preferences, Season, parse, unique_pins};
 
     #[test]
+    fn legacy_icon_size_is_migrated_and_explicit_dock_scale_wins() {
+        let old: super::Controls = parse(r#"{"iconSize":24,"hoverScale":1.25,"bottomGap":8}"#).unwrap();
+        assert_eq!(old.dock_scale, 0.75);
+        let new: super::Controls = parse(r#"{"dockScale":1.2,"iconSize":24,"fullWidth":true,"hoverScale":1.25,"bottomGap":8}"#).unwrap();
+        assert_eq!(new.dock_scale, 1.2);
+        assert_eq!(new.bottom_gap, 8.);
+    }
+
+    #[test]
     fn refreshing_during_a_resize_preserves_the_preview_until_commit() {
         let dir = std::env::temp_dir().join(format!("pudding-resize-{:032x}", unsafe {
             super::CoCreateGuid().unwrap().to_u128()
         }));
         let mut settings = super::Settings::new(dir.clone(), dir.join("style.json"));
         let mut controls = settings.appearance.controls;
-        controls.icon_size = 24.;
+        controls.dock_scale = 0.75;
         settings.set_controls(controls).unwrap();
-        controls.icon_size = 44.;
+        controls.dock_scale = 1.375;
         settings.pending_controls = Some(controls);
         settings.appearance.controls = controls;
         assert!(!settings.refresh());
         assert_eq!(settings.appearance.controls, controls);
-        assert_eq!(settings.saved.unwrap().icon_size, 24.);
+        assert_eq!(settings.saved.unwrap().dock_scale, 0.75);
         settings.set_controls(controls).unwrap();
         assert!(!settings.refresh());
         assert_eq!(settings.appearance.controls, controls);

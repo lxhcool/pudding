@@ -1,5 +1,6 @@
 pub mod auth;
 mod cloud;
+pub mod controls;
 mod lan;
 pub mod recipes;
 
@@ -25,6 +26,33 @@ use windows::{
 use zeroize::{Zeroize, Zeroizing};
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+const LYMAX_MESH_LAMP: &str = "lymax.light.jfzndm";
+// The other 31 bits in this model's combined sensor setting belong to the device.
+const SEAT_ENABLED: u32 = 1 << 31;
+
+fn with_seat_sensing(word: u32, enabled: bool) -> u32 {
+    if enabled {
+        word | SEAT_ENABLED
+    } else {
+        word & !SEAT_ENABLED
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lymax_seat_switch_preserves_combined_settings() {
+    let off = 1_610_652_673;
+    let on = 3_758_136_321;
+    assert_eq!(with_seat_sensing(off, true), on);
+    assert_eq!(with_seat_sensing(on, false), off);
+    for word in [0, u32::MAX, 0x45ab_cdef] {
+        for enabled in [false, true] {
+            let changed = with_seat_sensing(word, enabled);
+            assert_eq!(changed & !SEAT_ENABLED, word & !SEAT_ENABLED);
+            assert_eq!(changed & SEAT_ENABLED != 0, enabled);
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
@@ -34,6 +62,16 @@ pub struct Device {
     pub model: String,
     spec_type: String,
     online: bool,
+}
+
+impl Device {
+    pub fn display_name(&self) -> &str {
+        match self.model.as_str() {
+            LYMAX_MESH_LAMP => "LYMAX M6显示器挂灯",
+            "xiaomi.light.bed3" => "米家床头灯3",
+            _ => &self.name,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -84,6 +122,10 @@ impl Snapshot {
     }
     pub fn power(&self) -> Option<bool> {
         self.values.get("on")?.as_bool()
+    }
+
+    pub fn seat_sensing(&self) -> Option<bool> {
+        self.number("sensor").map(|word| word & SEAT_ENABLED != 0)
     }
 
     pub fn number(&self, name: &str) -> Option<u32> {
@@ -190,20 +232,39 @@ impl Client {
     }
 
     pub fn discover(&mut self, previous: Option<Snapshot>) -> Result<Saved> {
-        let devices = self.devices()?;
+        let devices = match self.devices() {
+            Ok(devices) => devices,
+            Err(error) => cached(&self.directory).ok_or(error)?.devices,
+        };
         let chosen = previous
             .as_ref()
             .and_then(|snapshot| devices.iter().find(|row| row.id == snapshot.device.id))
+            .or_else(|| devices.iter().find(|row| row.online))
             .or_else(|| devices.first())
             .ok_or("没有在米家账户中找到灯具。")?;
-        let snapshot = self.open(chosen.clone(), previous)?;
+        let snapshot = match self.open(chosen.clone(), previous.clone()) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let mut offline = previous.filter(|s| s.device.id == chosen.id).ok_or(error)?;
+                offline.device = chosen.clone();
+                offline.connection = None;
+                offline.values.clear();
+                offline
+            }
+        };
         self.save(devices.clone(), snapshot.clone());
         Ok(Saved { devices, snapshot })
     }
 
     pub fn open(&mut self, device: Device, previous: Option<Snapshot>) -> Result<Snapshot> {
         let properties = match previous {
-            Some(previous) if previous.device.spec_type == device.spec_type => previous.properties,
+            Some(previous)
+                if previous.device.spec_type == device.spec_type
+                    && (device.model != LYMAX_MESH_LAMP
+                        || previous.properties.contains_key("sensor")) =>
+            {
+                previous.properties
+            }
             _ => properties(&device.spec_type)?,
         };
         if properties.is_empty() {
@@ -225,7 +286,12 @@ impl Client {
             .map(|prop| json!({"did":snapshot.device.id,"siid":prop.service,"piid":prop.id}))
             .collect();
         let start = Instant::now();
-        let reply = self.send(&snapshot.device.id, "get", &params)?;
+        let reply = self.send(
+            &snapshot.device.id,
+            "get",
+            &params,
+            snapshot.properties.get("sensor"),
+        )?;
         snapshot.connection = Some((self.last_local, start.elapsed().as_millis()));
         snapshot.values = snapshot
             .properties
@@ -235,7 +301,8 @@ impl Client {
                     item["siid"].as_u64() == Some(u64::from(prop.service))
                         && item["piid"].as_u64() == Some(u64::from(prop.id))
                 })?;
-                Some((name.clone(), found.get("value")?.clone()))
+                (found["code"] == 0 && !found["value"].is_null())
+                    .then(|| (name.clone(), found["value"].clone()))
             })
             .collect();
         Ok(snapshot)
@@ -244,6 +311,34 @@ impl Client {
     pub fn apply(&mut self, snapshot: Snapshot, name: &str, value: Value) -> Result<Snapshot> {
         self.write_property(&snapshot, name, &value)?;
         self.readback(snapshot, &[(name, value)])
+    }
+
+    pub fn set_seat_sensing(&mut self, mut lamp: Snapshot, enabled: bool) -> Result<Snapshot> {
+        self.write_seat_sensing(&lamp, enabled)?;
+        for _ in 0..6 {
+            thread::sleep(Duration::from_millis(450));
+            lamp = self.read(lamp)?;
+            if lamp.seat_sensing() == Some(enabled) {
+                return Ok(lamp);
+            }
+        }
+        Err("灯具未确认入座感应设置，请刷新后重试。")
+    }
+
+    fn write_seat_sensing(&mut self, lamp: &Snapshot, enabled: bool) -> Result<()> {
+        let prop = lamp.writable("sensor").ok_or("此灯具不支持入座感应。")?;
+        let params = [json!({"did":lamp.device.id,"siid":prop.service,"piid":prop.id})];
+        let reply = self.send(&lamp.device.id, "get", &params, None)?;
+        let word = reply
+            .first()
+            .and_then(|v| v["value"].as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or("未读到入座感应设置。")?;
+        let updated = with_seat_sensing(word, enabled);
+        if updated != word {
+            self.write_property(lamp, "sensor", &json!(updated))?;
+        }
+        Ok(())
     }
 
     pub fn set_power(&mut self, mut snapshot: Snapshot, power: bool) -> Result<Snapshot> {
@@ -283,7 +378,7 @@ impl Client {
         let params = [
             json!({"did":snapshot.device.id,"siid":property.service,"piid":property.id,"value":value}),
         ];
-        self.send(&snapshot.device.id, "set", &params)?;
+        self.send(&snapshot.device.id, "set", &params, None)?;
         Ok(())
     }
 
@@ -293,7 +388,7 @@ impl Client {
             let property = snapshot.writable(name).ok_or("此灯具不支持该预设。")?;
             params.push(json!({"did":snapshot.device.id,"siid":property.service,"piid":property.id,"value":value}));
         }
-        self.send(&snapshot.device.id, "set", &params)?;
+        self.send(&snapshot.device.id, "set", &params, None)?;
         Ok(self.last_local)
     }
 
@@ -323,25 +418,36 @@ impl Client {
         Err("灯具没有确认更新，请刷新后重试。")
     }
 
-    fn send(&mut self, id: &str, action: &str, params: &[Value]) -> Result<Vec<Value>> {
+    fn send(
+        &mut self,
+        id: &str,
+        action: &str,
+        params: &[Value],
+        optional: Option<&Property>,
+    ) -> Result<Vec<Value>> {
         let read = action == "get";
         let validate = |result: Value| -> Option<Vec<Value>> {
             let Value::Array(items) = result else {
                 return None;
             };
-            (items.len() == params.len()
-                && params.iter().all(|param| {
-                    items.iter().any(|item| {
-                        item["siid"] == param["siid"]
-                            && item["piid"] == param["piid"]
-                            && match item["code"].as_i64() {
-                                Some(0) => !read || item.get("value").is_some(),
-                                Some(1) => !read,
-                                _ => false,
-                            }
-                    })
-                }))
-            .then_some(items)
+            if optional.is_none() && items.len() != params.len() {
+                return None;
+            }
+            params
+                .iter()
+                .all(|param| {
+                    optional.is_some_and(|p| param["siid"] == p.service && param["piid"] == p.id)
+                        || items.iter().any(|item| {
+                            item["siid"] == param["siid"]
+                                && item["piid"] == param["piid"]
+                                && match item["code"].as_i64() {
+                                    Some(0) => !read || !item["value"].is_null(),
+                                    Some(1) => !read,
+                                    _ => false,
+                                }
+                        })
+                })
+                .then_some(items)
         };
         if let Some(result) = self
             .lan
@@ -389,7 +495,10 @@ fn properties(kind: &str) -> Result<BTreeMap<String, Property>> {
         .as_array()
         .ok_or("米家返回了无效的设备规格。")?;
     for service in services {
-        if !text(service, "type").contains(":service:light:") {
+        let light = text(service, "type").contains(":service:light:");
+        let lymax_sensor = kind.split(':').nth(5) == Some("lymax-jfzndm")
+            && text(service, "type").contains(":service:occ-stting:");
+        if !light && !lymax_sensor {
             continue;
         }
         let siid = service["iid"].as_u64().unwrap_or_default() as u32;
@@ -398,10 +507,17 @@ fn properties(kind: &str) -> Result<BTreeMap<String, Property>> {
         };
         for prop in items {
             let name = text(prop, "type").split(':').nth(3).unwrap_or_default();
-            if !matches!(
-                name,
-                "on" | "brightness" | "color-temperature" | "color" | "mode" | "current-color-mode"
-            ) {
+            if !(light
+                && matches!(
+                    name,
+                    "on" | "brightness"
+                        | "color-temperature"
+                        | "color"
+                        | "mode"
+                        | "current-color-mode"
+                )
+                || lymax_sensor && name == "sensor")
+            {
                 continue;
             }
             let ranges = &prop["value-range"];
@@ -418,7 +534,14 @@ fn properties(kind: &str) -> Result<BTreeMap<String, Property>> {
                 .filter_map(|value| {
                     Some(Scene {
                         value: value["value"].as_u64()?.try_into().ok()?,
-                        name: scene_name(text(value, "description")).into(),
+                        name: if kind.split(':').nth(5) == Some("lymax-jfzndm")
+                            && !text(value, "comment").is_empty()
+                        {
+                            text(value, "comment")
+                        } else {
+                            scene_name(text(value, "description"))
+                        }
+                        .into(),
                     })
                 })
                 .collect();
@@ -476,12 +599,28 @@ fn scene_name(name: &str) -> &str {
     }
 }
 
+pub(crate) fn save_recipes_at(dir:&Path,items:&[recipes::Recipe])->std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    write_atomic(&dir.join("recipes.json"),&serde_json::to_vec(items)?)
+}
+
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().expect("lighting storage has a parent");
     fs::create_dir_all(parent)?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temp, data)?;
-    fs::rename(temp, path)
+    let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }
+        .map_err(std::io::Error::other)?
+        .to_u128();
+    let temp = path.with_extension(format!("{id:032x}.tmp"));
+    let result = (|| {
+        fs::write(&temp, data)?;
+        // Windows can redirect a packaged process's new files to another directory.
+        let source = fs::canonicalize(&temp)?;
+        fs::rename(&source, source.with_file_name(path.file_name().unwrap()))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn protect(path: &Path, data: &mut [u8]) -> Result<()> {
@@ -545,16 +684,28 @@ pub fn diagnostic(write: bool) -> Value {
     let Some(directory) = directory() else {
         return json!({"passed":false});
     };
-    let Some(saved) = cached(&directory) else {
-        return json!({"passed":false,"error":"未找到已配对的灯具。"});
-    };
+    let previous = cached(&directory).map(|saved| saved.snapshot);
     let mut client = Client::new(directory);
-    let snapshot = match client.read(saved.snapshot) {
-        Ok(snapshot) => snapshot,
+    let saved = match client.discover(previous) {
+        Ok(saved) => saved,
         Err(error) => return json!({"passed":false,"error":error}),
     };
+    let snapshot = saved.snapshot;
     if !write {
-        return json!({"passed":true,"device_count":saved.devices.len(),"values":snapshot.values});
+        let lamps: Vec<_> = saved.devices.iter().map(|device| {
+            let opened = if device.id == snapshot.device.id {
+                Ok(snapshot.clone())
+            } else {
+                client.open(device.clone(), None)
+            };
+            match opened {
+                Ok(lamp) => json!({"name":device.name,"model":device.model,"readable":lamp.power().is_some(),
+                    "rgb":lamp.writable("color").is_some(),"seat_sensing":lamp.seat_sensing(),"values":lamp.values}),
+                Err(error) => json!({"name":device.name,"model":device.model,"readable":false,"error":error}),
+            }
+        }).collect();
+        return json!({"passed":lamps.iter().all(|l| l["readable"] == true),
+            "device_count":lamps.len(),"values":snapshot.values,"lamps":lamps});
     }
     let Some(power) = snapshot.power().filter(|_| saved.devices.len() == 1) else {
         return json!({"passed":false,"error":"无法安全确定测试灯具的初始状态。"});

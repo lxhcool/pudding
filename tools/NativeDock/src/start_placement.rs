@@ -1,15 +1,15 @@
-use crate::{desktop::WindowMask, shell, shell_actions};
+use crate::{desktop::WindowMask, popup, shell, shell_actions};
 use std::{
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 use windows::{
     Win32::{
         Foundation::{HWND, RECT},
-        Graphics::{
-            Dwm::DwmFlush,
-            Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
         },
         System::{
             Com::{
@@ -132,7 +132,22 @@ impl Placement {
         })
     }
 
-    fn align(&mut self, dock: HWND, automation: &IUIAutomation) -> Option<()> {
+    fn mask(&self, alpha: u8) -> Option<StartMask> {
+        let launcher = WindowMask::begin_with_alpha(self.start.hwnd, false, alpha)?;
+        let search = self.search.as_ref().and_then(|surface| {
+            WindowMask::begin_with_alpha(surface.hwnd, false, alpha)
+        });
+        Some(StartMask { launcher, search })
+    }
+
+    fn align(
+        &mut self,
+        dock: HWND,
+        automation: &IUIAutomation,
+        mask: &mut Option<StartMask>,
+        reposition: bool,
+        opened: Instant,
+    ) -> Option<()> {
         let root = unsafe { automation.ElementFromHandle(self.start.hwnd) }.ok()?;
         let condition = unsafe {
             automation.CreatePropertyCondition(
@@ -141,35 +156,44 @@ impl Placement {
             )
         }
         .ok()?;
-        let deadline = Instant::now() + Duration::from_millis(850);
+        let deadline = opened + Duration::from_millis(850);
         let mut last = None;
         let mut settled = Instant::now();
         while Instant::now() < deadline {
+            // A slow or unavailable accessibility tree must not hide a usable Start menu.
+            if opened.elapsed() >= Duration::from_millis(380) {
+                mask.take();
+            }
             let frame = unsafe {
                 root.FindFirst(TreeScope_Descendants, &condition)
                     .and_then(|el| el.CurrentBoundingRectangle())
             };
             if let Ok(p) = frame {
                 let host = rect(self.start.hwnd)?;
-                if p.right > p.left
-                    && p.bottom > p.top
-                    && p.bottom <= host.bottom + 1
-                    && shell::start_foreground()
-                {
+                if p.right > p.left && p.bottom > p.top && shell::start_foreground() {
+                    let search = self.search.as_ref().and_then(|surface| rect(surface.hwnd));
+                    let reached_destination = search
+                        .and_then(|s| opening_frame(p, host, s, unsafe { GetDpiForWindow(dock) }))
+                        .is_some_and(|destination| (destination.top - p.top).abs() <= 1);
                     if last != Some(p) {
                         last = Some(p);
                         settled = Instant::now();
-                    } else if settled.elapsed() >= Duration::from_millis(24) {
-                        let (left, top) = target(dock, p)?;
-                        let (dx, dy) = (left - p.left, top - p.top);
-                        let dpi = unsafe { GetDpiForWindow(dock) } as f32 / 96.;
-                        let slide = (12. * dpi).round() as i32;
-                        self.start.shift(dx, dy + slide)?;
-                        if let Some(search) = &mut self.search {
-                            search.original = rect(search.hwnd)?;
-                            search.shift(dx, dy)?;
+                    }
+                    let motion_stopped = p.bottom <= host.bottom + 1
+                        && settled.elapsed() >= Duration::from_millis(40);
+                    if reached_destination || motion_stopped {
+                        if !reposition {
+                            return Some(());
                         }
-                        self.animate_reveal(dx, dy, slide);
+                        let frame = p;
+                        let (left, top) = target(dock, frame)?;
+                        let (dx, dy) = (left - frame.left, top - frame.top);
+                        self.start.original = host;
+                        self.start.shift(dx, dy)?;
+                        if let Some(surface) = &mut self.search {
+                            surface.original = search?;
+                            surface.shift(dx, dy)?;
+                        }
                         return Some(());
                     }
                 }
@@ -178,49 +202,68 @@ impl Placement {
         }
         None
     }
+}
 
-    fn animate_reveal(&mut self, dx: i32, dy: i32, slide: i32) {
-        let Some((target_x, target_y)) = self.start.applied.map(|(x, y)| (x, y - slide)) else {
-            return;
+// Windows 11 positions the search input host at its destination while the
+// launcher frame is still sliding. Use it only when both surfaces line up.
+fn opening_frame(frame: RECT, host: RECT, search: RECT, dpi: u32) -> Option<RECT> {
+    let height = frame.bottom - frame.top;
+    let inset = search.bottom - search.top - height;
+    if search.left > frame.left
+        || search.right < frame.right
+        || ((frame.left - search.left) - (search.right - frame.right)).abs() > 2
+        || (search.bottom - host.bottom).abs() > 1
+        || !(0..=(48 * dpi as i32 / 96)).contains(&inset)
+    {
+        return None;
+    }
+    let top = search.top + inset / 2;
+    Some(RECT {
+        top,
+        bottom: top + height,
+        ..frame
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_the_search_destination_while_start_is_still_sliding() {
+        let host = RECT {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2088,
         };
-        let duration = crate::popup::OPEN_DURATION;
-        let started = Instant::now();
-        loop {
-            let t = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.);
-            let eased = crate::popup::ease_out_cubic(t);
-            let y = target_y + (slide as f32 * (1. - eased)).round() as i32;
-            let alpha = (crate::popup::ease_out_cubic((t / 0.72).min(1.)) * 255.)
-                .round()
-                .clamp(1., 255.) as u8;
-            let _ = unsafe {
-                SetWindowPos(
-                    self.start.hwnd,
-                    None,
-                    target_x,
-                    y,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-                )
-            };
-            let _ = unsafe {
-                SetLayeredWindowAttributes(
-                    self.start.hwnd,
-                    windows::Win32::Foundation::COLORREF(0),
-                    alpha,
-                    LWA_ALPHA,
-                )
-            };
-            if t >= 1. {
-                self.start.applied = Some((target_x, target_y));
-                let _ = unsafe { DwmFlush() };
-                break;
-            }
-            if unsafe { DwmFlush() }.is_err() {
-                thread::sleep(Duration::from_millis(8));
-            }
-        }
-        let _ = (dx, dy);
+        let search = RECT {
+            left: 1320,
+            top: 963,
+            right: 2520,
+            bottom: 2088,
+        };
+        let entering = RECT {
+            left: 1438,
+            top: 1745,
+            right: 2401,
+            bottom: 2834,
+        };
+        let final_frame = RECT {
+            top: 981,
+            bottom: 2070,
+            ..entering
+        };
+        assert_eq!(
+            opening_frame(entering, host, search, 144),
+            Some(final_frame)
+        );
+        assert_eq!(
+            opening_frame(final_frame, host, search, 144),
+            Some(final_frame)
+        );
+        assert!(opening_frame(entering, host, RECT { left: 0, ..search }, 144).is_none());
+        assert!(opening_frame(entering, host, RECT { top: 0, ..search }, 144).is_none());
     }
 }
 
@@ -268,34 +311,97 @@ pub fn open(dock: Option<HWND>) -> Option<Placement> {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    open_at(dock, true)
+}
+
+fn open_at(dock: HWND, reposition: bool) -> Option<Placement> {
+    let placement = Placement::discover(dock);
+    let mut mask = placement.as_ref().and_then(|p| p.mask(0));
+    let opened = Instant::now();
+    toggle_native();
+    let mut placement = placement?;
     let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let result = (|| {
-        let mut placement = Placement::discover(dock)?;
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER) }.ok()?;
         if let Ok(timed) = automation.cast::<IUIAutomation2>() {
             let _ = unsafe { timed.SetConnectionTimeout(200) };
             let _ = unsafe { timed.SetTransactionTimeout(200) };
         }
-        // Mask both independent shell surfaces before asking Explorer to show
-        // Start. The accessibility tree still receives its final native layout.
-        let _mask = WindowMask::begin(placement.start.hwnd, false)?;
-        let _search_mask = match &placement.search {
-            Some(search) => Some(WindowMask::begin(search.hwnd, false)?),
-            None => None,
-        };
-        toggle_native();
-        let aligned = placement.align(dock, &automation).is_some();
-        Some(aligned.then_some(placement))
+        placement.align(dock, &automation, &mut mask, reposition, opened)?;
+        if let Some(mask) = &mask {
+            mask.animate(true);
+        }
+        Some(placement)
     })();
     if initialized {
         unsafe { CoUninitialize() }
     }
-    match result {
-        Some(placement) => placement,
-        None => {
-            toggle_native();
-            None
+    result
+}
+
+struct StartMask {
+    launcher: WindowMask,
+    search: Option<WindowMask>,
+}
+
+impl StartMask {
+    fn animate(&self, opening: bool) {
+        let duration = if opening { popup::OPEN_DURATION } else { popup::CLOSE_DURATION };
+        let started = Instant::now();
+        while shell::start_foreground() {
+            let progress = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+            let alpha = if opening {
+                popup::ease_out_cubic((progress / 0.72).min(1.))
+            } else {
+                1. - popup::ease_out_quad(progress)
+            };
+            let alpha = (alpha * 255.).round() as u8;
+            if self.launcher.alpha(alpha).is_err() {
+                break;
+            }
+            if let Some(search) = &self.search {
+                let _ = search.alpha(alpha);
+            }
+            if progress >= 1. {
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
         }
     }
+}
+
+pub fn close(dock: Option<HWND>, placement: Option<&Placement>) {
+    let discovered = placement.is_none().then(|| dock.and_then(Placement::discover)).flatten();
+    let mask = placement.or(discovered.as_ref()).and_then(|placement| placement.mask(255));
+    if let Some(mask) = &mask {
+        mask.animate(false);
+    }
+    if shell::start_foreground() {
+        toggle_native();
+    }
+    if mask.is_some() {
+        // Keep the real panel hidden during the shell's exit transition.
+        thread::sleep(Duration::from_millis(220));
+    }
+}
+
+pub fn toggle_from_dock(dock: HWND) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let dock = dock.0 as usize;
+    thread::spawn(move || {
+        unsafe {
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let dock = HWND(dock as *mut _);
+        if shell::start_foreground() {
+            close(Some(dock), None);
+        } else {
+            open_at(dock, false);
+        }
+        BUSY.store(false, Ordering::Release);
+    });
 }

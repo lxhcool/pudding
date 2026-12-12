@@ -26,12 +26,15 @@ mod seasonal;
 mod shell;
 mod shell_actions;
 mod spectrum;
+mod start_panel;
 mod start_placement;
 mod status_panels;
 mod taskbar;
 mod tray_overflow;
 mod tray_notifications;
 mod unread_badge;
+mod updates;
+mod workspace;
 
 use audio::Audio;
 use desktop::{AppTile, Preview, Window};
@@ -66,6 +69,7 @@ const CLOSE: &[u16] = &[0x00d7];
 #[derive(Default)]
 struct Options {
     report: Option<PathBuf>,
+    capture: Option<PathBuf>,
     duration: Option<Duration>,
     preview: Option<isize>,
     appearance_preview: bool,
@@ -78,9 +82,11 @@ struct Options {
     lighting_check: Option<bool>,
     lighting_login_check: bool,
     native_app: bool,
+    mirror:Option<appearance_preview::Mirror>,
     background: bool,
     quit: bool,
     initial_feature: Option<app_runtime::Feature>,
+    initial_section: Option<app_window::Section>,
     verify_wifi: bool,
 }
 
@@ -137,6 +143,7 @@ impl Options {
             })?;
             match arg.to_str() {
                 Some("--report") => options.report = Some(value.into()),
+                Some("--capture")=>options.capture=Some(value.into()),
                 Some("--data-dir") => options.data_dir = Some(value.into()),
                 Some("--style-file") => options.style_file = Some(value.into()),
                 Some("--popup") => options.popup = value.into_string().ok(),
@@ -144,7 +151,12 @@ impl Options {
                     options.initial_feature = Some(match value.to_str() {
                         Some("home") => app_runtime::Feature::Home,
                         Some("dock") => app_runtime::Feature::Dock,
+                        Some("modules") | Some("tools") => {
+                            options.initial_section=Some(if value=="modules" {app_window::Section::Modules}else{app_window::Section::Tools});
+                            app_runtime::Feature::Dock
+                        }
                         Some("widgets") => app_runtime::Feature::Widgets,
+                        Some("updates") => app_runtime::Feature::Updates,
                         Some("lighting") => app_runtime::Feature::Lighting,
                         _ => {
                             return Err(io::Error::new(

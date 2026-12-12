@@ -139,10 +139,7 @@
                             <Border Grid.Row="1" Grid.ColumnSpan="3" BorderBrush="{DynamicResource ShellDivider}" BorderThickness="0,0,0,1"/>
 
                             <!-- Icon Size -->
-                            <StackPanel VerticalAlignment="Center" Margin="0,0,14,0">
-                                <TextBlock Text="图标大小" FontWeight="Medium"/>
-                                <TextBlock Text="控制 Dock 图标的基础显示尺寸" Foreground="{DynamicResource ShellQuiet}" FontSize="11.5" Margin="0,3,0,0"/>
-                            </StackPanel>
+                            <TextBlock Text="图标大小" FontWeight="Medium" VerticalAlignment="Center"/>
                             <Slider x:Name="IconSizeSlider" Grid.Column="1" Style="{DynamicResource ShellSlider}"
                                     Minimum="16" Maximum="48" ValueChanged="AppearanceChanged"
                                     AutomationProperties.Name="图标大小"/>
@@ -152,10 +149,7 @@
                             </Border>
 
                             <!-- Hover Scale -->
-                            <StackPanel Grid.Row="1" VerticalAlignment="Center" Margin="0,0,14,0">
-                                <TextBlock Text="悬停放大" FontWeight="Medium"/>
-                                <TextBlock Text="鼠标经过图标时的缩放增强幅度" Foreground="{DynamicResource ShellQuiet}" FontSize="11.5" Margin="0,3,0,0"/>
-                            </StackPanel>
+                            <TextBlock Grid.Row="1" Text="悬停放大" FontWeight="Medium" VerticalAlignment="Center"/>
                             <Slider x:Name="HoverSlider" Grid.Row="1" Grid.Column="1" Style="{DynamicResource ShellSlider}"
                                     Minimum="0" Maximum="75" ValueChanged="AppearanceChanged"
                                     AutomationProperties.Name="悬停放大"/>
@@ -165,10 +159,7 @@
                             </Border>
 
                             <!-- Bottom Gap -->
-                            <StackPanel Grid.Row="2" VerticalAlignment="Center" Margin="0,0,14,0">
-                                <TextBlock Text="底部间距" FontWeight="Medium" ToolTip="距离屏幕可用区域底边"/>
-                                <TextBlock Text="Dock 距离屏幕可用区域底边的像素" Foreground="{DynamicResource ShellQuiet}" FontSize="11.5" Margin="0,3,0,0"/>
-                            </StackPanel>
+                            <TextBlock Grid.Row="2" Text="底部间距" FontWeight="Medium" VerticalAlignment="Center" ToolTip="距离屏幕可用区域底边"/>
                             <Slider x:Name="GapSlider" Grid.Row="2" Grid.Column="1" Style="{DynamicResource ShellSlider}"
                                     Minimum="0" Maximum="48" ValueChanged="AppearanceChanged"
                                     AutomationProperties.Name="底部间距" ToolTip="距离屏幕可用区域底边"/>

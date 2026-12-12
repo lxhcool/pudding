@@ -2,6 +2,7 @@ use super::{Client, Result, Snapshot, directory, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     path::Path,
     sync::{
@@ -46,6 +47,15 @@ impl Default for Recipe {
 }
 
 impl Recipe {
+    pub fn supported_by(&self, snapshot: &Snapshot) -> bool {
+        let look = if self.white {
+            "color-temperature"
+        } else {
+            "color"
+        };
+        snapshot.writable(look).is_some() && snapshot.writable("brightness").is_some()
+    }
+
     pub fn normalize(mut self) -> Result<Self> {
         self.name = self.name.trim().to_string();
         let valid = (1..=24).contains(&self.name.chars().count())
@@ -420,22 +430,32 @@ struct Program {
     stopped: Arc<AtomicBool>,
 }
 
-static PROGRAM: Mutex<Option<Program>> = Mutex::new(None);
+static PROGRAMS: Mutex<BTreeMap<String, Program>> = Mutex::new(BTreeMap::new());
 
-pub fn active() -> Option<String> {
-    PROGRAM
+pub fn active(device: &str) -> Option<String> {
+    PROGRAMS
         .lock()
         .ok()?
-        .as_ref()
+        .get(device)
         .map(|program| program.label.clone())
 }
 
-pub fn stop() {
-    if let Ok(mut program) = PROGRAM.lock() {
-        if let Some(previous) = program.take() {
-            previous.stopped.store(true, Ordering::Release);
-        }
+pub fn stop(device: &str) {
+    if let Some(previous) = PROGRAMS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(device)
+    {
+        previous.stopped.store(true, Ordering::Release);
     }
+}
+
+pub fn stop_all() {
+    let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+    for previous in programs.values() {
+        previous.stopped.store(true, Ordering::Release);
+    }
+    programs.clear();
 }
 
 pub fn start(
@@ -444,20 +464,25 @@ pub fn start(
     client: Arc<Mutex<Client>>,
 ) -> Result<Option<Snapshot>> {
     let recipe = recipe.normalize()?;
-    stop();
+    let frame = recipe.frame(&snapshot, 0., true)?;
     if recipe.effect == 0 {
-        let frame = recipe.frame(&snapshot, 0., true)?;
         let mut client = client.lock().unwrap_or_else(|error| error.into_inner());
+        stop(&snapshot.device.id);
         client.send_batch(&snapshot, &frame)?;
         return client.readback(snapshot, &frame).map(Some);
     }
-    recipe.frame(&snapshot, 0., true)?;
     let stopped = Arc::new(AtomicBool::new(false));
-    if let Ok(mut active) = PROGRAM.lock() {
-        *active = Some(Program {
-            label: recipe.name.clone(),
-            stopped: stopped.clone(),
-        });
+    {
+        let mut programs = PROGRAMS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = programs.insert(
+            snapshot.device.id.clone(),
+            Program {
+                label: recipe.name.clone(),
+                stopped: stopped.clone(),
+            },
+        ) {
+            previous.stopped.store(true, Ordering::Release);
+        }
     }
     thread::spawn(move || {
         let clock = Instant::now();
@@ -488,13 +513,12 @@ pub fn start(
                     .max(Duration::from_millis(10)),
             );
         }
-        if let Ok(mut active) = PROGRAM.lock() {
-            if active
-                .as_ref()
+        if let Ok(mut programs) = PROGRAMS.lock()
+            && programs
+                .get(&snapshot.device.id)
                 .is_some_and(|program| Arc::ptr_eq(&program.stopped, &stopped))
-            {
-                *active = None;
-            }
+        {
+            programs.remove(&snapshot.device.id);
         }
     });
     Ok(None)

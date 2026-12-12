@@ -49,6 +49,7 @@ pub enum Command {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Track {
+    pub elapsed_ms:u64,
     pub id: u64,
     pub title: String,
     pub artist: String,

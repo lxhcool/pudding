@@ -85,8 +85,6 @@
                 <Viewbox Width="22" Height="22"><Canvas Width="24" Height="24"><Path Stroke="#34D399" StrokeThickness="1.6" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
                     Data="M 9,18 H 15 M 10,21 H 14 M 8,14 C 3,10 6,3 12,3 C 18,3 21,10 16,14 L 15,16 H 9 Z" /></Canvas></Viewbox>
             </Border>
-            <TextBlock Text="把灯光放在手边" FontSize="15" FontWeight="Medium" HorizontalAlignment="Center" />
-            <TextBlock Text="连接米家，调出喜欢的颜色。" Foreground="{StaticResource LightingMuted}" HorizontalAlignment="Center" Margin="0,7,0,16" />
             <Border x:Name="QrSurface" Background="White" CornerRadius="10" Padding="8" Width="176" Height="176" HorizontalAlignment="Center" Visibility="Collapsed" Margin="0,0,0,12">
                 <Image x:Name="QrImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="NearestNeighbor" />
             </Border>

@@ -1,3 +1,4 @@
+use super::lamp_cards::{Action, Cards};
 use super::{ClickArea, Hit as PanelHit, RIGHT, area, button, slider, switch};
 use crate::{
     lighting::{self, Client, Device, Saved, Snapshot, auth, recipes},
@@ -29,6 +30,30 @@ pub enum Tab {
     Recipes,
 }
 
+impl Tab {
+    fn available(self, lamp: &Snapshot) -> bool {
+        match self {
+            Self::Color => lamp.writable("color").is_some(),
+            Self::White => lamp.writable("color-temperature").is_some(),
+            Self::Scene => lamp.writable("mode").is_some_and(|p| !p.choices.is_empty()),
+            Self::Recipes => {
+                lamp.writable("brightness").is_some()
+                    && (Self::White.available(lamp) || Self::Color.available(lamp))
+            }
+        }
+    }
+
+    fn initial(lamp: &Snapshot) -> Self {
+        if lamp.number("current-color-mode") == Some(2) && Self::White.available(lamp) {
+            return Self::White;
+        }
+        [Self::Color, Self::White, Self::Scene]
+            .into_iter()
+            .find(|tab| tab.available(lamp))
+            .unwrap_or(Self::White)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Control {
     Color,
@@ -50,6 +75,7 @@ impl Control {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Hit {
     Power,
+    SeatSensing(bool),
     Tab(Tab),
     Adjust(Control),
     Preset(u32),
@@ -58,8 +84,8 @@ pub enum Hit {
     Scene(u32),
     Hex,
     Refresh,
-    Picker,
-    Select(usize),
+    AllLights,
+    Card(usize, Action),
     Login,
     CancelLogin,
     NewRecipe,
@@ -83,7 +109,8 @@ pub struct State {
     pub client: Option<Arc<Mutex<Client>>>,
     pub snapshot: Option<Snapshot>,
     pub devices: Vec<Device>,
-    pub picker: bool,
+    pub details: bool,
+    pub cards: Cards,
     pub login: Option<auth::Session>,
     qr: Option<(Vec<u8>, ID2D1Bitmap)>,
     updated: Option<Instant>,
@@ -104,11 +131,15 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(store: &recipes::Store, row: Option<usize>) -> Self {
+    pub fn new(store: &recipes::Store, row: Option<usize>, lamp: &Snapshot) -> Self {
         let recipe = row
             .and_then(|row| store.entries().get(row))
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_else(|| recipes::Recipe {
+                white: !Tab::Color.available(lamp),
+                temperature: lamp.number("color-temperature").unwrap_or(2700),
+                ..Default::default()
+            });
         let values = [
             recipe.name.clone(),
             recipe.colors.join(", "),
@@ -200,7 +231,9 @@ impl Editor {
         if let Some(bri) = snapshot.number("brightness") {
             self.values[3] = bri.clamp(1, 100).to_string().encode_utf16().collect();
         }
-        let is_white = snapshot.number("current-color-mode") == Some(2) && self.recipe.effect < 2;
+        let is_white = (!Tab::Color.available(snapshot)
+            || snapshot.number("current-color-mode") == Some(2))
+            && self.recipe.effect < 2;
         if is_white {
             self.recipe.white = true;
             if let Some(temp) = snapshot.number("color-temperature") {
@@ -252,20 +285,15 @@ impl State {
             .map(|saved| (Some(saved.snapshot), saved.devices))
             .unwrap_or_default();
         let client = enabled.then(lighting::shared_client).flatten();
-        let tab = if snapshot
-            .as_ref()
-            .and_then(|s| s.number("current-color-mode"))
-            == Some(2)
-        {
-            Tab::White
-        } else {
-            Tab::Color
-        };
+        let tab = snapshot.as_ref().map(Tab::initial).unwrap_or(Tab::White);
+        let mut cards = Cards::default();
+        cards.sync(&devices, snapshot.as_ref());
         Self {
             client,
             snapshot,
             devices,
-            picker: false,
+            details: false,
+            cards,
             login: None,
             qr: None,
             updated: None,
@@ -282,6 +310,7 @@ impl State {
     pub fn complete_discovery(&mut self, result: lighting::Result<Saved>) -> Option<&'static str> {
         match result {
             Ok(saved) => {
+                self.cards.sync(&saved.devices, Some(&saved.snapshot));
                 self.devices = saved.devices;
                 self.complete(Ok(saved.snapshot))
             }
@@ -313,7 +342,17 @@ impl State {
         self.preview = None;
         match result {
             Ok(snapshot) => {
-                self.online = true;
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|old| old.device.id != snapshot.device.id)
+                {
+                    self.tab = Tab::initial(&snapshot);
+                    self.hue = None;
+                    self.offset = 0;
+                    self.editor = None;
+                }
+                self.online = !snapshot.values.is_empty();
                 self.snapshot = Some(snapshot);
                 None
             }
@@ -350,7 +389,9 @@ impl State {
                 Control::Temperature => Some(2),
                 _ => None,
             };
-            if let Some(mode) = mode {
+            if let Some(mode) =
+                mode.filter(|_| snapshot.properties.contains_key("current-color-mode"))
+            {
                 snapshot
                     .values
                     .insert("current-color-mode".into(), serde_json::json!(mode));
@@ -372,6 +413,9 @@ impl State {
     }
 
     pub fn summary(&self) -> (String, Option<bool>) {
+        if self.devices.len() > 1 && !self.details {
+            return (format!("{} 盏灯", self.devices.len()), None);
+        }
         let Some(snapshot) = &self.snapshot else {
             return ("连接米家灯具".into(), None);
         };
@@ -381,29 +425,44 @@ impl State {
             } else {
                 "灯具暂时离线"
             };
-            return (status.into(), snapshot.power());
+            return (
+                format!("{status} · {}", snapshot.device.name),
+                snapshot.power(),
+            );
         }
         let power = snapshot.power();
         let text = match power {
             Some(true) => snapshot
                 .number("brightness")
-                .map(|value| format!("{value}% · {}", snapshot.device.name))
+                .map(|value| format!("{value}%"))
                 .unwrap_or_else(|| "已开启".into()),
             Some(false) => "已关闭".into(),
             None => "灯具暂时离线".into(),
         };
-        (text, power)
+        (format!("{text} · {}", snapshot.device.name), power)
     }
 
-    pub fn height(&self) -> f32 {
+    pub fn grouped(&self) -> bool {
+        self.has_cards() && !self.details && self.login.is_none()
+    }
+
+    pub fn can_return_to_list(&self) -> bool {
+        self.details && self.has_cards() && self.login.is_none()
+    }
+
+    pub fn has_cards(&self) -> bool {
+        self.devices.len() > 1 || self.cards.focused().is_some()
+    }
+
+    pub fn height(&self, width: f32) -> f32 {
         if self.login.is_some() {
             return 306.;
         }
-        if self.picker {
-            return 92. + self.devices.len().min(6) as f32 * 34.;
+        if self.grouped() {
+            return self.cards.height(width);
         }
         if self.snapshot.is_none() {
-            return 169.;
+            return 114.;
         }
         self.brightness_y() + 62.
     }
@@ -415,20 +474,22 @@ impl State {
             .map_or(0, |p| p.choices.len())
     }
 
-    pub fn scroll(&mut self, clicks: i32) -> bool {
-        if self.picker {
-            let next = (self.offset as i32 - clicks)
-                .clamp(0, self.devices.len().saturating_sub(6) as i32)
-                as usize;
-            let changed = next != self.offset;
-            self.offset = next;
-            return changed;
+    pub fn scroll(&mut self, clicks: i32, width: f32) -> bool {
+        if self.grouped() {
+            return self.cards.scroll(clicks, width);
         }
         if self.tab == Tab::Recipes && self.editor.is_none() {
-            let count = self
-                .recipes
-                .as_ref()
-                .map_or(0, |store| store.entries().len());
+            let count =
+                self.recipes
+                    .as_ref()
+                    .zip(self.snapshot.as_ref())
+                    .map_or(0, |(store, lamp)| {
+                        store
+                            .entries()
+                            .iter()
+                            .filter(|r| r.supported_by(lamp))
+                            .count()
+                    });
             let next =
                 (self.offset as i32 - clicks * 2).clamp(0, count.saturating_sub(8) as i32) as usize;
             let changed = next != self.offset;
@@ -511,6 +572,7 @@ impl State {
         p: &Popup,
         fonts: &[IDWriteTextFormat; 3],
         center: &IDWriteTextFormat,
+        right_font: &IDWriteTextFormat,
         areas: &mut Vec<ClickArea>,
         hover: Option<PanelHit>,
         busy: bool,
@@ -536,34 +598,12 @@ impl State {
             light_area(areas, bounds, Hit::CancelLogin);
             return Ok(());
         }
-        if self.picker {
-            p.text("选择灯具", [L, 42., R, 64.], text, primary);
-            p.text("完成", [R - 31., 42., R, 64.], muted, body);
-            light_area(areas, [R - 45., 40., R, 66.], Hit::Picker);
-            for (index, device) in self.devices.iter().enumerate().skip(self.offset).take(6) {
-                let y = 67. + (index - self.offset) as f32 * 34.;
-                let bounds = [L, y, R, y + 31.];
-                let action = Hit::Select(index);
-                let selected = self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.device.id == device.id);
-                button(
-                    p,
-                    bounds,
-                    selected || hover == Some(PanelHit::Light(action)),
-                );
-                p.text(&device.name, [L + 9., y, R - 12., bounds[3]], text, body);
-                if !busy && !selected {
-                    light_area(areas, bounds, action);
-                }
-            }
+        if self.grouped() {
+            self.cards.paint(p, fonts, right_font, areas, !busy);
             return Ok(());
         }
         let Some(snapshot) = &self.snapshot else {
-            p.text("把灯光放在手边", [L, 52., R, 80.], text, primary);
-            p.text("连接米家，调出喜欢的颜色。", [L, 82., R, 110.], muted, body);
-            let bounds = [106., 110., 222., 143.];
+            let bounds = [106., 55., 222., 88.];
             button(p, bounds, hover == Some(PanelHit::Light(Hit::Login)));
             p.text(
                 if busy {
@@ -571,25 +611,37 @@ impl State {
                 } else {
                     "连接米家"
                 },
-                [137., 110., 218., 143.],
+                bounds,
                 text,
-                body,
+                center,
             );
             if !busy {
                 light_area(areas, bounds, Hit::Login);
             }
             return Ok(());
         };
-        let name = &snapshot.device.name;
-        p.text(name, [L, 54., R - 102., 80.], text, primary);
-        if self.devices.len() > 1 {
-            let pick = [R - 102., 56., R - 48., 78.];
-            let card_bg = if p.light { [0, 0, 0, 12] } else { [255, 255, 255, 16] };
-            p.tile(pick, 7., card_bg);
-            button(p, pick, hover == Some(PanelHit::Light(Hit::Picker)));
-            p.text("切换 ⌄", pick, muted, center);
-            light_area(areas, pick, Hit::Picker);
+        let list_back = self.can_return_to_list();
+        if list_back {
+            let top = if p.is_embedded() { 39. } else { 9. };
+            let back = [L, top, L + 114., top + 28.];
+            let tint = if p.light { [0, 0, 0, 13] } else { [255, 255, 255, 20] };
+            p.tile(back, 8., tint);
+            button(p, back, hover == Some(PanelHit::Light(Hit::AllLights)));
+            let label = if self.cards.focused().is_some() { "←  返回灯具控制" } else { "←  返回灯具列表" };
+            p.text(label, back, text, center);
+            light_area(areas, back, Hit::AllLights);
         }
+        let (name_y, status_y, switch_y) = if list_back && p.is_embedded() {
+            (69., 91., 82.)
+        } else {
+            (54., 80., 75.)
+        };
+        p.text(
+            snapshot.device.display_name(),
+            [L, name_y, R - 46., name_y + 24.],
+            text,
+            primary,
+        );
         let power = requested_power.or_else(|| self.summary().1);
         let status = if let Some(msg) = message {
             msg.to_string()
@@ -611,7 +663,7 @@ impl State {
             "灯具暂时离线".into()
         };
         p.tile(
-            [L + 1., 87., L + 5., 91.],
+            [L + 1., status_y + 7., L + 5., status_y + 11.],
             2.,
             if self.online && power == Some(true) {
                 [165, 198, 170, 255]
@@ -619,19 +671,29 @@ impl State {
                 [164, 163, 177, 180]
             },
         );
-        p.text(&status, [L + 10., 80., R - 45., 98.], muted, secondary);
-        switch(p, R - 20., 75., power);
+        p.text(&status, [L + 10., status_y, R - 45., status_y + 18.], muted, secondary);
+        switch(p, R - 20., switch_y, power);
         if self.can_toggle() {
-            light_area(areas, [R - 40., 62., R, 88.], Hit::Power);
+            light_area(areas, [R - 40., switch_y - 13., R, switch_y + 13.], Hit::Power);
         }
         if !self.online && !busy {
-            p.text("重新连接", [R - 94., 82., R - 24., 107.], muted, body);
-            light_area(areas, [R - 98., 82., R - 24., 107.], Hit::Login);
+            let reconnect = [R - 104., status_y, R - 44., status_y + 19.];
+            p.text("重新连接", reconnect, muted, body);
+            light_area(areas, reconnect, Hit::Login);
         }
         let active = self.online && !busy;
         let tabs = [L, 110., R, 146.];
         let tab_gap = 3.0f32;
-        let tab_width = (R - L - 6. - tab_gap * 3.) / 4.;
+        let available_tabs = [
+            (Tab::Color, "彩光"),
+            (Tab::White, "白光"),
+            (Tab::Scene, "场景"),
+            (Tab::Recipes, "我的"),
+        ]
+        .into_iter()
+        .filter(|(tab, _)| tab.available(snapshot));
+        let count = available_tabs.clone().count().max(1) as f32;
+        let tab_width = (R - L - 6. - tab_gap * (count - 1.)) / count;
         p.tile(
             tabs,
             9.,
@@ -650,15 +712,7 @@ impl State {
                 [91, 91, 105, 91]
             },
         );
-        for (index, (tab, label)) in [
-            (Tab::Color, "彩光"),
-            (Tab::White, "白光"),
-            (Tab::Scene, "场景"),
-            (Tab::Recipes, "我的"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (index, (tab, label)) in available_tabs.enumerate() {
             let x = L + 3. + (tab_width + tab_gap) * index as f32;
             let bounds = [x, 113., x + tab_width, 143.];
             let action = Hit::Tab(tab);
@@ -787,7 +841,11 @@ impl State {
                         ("冷白", 6500, [198, 224, 255, 255]),
                     ];
                     let col_w = (R - L - 12.) / 3.;
-                    for (i, (label, temp, dot)) in presets.into_iter().enumerate() {
+                    for (i, (label, temp, dot)) in presets
+                        .into_iter()
+                        .filter(|(_, temp, _)| (prop.minimum..=prop.maximum).contains(temp))
+                        .enumerate()
+                    {
                         let x = L + (col_w + 6.) * (i % 3) as f32;
                         let y = 226. + (i / 3) as f32 * 48.;
                         let bounds = [x, y, x + col_w, y + 42.];
@@ -803,23 +861,37 @@ impl State {
                             muted,
                             secondary,
                         );
-                        if active && (prop.minimum..=prop.maximum).contains(&temp) {
+                        if active {
                             light_area(areas, bounds, action);
                         }
                     }
-                    p.text("快捷亮度", [L, 326., R, 344.], muted, secondary);
-                    let cur_bri = self.number("brightness").unwrap_or(0);
-                    let b_w = (R - L - 18.) / 4.;
-                    for (i, bri) in [20u32, 45, 75, 100].into_iter().enumerate() {
-                        let x = L + (b_w + 6.) * i as f32;
-                        let bounds = [x, 348., x + b_w, 378.];
-                        let action = Hit::Brightness(bri);
-                        let is_selected = cur_bri.abs_diff(bri) <= 4;
-                        p.tile(bounds, 8., if is_selected { selected_bg } else { card_bg });
-                        button(p, bounds, hover == Some(PanelHit::Light(action)));
-                        p.text(&format!("{bri}%"), bounds, text, center);
-                        if active && snapshot.writable("brightness").is_some() {
-                            light_area(areas, bounds, action);
+                    if snapshot.writable("sensor").is_some() {
+                        let bounds = [L, 336., R, 378.];
+                        p.text("入座感应", [L + 8., 336., R - 105., 378.], text, body);
+                        let enabled = snapshot.seat_sensing();
+                        if let Some(enabled) = enabled {
+                            switch(p, R - 21., 357., Some(enabled));
+                            if active {
+                                light_area(areas, bounds, Hit::SeatSensing(!enabled));
+                            }
+                        } else {
+                            p.text("暂未读到", [R - 64., 336., R, 378.], muted, secondary);
+                        }
+                    } else {
+                        p.text("快捷亮度", [L, 326., R, 344.], muted, secondary);
+                        let cur_bri = self.number("brightness").unwrap_or(0);
+                        let b_w = (R - L - 18.) / 4.;
+                        for (i, bri) in [20u32, 45, 75, 100].into_iter().enumerate() {
+                            let x = L + (b_w + 6.) * i as f32;
+                            let bounds = [x, 348., x + b_w, 378.];
+                            let action = Hit::Brightness(bri);
+                            let is_selected = cur_bri.abs_diff(bri) <= 4;
+                            p.tile(bounds, 8., if is_selected { selected_bg } else { card_bg });
+                            button(p, bounds, hover == Some(PanelHit::Light(action)));
+                            p.text(&format!("{bri}%"), bounds, text, center);
+                            if active && snapshot.writable("brightness").is_some() {
+                                light_area(areas, bounds, action);
+                            }
                         }
                     }
                 }
@@ -917,6 +989,7 @@ impl State {
         hover: Option<PanelHit>,
         active: bool,
     ) {
+        let Some(lamp) = &self.snapshot else { return };
         let [primary, small, body] = fonts;
         let text = p.ink();
         let muted = p.muted();
@@ -1015,6 +1088,9 @@ impl State {
             let effects = ["静态", "呼吸", "渐变", "循环", "烛火", "雷雨"];
             let eff_w = (R - L - 12.) / 3.;
             for (i, name) in effects.into_iter().enumerate() {
+                if i >= 2 && !Tab::Color.available(lamp) {
+                    continue;
+                }
                 let ex = L + (eff_w + 6.) * (i % 3) as f32;
                 let ey = 230. + (i / 3) as f32 * 28.;
                 pill_btn(
@@ -1029,6 +1105,9 @@ impl State {
 
             // Color / White mode toggle (uniform 62x24 pills) + live color preview dots flush right
             for (i, name) in ["彩光", "白光"].into_iter().enumerate() {
+                if !Tab::Color.available(lamp) || !Tab::White.available(lamp) {
+                    break;
+                }
                 let mx = L + i as f32 * 68.;
                 let white = i != 0;
                 pill_btn(
@@ -1055,13 +1134,17 @@ impl State {
 
             // Visual quick-pick palette aligned flush to [L, R]
             if editor.recipe.white {
-                let temps = [2200u32, 2700, 4000, 6500];
-                let tw = (R - L - 18.) / 4.;
+                let temperatures = [2200u32, 2700, 4000, 6500].into_iter().filter(|temp| {
+                    lamp.writable("color-temperature")
+                        .is_some_and(|p| (p.minimum..=p.maximum).contains(temp))
+                });
+                let count = temperatures.clone().count().max(1) as f32;
+                let tw = (R - L - 6. * (count - 1.)) / count;
                 let cur_t: u32 = String::from_utf16_lossy(&editor.values[2])
                     .trim()
                     .parse()
                     .unwrap_or(0);
-                for (i, temp) in temps.into_iter().enumerate() {
+                for (i, temp) in temperatures.enumerate() {
                     let tx = L + (tw + 6.) * i as f32;
                     pill_btn(
                         areas,
@@ -1158,7 +1241,12 @@ impl State {
             p.text("保存", save_rect, [255, 255, 255, 255], center);
             light_area(areas, save_rect, Hit::SaveRecipe);
         } else if let Some(store) = &self.recipes {
-            let total = store.entries().len();
+            let entries = store
+                .entries()
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.supported_by(lamp));
+            let total = entries.clone().count();
             p.text("我的灯光", [L, 155., L + 64., 181.], muted, small);
             draw_button(
                 areas,
@@ -1168,7 +1256,8 @@ impl State {
                 true,
             );
             let mut action_right = R - 53.;
-            if recipes::active().is_some() {
+            let active_recipe = recipes::active(&lamp.device.id);
+            if active_recipe.is_some() {
                 draw_button(
                     areas,
                     [action_right - 72., 155., action_right, 181.],
@@ -1198,15 +1287,9 @@ impl State {
             } else {
                 [255, 255, 255, 30]
             };
-            let active_recipe = recipes::active();
-            for (index, recipe) in store
-                .entries()
-                .iter()
-                .enumerate()
-                .skip(self.offset)
-                .take(visible)
+            for (visible_index, (index, recipe)) in
+                entries.skip(self.offset).take(visible).enumerate()
             {
-                let visible_index = index - self.offset;
                 let width = (R - L - 6.) / 2.;
                 let x = L + width * (visible_index % 2) as f32;
                 let y = 188. + (visible_index / 2) as f32 * 48.;
@@ -1275,6 +1358,51 @@ impl State {
 
 fn light_area(areas: &mut Vec<ClickArea>, bounds: [f32; 4], hit: Hit) {
     area(areas, bounds, PanelHit::Light(hit));
+}
+
+#[cfg(test)]
+#[test]
+fn switching_to_white_only_lamp_drops_rgb_controls_and_previews() {
+    use serde_json::json;
+    let lamp = |id: &str, rgb: bool| {
+        let mut lamp: Snapshot = serde_json::from_value(json!({
+            "Device": {"Id":id,"Name":id,"Model":id,"SpecType":id,"Online":true},
+            "Properties":{}, "Values":{"brightness":65,"color-temperature":4000}
+        }))
+        .unwrap();
+        for name in ["brightness", "color-temperature", "color"] {
+            if name == "color" && !rgb {
+                continue;
+            }
+            lamp.properties.insert(
+                name.into(),
+                serde_json::from_value(json!({
+                    "Name":name,"Service":2,"Id":2,"Readable":true,"Writable":true,
+                    "Minimum":1,"Maximum":65535,"Step":1,"Choices":[]
+                }))
+                .unwrap(),
+            );
+        }
+        lamp
+    };
+    let mut state = State::new(false);
+    state.complete(Ok(lamp("bed", true)));
+    assert!(state.tab == Tab::Color);
+    state.preview_preset(0xff0011);
+    state.complete(Ok(lamp("desk", false)));
+    assert!(state.tab == Tab::White && state.preview.is_none());
+    let desk = state.snapshot.as_ref().unwrap();
+    assert!(!Tab::Color.available(desk));
+    assert!(!recipes::Recipe::default().supported_by(desk));
+    assert!(
+        recipes::Recipe {
+            white: true,
+            ..Default::default()
+        }
+        .supported_by(desk)
+    );
+    state.complete(Ok(lamp("bed", true)));
+    assert!(state.tab == Tab::Color);
 }
 
 fn gradient(

@@ -7,13 +7,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
-$buildScript = Join-Path $repo 'obj\NativeDock\Build.ps1'
+$buildScript = Join-Path $PSScriptRoot 'Build.ps1'
 $binary = Join-Path $repo 'obj\NativeDock\target\release\pudding-native-dock.exe'
 $publishScript = Join-Path $PSScriptRoot 'Publish-Native.ps1'
 $installScript = Join-Path $PSScriptRoot 'Install-Native.ps1'
 
 if (-not $Version) {
-    $maxVersion = [Version]'0.1.135'
+    $package = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Cargo.toml') -Raw
+    if ($package -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw 'Invalid package version.' }
+    $packageVersion = [Version]$Matches[1]
+    $maxVersion = $packageVersion
     $publishRoot = Join-Path $repo 'bin\publish'
     if (Test-Path -LiteralPath $publishRoot) {
         Get-ChildItem -LiteralPath $publishRoot -Directory -Filter 'Pudding-Rust-*' -ErrorAction SilentlyContinue | ForEach-Object {
@@ -23,7 +26,7 @@ if (-not $Version) {
             }
         }
     }
-    $Version = "{0}.{1}.{2}" -f $maxVersion.Major, $maxVersion.Minor, ($maxVersion.Build + 1)
+    $Version = if ($SkipBuild) { $packageVersion.ToString() } else { "{0}.{1}.{2}" -f $maxVersion.Major, $maxVersion.Minor, ($maxVersion.Build + 1) }
 }
 
 Write-Host "=== Deploying Pudding Rust $Version ===" -ForegroundColor Cyan
@@ -36,7 +39,7 @@ if (-not $SkipBuild) {
         Set-Content -LiteralPath $cargoToml -Value $updatedToml -NoNewline -Encoding UTF8
     }
     Write-Host "[1/3] Building release binary..." -ForegroundColor Yellow
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -UpdateLock
     if ($LASTEXITCODE -ne 0) { throw "Build.ps1 failed with exit code $LASTEXITCODE." }
 }
 

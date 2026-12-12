@@ -175,8 +175,9 @@ fn draw_snow(canvas: &mut Raster<'_>, scale: f32, seconds: f64, spectrum: Option
             } else {
                 0.
             };
+        let edge = snow_edge_visibility(x, width, halo, scale);
         let visibility = spectrum.map_or(1., |area| area.visibility(x, y, halo, scale));
-        let alpha = (fade * visibility * (95. + 145. * depth)) as u8;
+        let alpha = (fade * edge * visibility * (95. + 145. * depth)) as u8;
         if alpha == 0 {
             continue;
         }
@@ -185,6 +186,11 @@ fn draw_snow(canvas: &mut Raster<'_>, scale: f32, seconds: f64, spectrum: Option
         }
         canvas.circle([x, y], radius, [239, 248, 255, alpha]);
     }
+}
+
+fn snow_edge_visibility(x: f32, width: f32, halo: f32, scale: f32) -> f32 {
+    // Fade the whole flake before its halo touches either edge of the raster.
+    ((x.min(width - x) - halo) / (6. * scale)).clamp(0., 1.)
 }
 
 fn draw_drifting_particles(
@@ -421,7 +427,19 @@ impl Raster<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LayerBuffer, MAPLE, MASK_SIDE, PETAL, Season, SpectrumArea, make_mask, render};
+    use super::{LayerBuffer, MAPLE, MASK_SIDE, PETAL, Season, SpectrumArea, make_mask, render, snow_edge_visibility};
+
+    #[test]
+    fn snow_halos_fade_before_both_horizontal_edges() {
+        for scale in [0.5, 1., 1.5, 2.25] {
+            let width = 300. * scale;
+            let halo = 2. * scale;
+            assert_eq!(snow_edge_visibility(halo, width, halo, scale), 0.);
+            assert_eq!(snow_edge_visibility(width - halo, width, halo, scale), 0.);
+            assert_eq!(snow_edge_visibility(5. * scale, width, halo, scale), 0.5);
+            assert_eq!(snow_edge_visibility(width * 0.5, width, halo, scale), 1.);
+        }
+    }
 
     #[test]
     fn flakes_and_halos_fade_before_the_spectrum() {

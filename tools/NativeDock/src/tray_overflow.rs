@@ -329,7 +329,6 @@ impl Panel {
         anchor: POINT,
         work: RECT,
         scale: f32,
-        light: bool,
         tint: [u8; 4],
         stored: &[&Tile],
         is_unread: impl Fn(&Tile) -> bool,
@@ -344,7 +343,6 @@ impl Panel {
             width,
             height,
             scale,
-            light,
             Some(tint),
         )?;
         popup.place_above(anchor, work, false);

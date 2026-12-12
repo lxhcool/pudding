@@ -25,7 +25,6 @@ internal partial class PuddingWindow : Window
         Width = Math.Min(Width, workArea.Width);
         Height = Math.Min(Height, workArea.Height);
         VersionLabel.Text = "v" + Assembly.GetExecutingAssembly().GetName().Version?.ToString(3);
-        HomeTaskbarHint.Text = $"恢复快捷键 {WindowsTaskbar.RecoveryShortcut}";
         _runtime.Changed += RefreshStatus;
         PuddingTheme.Changed += RefreshStatus;
         SourceInitialized += (_, _) =>
@@ -112,12 +111,6 @@ internal partial class PuddingWindow : Window
         ThemeSystemTab.IsChecked = _runtime.Theme == PuddingThemeMode.System;
         ThemeDarkTab.IsChecked = _runtime.Theme == PuddingThemeMode.Dark;
         ThemeLightTab.IsChecked = _runtime.Theme == PuddingThemeMode.Light;
-        ThemeStateHint.Text = _runtime.Theme switch
-        {
-            PuddingThemeMode.Dark => "固定使用深色黑夜主题",
-            PuddingThemeMode.Light => "固定使用明亮白天主题",
-            _ => PuddingTheme.IsLight ? "跟随系统（当前：白天）" : "跟随系统（当前：黑夜）"
-        };
     }
 
     internal void Flush()

@@ -149,7 +149,12 @@ try {
 
 $style = Join-Path $publish 'dock-style.json'
 Copy-Item -LiteralPath (Join-Path $project 'dock-style.json') -Destination $style -Force
-Compress-Archive -LiteralPath @($exe, $style) -DestinationPath $archive -Force
+$helpers = foreach ($name in 'Install.cmd','Setup.ps1','Install-NativeDesktop.ps1','Uninstall-Pudding.ps1') {
+    $copy = Join-Path $publish $name
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $copy -Force
+    $copy
+}
+Compress-Archive -LiteralPath (@($exe, $style) + $helpers) -DestinationPath $archive -Force
 [pscustomobject]@{
     Version = $Version
     Executable = $exe

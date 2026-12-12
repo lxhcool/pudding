@@ -47,6 +47,10 @@ pub struct WindowMask {
 
 impl WindowMask {
     pub fn begin(window: HWND, no_activate: bool) -> Option<Self> {
+        Self::begin_with_alpha(window, no_activate, 0)
+    }
+
+    pub fn begin_with_alpha(window: HWND, no_activate: bool, alpha: u8) -> Option<Self> {
         unsafe {
             let mut owner = 0;
             if GetWindowThreadProcessId(window, Some(&mut owner)) == 0 {
@@ -78,12 +82,16 @@ impl WindowMask {
             };
             SetWindowLongPtrW(window, GWL_EXSTYLE, style | required);
             if GetWindowLongPtrW(window, GWL_EXSTYLE) & required != required
-                || SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA).is_err()
+                || SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA).is_err()
             {
                 return None;
             }
             Some(mask)
         }
+    }
+
+    pub fn alpha(&self, value: u8) -> Result<()> {
+        unsafe { SetLayeredWindowAttributes(self.window, COLORREF(0), value, LWA_ALPHA) }
     }
 }
 
@@ -130,7 +138,7 @@ pub fn register_class() -> Result<HINSTANCE> {
             lpszClassName: CLASS,
             ..Default::default()
         });
-        if atom == 0 {
+        if atom == 0 && windows::Win32::Foundation::GetLastError() != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
         Ok(instance)
@@ -429,6 +437,24 @@ pub fn window_icon(hwnd: HWND) -> HICON {
     }
 }
 
+fn activation_target(window: HWND) -> HWND {
+    unsafe {
+        let popup = GetLastActivePopup(window);
+        if !IsWindowEnabled(window).as_bool() && IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            window
+        }
+    }
+}
+
+pub fn is_foreground(window: HWND) -> bool {
+    unsafe {
+        IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool()
+            && GetForegroundWindow() == activation_target(window)
+    }
+}
+
 pub fn activate(window: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(window).as_bool() {
@@ -437,13 +463,16 @@ pub fn activate(window: HWND) -> bool {
         if IsIconic(window).as_bool() && !ShowWindowAsync(window, SW_RESTORE).as_bool() {
             return false;
         }
-        let popup = GetLastActivePopup(window);
-        let target = if !IsWindowEnabled(window).as_bool() && IsWindowVisible(popup).as_bool() {
-            popup
-        } else {
-            window
-        };
-        SetForegroundWindow(target).as_bool() || GetForegroundWindow() == target
+        let target = activation_target(window);
+        if GetForegroundWindow() == target && !IsIconic(window).as_bool() {
+            return true;
+        }
+        let activated = SetForegroundWindow(target).as_bool();
+        // A clicked window can still be covered while Windows processes the
+        // foreground request on its UI thread. Raise it within its z-order band.
+        let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_NOOWNERZORDER);
+        activated || GetForegroundWindow() == target
     }
 }
 
@@ -775,7 +804,7 @@ impl Preview {
         app_icon: Option<HICON>,
         app_title: &str,
     ) -> usize {
-        self.hide();
+        self.clear_contents();
         self.sources.extend(
             sources
                 .iter()
@@ -783,6 +812,7 @@ impl Preview {
                 .filter(|&source| unsafe { IsWindow(Some(source)).as_bool() }),
         );
         if self.sources.is_empty() {
+            self.hide();
             return 0;
         }
         self.app_icon = app_icon
@@ -850,9 +880,10 @@ impl Preview {
             ),
             y: (anchor.y - height - px(POPUP_GAP)).max(work.top + edge),
         };
+        let switching = self.is_open();
         let start_origin = POINT {
             x: origin.x,
-            y: origin.y + px(10.),
+            y: origin.y + if switching { 0 } else { px(10.) },
         };
         let previous_frame = self.frame.take().or_else(|| self.spare_frame.take());
         let mut frame = if let Some(frame) =
@@ -939,8 +970,10 @@ impl Preview {
             });
         }
         self.paint()?;
-        self.motion = PreviewMotion::Opening {
-            started: Instant::now(),
+        self.motion = if switching {
+            PreviewMotion::Open
+        } else {
+            PreviewMotion::Opening { started: Instant::now() }
         };
         self.window.place(start_origin, width, height, HWND_TOPMOST)
     }
@@ -1017,11 +1050,11 @@ impl Preview {
         let (width, height) = (frame.size.0 as f32, frame.size.1 as f32);
         let canvas = &mut frame.canvas;
         let top = PREVIEW_PADDING;
-        let light = self.light;
+        let light = false;
         let bg = if light {
-            color(239, 245, 244, 255)
+            color(244, 247, 251, 255)
         } else {
-            color(28, 33, 36, 255)
+            color(24, 26, 31, 255)
         };
         let title_ink = if light {
             [21, 34, 32, 255]
@@ -1061,17 +1094,17 @@ impl Preview {
                     (true, true, _) => [221, 239, 233, 255],
                     (true, false, true) => [246, 252, 249, 255],
                     (true, false, false) => [252, 254, 253, 255],
-                    (false, true, _) => [51, 70, 64, 255],
-                    (false, false, true) => [43, 55, 54, 255],
-                    (false, false, false) => [38, 44, 47, 255],
+                    (false, true, _) => [44, 52, 58, 255],
+                    (false, false, true) => [38, 42, 50, 255],
+                    (false, false, false) => [33, 36, 43, 255],
                 };
                 let bounds = [p(left), p(top), p(right), p(top + PREVIEW_CARD_HEIGHT)];
                 canvas.tile(bounds, p(7.), rgba_color(fill));
             }
             let slot_bg = if light {
-                color(225, 234, 232, 255)
+                color(232, 236, 242, 255)
             } else {
-                color(16, 22, 24, 255)
+                color(17, 19, 24, 255)
             };
             canvas.tile(
                 [
@@ -1307,10 +1340,12 @@ impl Preview {
     }
 
     pub fn hide(&mut self) {
-        if let Some(frame) = self.frame.take() {
-            let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
-            self.spare_frame = Some(frame);
-        }
+        let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
+        self.spare_frame = self.frame.take().or_else(|| self.spare_frame.take());
+        self.clear_contents();
+    }
+
+    fn clear_contents(&mut self) {
         self.recycle_thumbnails();
         self.sources.clear();
         self.app_icon = None;

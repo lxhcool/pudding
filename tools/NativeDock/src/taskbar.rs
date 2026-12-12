@@ -1,4 +1,4 @@
-use crate::{desktop::WindowMask, shell, shell_actions};
+use crate::shell;
 use std::{
     collections::HashSet,
     fs::File,
@@ -32,8 +32,6 @@ use windows::{
 
 const RESTORE: PCWSTR = w!("Local\\PuddingRust.Taskbar.Restore");
 const LEGACY_RESTORE: PCWSTR = w!("Local\\Pudding.Taskbar.Restore");
-const START_MENU: PCWSTR = w!("Local\\PuddingRust.Taskbar.StartMenu");
-const QUICK_LINK: PCWSTR = w!("Local\\PuddingRust.Taskbar.QuickLink");
 const READY: &str = "Local\\PuddingRust.Taskbar.Ready.";
 static TASKBAR_SHOWN: AtomicBool = AtomicBool::new(false);
 
@@ -47,8 +45,6 @@ impl Drop for Handle {
 pub struct Guard {
     child: Child,
     restore: Handle,
-    start_menu: Handle,
-    quick_link: Handle,
     ready: bool,
 }
 
@@ -78,8 +74,6 @@ impl Guard {
         };
         let ready =
             Handle(unsafe { CreateEventW(None, true, false, PCWSTR(ready_name.as_ptr()))? });
-        let start_menu = Handle(unsafe { CreateEventW(None, false, false, START_MENU)? });
-        let quick_link = Handle(unsafe { CreateEventW(None, false, false, QUICK_LINK)? });
         let child = Command::new(std::env::current_exe().map_err(Error::from)?)
             .creation_flags(CREATE_NO_WINDOW.0)
             .args(["--taskbar-guard", &std::process::id().to_string(), &name])
@@ -88,8 +82,6 @@ impl Guard {
         let mut guard = Self {
             child,
             restore,
-            start_menu,
-            quick_link,
             ready: false,
         };
         for _ in 0..30 {
@@ -129,14 +121,7 @@ impl Guard {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn open_quick_link(&self) -> bool {
-        unsafe { SetEvent(self.quick_link.0) }.is_ok()
-    }
 
-    pub fn open_start(&self) -> bool {
-        unsafe { SetEvent(self.start_menu.0) }.is_ok()
-    }
 }
 
 impl Drop for Guard {
@@ -204,7 +189,6 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
     {
         return 3;
     }
-    let dock_owner = parent;
     let mut session = 0;
     let mut own_session = 0;
     unsafe {
@@ -227,14 +211,6 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
             return 7;
         };
         let restore = Handle(restore);
-        let Ok(start_menu) = OpenEventW(EVENT_ALL_ACCESS, false, START_MENU) else {
-            return 17;
-        };
-        let start_menu = Handle(start_menu);
-        let Ok(quick_link) = OpenEventW(EVENT_ALL_ACCESS, false, QUICK_LINK) else {
-            return 17;
-        };
-        let quick_link = Handle(quick_link);
         let mut message = MSG::default();
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
         let hotkey_registered = RegisterHotKey(
@@ -277,16 +253,11 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
             return 10;
         }
         let _ = SetEvent(ready.0);
-        let handles = [restore.0, parent.0, start_menu.0, quick_link.0];
-        let mut native_start = None;
+        let handles = [restore.0, parent.0];
         let mut success = true;
         loop {
-            let timeout = if native_start.is_some() { 80 } else { 1400 };
             let event = MsgWaitForMultipleObjectsEx(
-                Some(&handles),
-                timeout,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
+                Some(&handles), 1400, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
             );
             if event == WAIT_FAILED {
                 success = false;
@@ -294,49 +265,6 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
             }
             if event.0 < 2 {
                 break;
-            }
-            if event.0 == 2 || event.0 == 3 {
-                let dock = [
-                    w!("Pudding Dock Glass"),
-                    w!("Pudding Rust Dock Comparison Glass"),
-                ]
-                .into_iter()
-                .filter_map(|name| FindWindowW(None, name).ok())
-                .find(|w| shell::window_owner(*w) == dock_owner);
-
-                if native_start.is_none() {
-                    native_start = NativeStart::show();
-                }
-                if event.0 == 3 {
-                    if let Some(start) = &mut native_start {
-                        if start
-                            .quick
-                            .as_ref()
-                            .is_some_and(crate::quick_link::OpenMenu::visible)
-                        {
-                            let _ = shell_actions::windows_shortcut(b'X'.into());
-                        } else {
-                            drop(start.placement.take());
-                            drop(start.quick.take());
-                            start.quick =
-                                dock.and_then(|dock| crate::quick_link::open(start.bar, dock));
-                        }
-                    } else {
-                        let _ = shell_actions::windows_shortcut(b'X'.into());
-                    }
-                    continue;
-                }
-                if let Some(start) = native_start.as_mut().filter(|_| !shell::start_foreground()) {
-                    drop(start.quick.take());
-                    drop(start.placement.take());
-                    start.opened = Instant::now();
-                    start.inactive_since = None;
-                    start.placement = crate::start_placement::open(dock);
-                    start.seen = shell::start_foreground();
-                } else if !shell_actions::toggle_start() {
-                    let _ = shell::start_menu();
-                }
-                continue;
             }
             let mut quit = false;
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -350,81 +278,15 @@ pub fn guard(parent: u32, ready: &str) -> u8 {
             if quit {
                 break;
             }
-            if native_start.as_mut().is_some_and(NativeStart::finished) {
-                native_start = None;
-            }
-            if native_start.is_none()
-                && (event == WAIT_TIMEOUT || TASKBAR_SHOWN.swap(false, Ordering::Relaxed))
+            if (event == WAIT_TIMEOUT || TASKBAR_SHOWN.swap(false, Ordering::Relaxed))
                 && WaitForSingleObject(restore.0, 0) == WAIT_TIMEOUT
                 && WaitForSingleObject(parent.0, 0) == WAIT_TIMEOUT
             {
                 let _ = bars.hide();
             }
         }
-        drop(native_start);
         let _ = UnregisterHotKey(None, 1);
         if bars.restore() && success { 0 } else { 11 }
-    }
-}
-
-struct NativeStart {
-    bar: HWND,
-    _mask: WindowMask,
-    placement: Option<crate::start_placement::Placement>,
-    quick: Option<crate::quick_link::OpenMenu>,
-    opened: Instant,
-    seen: bool,
-    inactive_since: Option<Instant>,
-}
-
-impl NativeStart {
-    fn show() -> Option<Self> {
-        let bar = primary()?;
-        // Start uses the taskbar for its animation and layout. Keep the tray
-        // available to Windows while preventing it from painting or taking input.
-        let mask = WindowMask::begin(bar, false)?;
-        if !set_visibility(bar, true) {
-            return None;
-        }
-        Some(Self {
-            bar,
-            _mask: mask,
-            placement: None,
-            quick: None,
-            opened: Instant::now(),
-            seen: false,
-            inactive_since: None,
-        })
-    }
-
-    fn finished(&mut self) -> bool {
-        if let Some(menu) = &self.quick {
-            if menu.visible() {
-                return false;
-            }
-            self.quick = None;
-            return !shell::start_foreground();
-        }
-        if shell::start_foreground() {
-            self.seen = true;
-            self.inactive_since = None;
-            false
-        } else if self.seen {
-            // Windows animates the panel out after returning foreground focus.
-            self.inactive_since
-                .get_or_insert_with(Instant::now)
-                .elapsed()
-                >= Duration::from_millis(220)
-        } else {
-            self.opened.elapsed() >= Duration::from_millis(1800)
-        }
-    }
-}
-
-impl Drop for NativeStart {
-    fn drop(&mut self) {
-        // Hide before restoring opacity to avoid flashing the taskbar.
-        let _ = set_visibility(self.bar, false);
     }
 }
 

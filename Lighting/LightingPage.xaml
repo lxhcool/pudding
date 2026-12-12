@@ -11,23 +11,10 @@
 
         <!-- Page Header -->
         <DockPanel Margin="0,0,0,20">
-            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
-                <Border x:Name="SyncBadge" Background="{DynamicResource ShellSurface}"
-                        BorderBrush="{DynamicResource ShellBorder}" BorderThickness="1"
-                        CornerRadius="8" Padding="10,6" Margin="0,0,10,0" VerticalAlignment="Center">
-                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                        <Ellipse x:Name="SyncDot" Width="6" Height="6" Fill="{DynamicResource ShellAccent}" Margin="0,0,7,0"/>
-                        <TextBlock x:Name="SyncLabel" Text="状态实时同步" FontSize="12" Foreground="{DynamicResource ShellQuiet}"/>
-                    </StackPanel>
-                </Border>
-                <Button x:Name="RefreshButton" Content="刷新状态" Style="{DynamicResource ShellButton}"
-                        Click="RefreshClicked" VerticalAlignment="Center" MinHeight="32" Padding="13,6"
-                        AutomationProperties.Name="刷新灯光状态"/>
-            </StackPanel>
-            <StackPanel>
-                <TextBlock Text="灯光" FontSize="24" FontWeight="SemiBold"/>
-                <TextBlock Text="调节颜色、亮度与色温，实时同步米家灯具状态。" Foreground="{DynamicResource ShellQuiet}" Margin="0,6,0,0"/>
-            </StackPanel>
+            <Button x:Name="RefreshButton" DockPanel.Dock="Right" Content="刷新状态" Style="{DynamicResource ShellButton}"
+                    Click="RefreshClicked" VerticalAlignment="Center" MinHeight="32" Padding="13,6"
+                    AutomationProperties.Name="刷新灯光状态"/>
+            <TextBlock Text="灯光" FontSize="24" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
 
         <!-- Main Two-Column Studio Layout -->

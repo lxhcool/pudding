@@ -60,7 +60,7 @@ use windows::{
                 GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_DOWN,
                 VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_RETURN, VK_SHIFT, VK_UP,
             },
-            Shell::{DragAcceptFiles, HDROP},
+            Shell::{DragAcceptFiles, DragQueryPoint, HDROP},
             WindowsAndMessaging::*,
         },
     },
@@ -86,8 +86,9 @@ const BACKDROP_SAMPLE_STOPS: [f32; 5] = [0.08, 0.29, 0.50, 0.71, 0.92];
 
 struct Visuals {
     drawing: Drawing,
-    pudding: ID2D1Bitmap,
+    pudding: crate::graphics::DockArtwork,
     start_mark: ID2D1PathGeometry,
+    search: Glyph,
     input: Glyph,
     wifi: Glyph,
     ethernet: Glyph,
@@ -100,6 +101,10 @@ struct Visuals {
     next: Glyph,
     play: Glyph,
     pause: Glyph,
+    fonts: DockFonts,
+}
+
+struct DockFonts {
     clock_font: IDWriteTextFormat,
     date_font: IDWriteTextFormat,
     title_font: IDWriteTextFormat,
@@ -107,9 +112,8 @@ struct Visuals {
     input_font: IDWriteTextFormat,
 }
 
-impl Visuals {
-    fn new(size: (i32, i32), scale: f64) -> Result<Self> {
-        let drawing = Drawing::new(size.0, size.1)?;
+impl DockFonts {
+    fn new(scale: f64) -> Result<Self> {
         let fonts: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let format = |size: f64, centered: bool, weight| -> Result<IDWriteTextFormat> {
             unsafe {
@@ -139,8 +143,22 @@ impl Visuals {
             }
         };
         Ok(Self {
-            pudding: drawing.pudding_bitmap()?,
+            clock_font: format(12.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
+            date_font: format(10.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
+            title_font: format(12., false, DWRITE_FONT_WEIGHT_NORMAL)?,
+            artist_font: format(10., false, DWRITE_FONT_WEIGHT_NORMAL)?,
+            input_font: format(13.25, true, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        })
+    }
+}
+
+impl Visuals {
+    fn new(size: (i32, i32), scale: f64) -> Result<Self> {
+        let drawing = Drawing::new(size.0, size.1)?;
+        Ok(Self {
+            pudding: drawing.dock_brand()?,
             start_mark: start_mark(&drawing)?,
+            search: Glyph::new(&drawing, glyphs::SEARCH)?,
             input: Glyph::new(&drawing, glyphs::INPUT_UNAVAILABLE)?,
             wifi: Glyph::new(&drawing, glyphs::WIFI)?,
             ethernet: Glyph::new(&drawing, glyphs::WIRED)?,
@@ -153,11 +171,7 @@ impl Visuals {
             next: Glyph::new(&drawing, glyphs::NEXT)?,
             play: Glyph::new(&drawing, glyphs::PLAY)?,
             pause: Glyph::new(&drawing, glyphs::PAUSE)?,
-            clock_font: format(12.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
-            date_font: format(10.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
-            title_font: format(12., false, DWRITE_FONT_WEIGHT_NORMAL)?,
-            artist_font: format(10., false, DWRITE_FONT_WEIGHT_NORMAL)?,
-            input_font: format(13.25, true, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            fonts: DockFonts::new(scale)?,
             drawing,
         })
     }
@@ -286,25 +300,59 @@ fn monitor_info(point: POINT, flags: windows::Win32::Graphics::Gdi::MONITOR_FROM
     }
 }
 
+#[cfg(test)]
+mod dock_size_tests {
+    use super::*;
+    use crate::appearance::Appearance;
+
+    #[test]
+    fn scaling_preserves_screen_space_hits_on_an_offset_monitor() {
+        let screen = RECT { left: -2560, top: -100, right: 0, bottom: 1340 };
+        let work = RECT { left: -2480, bottom: 1290, ..screen };
+        let dpi = 1.5;
+        for zoom in [0.5, 1., 1.2, 1.5] {
+            let mut appearance = Appearance::default();
+            appearance.controls.dock_scale = zoom;
+            let width = f64::from(work.right - work.left);
+            let system = strip_width(true, true);
+            let scale = Layout::drawing_scale(&appearance, dpi, width, system, 8);
+            let (layout, pos) = Position::for_monitor(&appearance, 8, system, work, scale, dpi, false);
+            let mut slots = Vec::new();
+            layout.arrange(&[Hover::default(); 8], &mut slots);
+            let center = slots[3].left + slots[3].size / 2.;
+            let hit = POINT {
+                x: pos.origin.x + (center * scale).round() as i32,
+                y: pos.origin.y + ((pos.top + layout.content_center()) * scale).round() as i32,
+            };
+            let (x, y) = pos.point(hit, scale);
+            assert!(((x - center) * scale).abs() < 0.500001);
+            assert!(((y - layout.content_center()) * scale).abs() < 0.500001);
+            assert!((slots[3].size * scale - 32. * dpi * zoom).abs() < 0.001);
+            assert_eq!(pos.origin.y + (BACKDROP_BOTTOM * scale).round() as i32, work.bottom - 15);
+            assert!((pos.origin.x * 2 + pos.size.0 - (work.left + work.right)).abs() <= 1);
+        }
+    }
+}
+
 struct Position {
     origin: POINT,
     size: (i32, i32),
-    left: f64,
     top: f64,
 }
 
 impl Position {
-    fn new(layout: &Layout, work: RECT, scale: f64, gap: f64, compare_legacy: bool) -> Self {
+    fn new(layout: &Layout, work: RECT, scale: f64, gap_px: f64, compare_legacy: bool) -> Self {
         let pixel = |number: f64| (number * scale).round() as i32;
-        let width = pixel(layout.host_width);
+        let width = pixel(layout.width);
         let height = pixel(HEIGHT);
         let left = work.left + ((work.right - work.left) - width) / 2;
-        let mut bottom = work.bottom - pixel(gap);
+        let mut bottom = work.bottom - gap_px.round() as i32;
         unsafe {
-            if compare_legacy && let Ok(legacy) = FindWindowW(None, w!("Pudding Dock")) {
+            if compare_legacy && let Ok(legacy) = FindWindowW(None, w!("Pudding Dock Glass"))
+                .or_else(|_| FindWindowW(None, w!("Pudding Dock"))) {
                 let mut bounds = RECT::default();
                 if IsWindowVisible(legacy).as_bool() && GetWindowRect(legacy, &mut bounds).is_ok() {
-                    bottom = bounds.bottom - pixel(HEIGHT - BACKDROP_BOTTOM + layout.height + 10.);
+                    bottom = bottom.min(bounds.top - gap_px.round() as i32);
                 }
             }
         }
@@ -314,14 +362,23 @@ impl Position {
                 y: bottom - pixel(BACKDROP_BOTTOM),
             },
             size: (width, height),
-            left: (layout.host_width - layout.width) / 2.,
             top: BACKDROP_BOTTOM - layout.height,
         }
     }
 
+    fn for_monitor(
+        appearance: &crate::appearance::Appearance, count: usize, system: f64,
+        work: RECT, scale: f64, monitor_scale: f64, compare_legacy: bool,
+    ) -> (Layout, Self) {
+        let layout = Layout::new(appearance, count, system);
+        let gap_px = appearance.controls.bottom_gap * monitor_scale;
+        let position = Self::new(&layout, work, scale, gap_px, compare_legacy);
+        (layout, position)
+    }
+
     fn point(&self, point: POINT, scale: f64) -> (f64, f64) {
         (
-            (f64::from(point.x - self.origin.x) / scale) - self.left,
+            f64::from(point.x - self.origin.x) / scale,
             (f64::from(point.y - self.origin.y) / scale) - self.top,
         )
     }
@@ -528,6 +585,7 @@ impl HoverCaption {
 
 enum ClosingOverlay {
     Menu(Menu),
+    Start(crate::start_panel::Panel),
     Quick(Panel),
     Status(status_panels::Panel),
     Tray(crate::tray_overflow::Panel),
@@ -537,6 +595,7 @@ impl ClosingOverlay {
     fn tick(&mut self, now: Instant) -> Result<bool> {
         match self {
             Self::Menu(menu) => menu.tick(now),
+            Self::Start(panel) => panel.tick(now),
             Self::Quick(panel) => panel.tick(now),
             Self::Status(panel) => panel.tick(now),
             Self::Tray(panel) => panel.tick(now),
@@ -546,6 +605,7 @@ impl ClosingOverlay {
     fn is_closed(&self) -> bool {
         match self {
             Self::Menu(menu) => menu.is_closed(),
+            Self::Start(panel) => panel.is_closed(),
             Self::Quick(panel) => panel.is_closed(),
             Self::Status(panel) => panel.is_closed(),
             Self::Tray(panel) => panel.is_closed(),
@@ -556,8 +616,7 @@ impl ClosingOverlay {
 struct TileIcon {
     source: String,
     icon: Icon,
-    bitmap: Option<ID2D1Bitmap>,
-    plate: crate::graphics::IconPlate,
+    bitmap: Option<crate::graphics::DockArtwork>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -596,7 +655,14 @@ mod foreground_tests {
     }
 }
 
+mod screens;
+pub(crate) use screens::Mirror;
+mod tools;
 struct Dock {
+    mirror:Option<Mirror>,
+    info:crate::workspace::info::Info,
+    scene:crate::workspace::scene::Scene,
+    hotkey:tools::Shortcut,
     instance: HINSTANCE,
     preview: Preview,
     glass: Option<Glass>,
@@ -609,15 +675,17 @@ struct Dock {
     overflow_tiles: Vec<Tile>,
     window_scan: Option<Receiver<WindowScan>>,
     pin_prune: Option<Receiver<Vec<String>>>,
-    start_mouse_down: bool,
     suppress_left_click: bool,
     menu_slot: Option<usize>,
     tray_menu: Option<NativeMenu>,
     launches: shell::Launches,
+    updater: crate::updates::Updater,
     icons: HashMap<String, TileIcon>,
     layout: Layout,
     position: Position,
+    backdrop_pending: bool,
     scale: f64,
+    monitor_scale: f64,
     work: RECT,
     screen: RECT,
     light: bool,
@@ -636,6 +704,7 @@ struct Dock {
     caption_resume: Option<Instant>,
     native_popup_pending: Option<Instant>,
     native_popup_visible: bool,
+    start_selected: bool,
     hovered: Option<(usize, Instant)>,
     context_press: Option<Option<usize>>,
     control_hover: Option<Control>,
@@ -671,6 +740,7 @@ struct Dock {
     menu: Option<Menu>,
     submenu: Option<Menu>,
     submenu_close_at: Option<Instant>,
+    start: Option<crate::start_panel::Panel>,
     quick: Option<Panel>,
     quick_snapshot: QuickSnapshot,
     quick_prefetch: Option<Receiver<QuickSnapshot>>,
@@ -730,10 +800,12 @@ struct WindowScan {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Control {
+    Search,
     Music(MusicCommand),
     Tray,
     Input,
     Quick,
+    Tools,
     Notices,
     Calendar,
     ShowDesktop,
@@ -976,26 +1048,27 @@ impl Dock {
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        let last_notified = std::fs::read(local.join(crate::updates::NOTIFIED_FILE))
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok());
+        let updater = crate::updates::Updater::new(last_notified, Instant::now());
         let settings = Settings::new(local, style);
-        let (work, screen, scale) = display_info();
+        let mirror=options.mirror.clone();
+        let (work, screen, monitor_scale) = screens::fixed(mirror.as_ref().map(|m|m.id).unwrap_or(if settings.preferences.workspace.mirrors {0}else{settings.preferences.workspace.monitor}));
         let light = light_theme(settings.preferences.theme);
         let enabled = !options.native_app || settings.preferences.dock_enabled;
         let all_tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
         let tiles: Vec<_> = all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned().collect();
         let has_music = media.player.is_some();
-        let layout = Layout::new(
-            &settings.appearance,
-            tiles.len() + 1,
-            f64::from(work.right - work.left) / scale,
-            strip_width(settings.preferences.show_notification_bell, has_music),
+        let system = system_width(&settings,has_music);
+        let width_px = f64::from(work.right - work.left);
+        let capacity = Layout::slot_capacity(&settings.appearance, monitor_scale, width_px, system);
+        let count = (tiles.len() + 1).min(capacity);
+        let scale = Layout::drawing_scale(&settings.appearance, monitor_scale, width_px, system, count);
+        let (layout, position) = Position::for_monitor(
+            &settings.appearance, count, system, work, scale, monitor_scale, !options.native_app && mirror.is_none(),
         );
-        let position = Position::new(
-            &layout,
-            work,
-            scale,
-            settings.appearance.controls.bottom_gap,
-            !options.native_app,
-        );
+        let layout = layout.with_search(settings.preferences.workspace.search_width());
         let instance = desktop::register_class()?;
         let measuring = if options.duration.is_some() {
             WS_EX_TRANSPARENT
@@ -1026,7 +1099,7 @@ impl Dock {
             backdrop.0,
             (layout.width * scale).round() as i32,
             (layout.height * scale).round() as i32,
-            (settings.appearance.corner_radius * scale) as f32,
+            backdrop_radius(settings.appearance.corner_radius, scale, (layout.height * scale).round() as i32),
             [0; 4],
         )
         .ok();
@@ -1034,12 +1107,12 @@ impl Dock {
             desktop::set_u32(backdrop.0, DWMWA_WINDOW_CORNER_PREFERENCE, 1);
             desktop::set_u32(backdrop.0, DWMWA_BORDER_COLOR, 0xffff_fffe);
         }
-        let count = tiles.len() + 1;
         let editable =
-            (options.data_dir.is_some() || options.native_app) && options.duration.is_none();
-        let pin_prune = (editable && !settings.pins.is_empty())
+            (options.data_dir.is_some() || options.native_app || mirror.is_some()) && options.duration.is_none();
+        let pin_prune = (editable && mirror.is_none() && !settings.pins.is_empty())
             .then(|| shell::missing_pins(settings.pins.clone()));
         let mut dock = Self {
+            mirror:mirror.clone(),info:Default::default(),scene:Default::default(),hotkey:Default::default(),
             instance,
             preview,
             glass,
@@ -1052,15 +1125,17 @@ impl Dock {
             tiles,
             window_scan: None,
             pin_prune,
-            start_mouse_down: false,
             suppress_left_click: false,
             menu_slot: None,
             tray_menu: None,
             launches: shell::Launches::default(),
+            updater,
             icons: HashMap::new(),
             layout,
             position,
+            backdrop_pending: false,
             scale,
+            monitor_scale,
             work,
             screen,
             light,
@@ -1079,6 +1154,7 @@ impl Dock {
             caption_resume: None,
             native_popup_pending: None,
             native_popup_visible: false,
+            start_selected: false,
             hovered: None,
             context_press: None,
             control_hover: None,
@@ -1114,6 +1190,7 @@ impl Dock {
             menu: None,
             submenu: None,
             submenu_close_at: None,
+            start: None,
             quick: None,
             quick_snapshot: QuickSnapshot::default(),
             quick_prefetch: (options.native_app && enabled).then(QuickSnapshot::read),
@@ -1134,7 +1211,7 @@ impl Dock {
             taskbar_guard: None,
             taskbar_error: None,
             enabled,
-            native: options.native_app,
+            native: options.native_app || mirror.is_some(),
             fixture: options.data_dir.is_some(),
             main_window: None,
             settings_message: None,
@@ -1148,6 +1225,7 @@ impl Dock {
             seasonal_music_playing: false,
             next_seasonal_frame: Instant::now(),
         };
+        dock.partition_overflow(capacity);
         if dock.enabled {
             let (mode, _) = dock.window_obstruction(Instant::now());
             dock.set_window_mode(mode);
@@ -1155,7 +1233,7 @@ impl Dock {
         if dock.editable {
             unsafe { DragAcceptFiles(dock.surface.0, true) };
         }
-        if dock.native && dock.enabled {
+        if dock.native && dock.enabled && mirror.is_none() && !dock.fixture {
             dock.start_entrance();
             if dock.settings.preferences.hide_windows_taskbar {
                 let _ = dock.taskbar(true);
@@ -1165,85 +1243,80 @@ impl Dock {
         }
         dock.refresh_icons();
         dock.layout.arrange(&dock.hover, &mut dock.slots);
-        dock.resting_slots.extend_from_slice(&dock.slots);
+        dock.resting_slots.clone_from(&dock.slots);
         dock.sample_backdrop();
-        dock.place(false)?;
+        dock.sync_start_anchor();
+        dock.place()?;
         Ok(dock)
     }
 
-    fn place(&self, keep_z_order: bool) -> Result<()> {
+    fn backdrop_bounds(&self, origin: POINT) -> (POINT, i32, i32) {
+        let width = (self.layout.width * self.scale).round() as i32;
+        let height = (self.layout.height * self.scale).round() as i32;
+        let bottom = origin.y + (BACKDROP_BOTTOM * self.scale).round() as i32;
+        (POINT { x: origin.x, y: bottom - height }, width, height)
+    }
+
+    fn place_backdrop(&self, origin: POINT, keep_z_order: bool) -> Result<()> {
+        if let Some(glass) = &self.glass {
+            let (point, width, height) = self.backdrop_bounds(origin);
+            glass.update(
+                width, height, backdrop_radius(self.settings.appearance.corner_radius, self.scale, height), [0; 4],
+            )?;
+            if keep_z_order && unsafe { IsWindowVisible(self.backdrop.0).as_bool() } {
+                self.backdrop.move_to(point, width, height)?;
+            } else {
+                self.backdrop.place(point, width, height, HWND_TOPMOST)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn place(&self) -> Result<()> {
         if !self.enabled || self.window_mode == WindowMode::Fullscreen {
             return Ok(());
         }
         let origin = self.animated_origin();
-        let place = |window: &Window, point, width, height| {
-            if (keep_z_order || (self.native && self.taskbar_guard.is_none()))
-                && unsafe { IsWindowVisible(window.0).as_bool() }
-            {
-                window.move_to(point, width, height)
-            } else {
-                window.place(point, width, height, HWND_TOPMOST)
-            }
-        };
-        if let Some(glass) = &self.glass {
-            let width = (self.layout.width * self.scale).round() as i32;
-            let height = (self.layout.height * self.scale).round() as i32;
-            glass.update(
-                width,
-                height,
-                (self.settings.appearance.corner_radius * self.scale) as f32,
-                [0; 4],
-            )?;
-            let where_at = POINT {
-                x: origin.x + (self.position.left * self.scale).round() as i32,
-                y: origin.y + (self.position.top * self.scale).round() as i32,
-            };
-            place(&self.backdrop, where_at, width, height)?;
+        let keep_z_order = self.native && self.taskbar_guard.is_none();
+        self.place_backdrop(origin, keep_z_order)?;
+        let (width, height) = self.position.size;
+        if keep_z_order && unsafe { IsWindowVisible(self.surface.0).as_bool() } {
+            self.surface.move_to(origin, width, height)
+        } else {
+            self.surface.place(origin, width, height, HWND_TOPMOST)
         }
-        place(
-            &self.surface,
-            origin,
-            self.position.size.0,
-            self.position.size.1,
-        )
     }
 
     fn place_motion(&self) -> Result<()> {
         let origin = self.animated_origin();
         if self.glass.is_some() {
-            let width = (self.layout.width * self.scale).round() as i32;
-            let height = (self.layout.height * self.scale).round() as i32;
-            let where_at = POINT {
-                x: origin.x + (self.position.left * self.scale).round() as i32,
-                y: origin.y + (self.position.top * self.scale).round() as i32,
-            };
-            self.backdrop.move_to(where_at, width, height)?;
+            let (point, width, height) = self.backdrop_bounds(origin);
+            self.backdrop.move_to(point, width, height)?;
         }
         self.surface
             .move_to(origin, self.position.size.0, self.position.size.1)
     }
 
     fn reflow(&mut self) -> Result<()> {
-        let (work, screen, scale) = if self.settings.preferences.follow_cursor_monitor {
+        let (work, screen, scale) = if self.mirror.is_none() && self.settings.preferences.follow_cursor_monitor {
             let mut cursor = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor) };
             monitor_info_at(cursor)
         } else {
-            display_info()
+            screens::fixed(self.mirror.as_ref().map(|m|m.id).unwrap_or(if self.settings.preferences.workspace.mirrors {0} else {self.settings.preferences.workspace.monitor}))
         };
         self.reflow_on(work, screen, scale)
     }
 
     fn reflow_on(&mut self, mut work: RECT, screen: RECT, new_scale: f64) -> Result<()> {
-        let scale_changed = (new_scale - self.scale).abs() > 0.001;
-        if scale_changed {
-            self.scale = new_scale;
-            self.caption = None;
+        if (new_scale - self.monitor_scale).abs() > 0.001 {
             self.dismiss_all_popups();
         }
+        self.monitor_scale = new_scale;
+        let system = system_width(&self.settings,self.has_music);
         self.screen = screen;
         if self.native && self.enabled && self.taskbar_guard.is_some()
-            && !self.settings.preferences.auto_hide_dock
+            && self.scene.active<2 && !self.settings.preferences.auto_hide_dock
             && !self.settings.preferences.smart_hide_dock
             && !self.settings.preferences.follow_cursor_monitor
         {
@@ -1252,8 +1325,12 @@ impl Dock {
             if let Some(controls) = self.reservation_controls {
                 appearance.controls = controls;
             }
-            let px = |dip: f64| (dip * self.scale).round() as i32;
-            let reserved = px(appearance.controls.bottom_gap) + px(BACKDROP_BOTTOM)
+            let width_px = f64::from(work.right - work.left);
+            let capacity = Layout::slot_capacity(&appearance, new_scale, width_px, system);
+            let count = self.all_tiles.iter().filter(|tile| !tile.app.in_tray).count() + 1;
+            let reserved_scale = Layout::drawing_scale(&appearance, new_scale, width_px, system, count.min(capacity));
+            let px = |dip: f64| (dip * reserved_scale).round() as i32;
+            let reserved = (appearance.controls.bottom_gap * new_scale).round() as i32 + px(BACKDROP_BOTTOM)
                 - px(BACKDROP_BOTTOM - appearance.height()) + MAXIMIZED_WINDOW_GAP_PX;
             if let Some(bounds) = appbar.reserve(screen, reserved) {
                 work.left = bounds.left;
@@ -1267,48 +1344,28 @@ impl Dock {
             work.bottom = screen.bottom;
         }
         self.work = work;
-        let system = strip_width(
-            self.settings.preferences.show_notification_bell,
-            self.has_music,
+        let width_px = f64::from(work.right - work.left);
+        let capacity = Layout::slot_capacity(&self.settings.appearance, new_scale, width_px, system);
+        self.partition_overflow(capacity);
+        let scale = Layout::drawing_scale(&self.settings.appearance, new_scale, width_px, system, self.tiles.len() + 1);
+        let scale_changed = (scale - self.scale).abs() > f64::EPSILON;
+        if scale_changed {
+            self.caption = None;
+        }
+        self.scale = scale;
+        let (layout, position) = Position::for_monitor(
+            &self.settings.appearance, self.tiles.len() + 1, system,
+            self.work, self.scale, self.monitor_scale, !self.native,
         );
-        self.partition_overflow(
-            f64::from(self.work.right - self.work.left) / self.scale,
-            system,
-        );
-        self.layout = Layout::new(
-            &self.settings.appearance,
-            self.tiles.len() + 1,
-            f64::from(self.work.right - self.work.left) / self.scale,
-            system,
-        );
-        let position = Position::new(
-            &self.layout,
-            self.work,
-            self.scale,
-            self.settings.appearance.controls.bottom_gap,
-            !self.native,
-        );
-        if scale_changed || position.size != self.position.size {
-            self.visuals = Visuals::new(position.size, self.scale)?;
-            for entry in self.icons.values_mut() {
-                if let Ok((bmp, plate)) =
-                    self.visuals.drawing.bitmap_from_icon_classified(entry.icon.0)
-                {
-                    entry.bitmap = Some(bmp);
-                    entry.plate = plate;
-                } else {
-                    entry.bitmap = None;
-                    entry.plate = crate::graphics::IconPlate::Light;
-                }
-            }
-            let cover = self
-                .music_track
-                .as_ref()
-                .and_then(|track| self.visuals.drawing.bitmap_and_accent(&track.cover).ok());
-            self.music_cover = cover.as_ref().map(|(bmp, _)| bmp.clone());
-            self.music_accent = cover.and_then(|(_, accent)| accent);
+        self.layout = layout.with_search(self.settings.preferences.workspace.search_width());
+        if position.size != self.position.size {
+            self.visuals.drawing.resize(position.size.0, position.size.1)?;
+        }
+        if scale_changed {
+            self.visuals.fonts = DockFonts::new(self.scale)?;
         }
         self.position = position;
+        self.sync_start_anchor();
         self.hover.resize(self.tiles.len() + 1, Hover::default());
         self.layout.arrange(&self.hover, &mut self.slots);
         self.layout.arrange(
@@ -1316,8 +1373,8 @@ impl Dock {
             &mut self.resting_slots,
         );
         self.next_seasonal_frame = Instant::now();
-        // Resizing the glass must not raise it in front of the icon surface or an open popup.
-        self.place(true)
+        self.backdrop_pending = true;
+        Ok(())
     }
 
     fn sample_backdrop(&mut self) -> bool {
@@ -1327,8 +1384,7 @@ impl Dock {
             return false;
         }
         let bottom = self.animated_origin().y + (BACKDROP_BOTTOM * self.scale).round() as i32;
-        let dock_left =
-            self.position.origin.x + (self.position.left * self.scale).round() as i32;
+        let dock_left = self.position.origin.x;
         let dock_w = (self.layout.width * self.scale).round().max(1.) as i32;
         let mut samples = self.backdrop_samples;
         unsafe {
@@ -1362,7 +1418,7 @@ impl Dock {
                 let _ = ReleaseDC(None, dc);
             }
         }
-        let strip_left = self.strip_left() - self.position.left;
+        let strip_left = self.layout.strip_left;
         let strip_center = (strip_left / self.layout.width + 1.) * 0.5;
         let surface_luma = dock_luma_at(&samples, strip_center);
         let next = surface_luma >= if self.surface_light { 126. } else { 142. };
@@ -1398,8 +1454,7 @@ impl Dock {
         self.seasonal_music_playing = music_playing;
         self.next_seasonal_frame = now + seasonal::FRAME_INTERVAL;
         let origin = self.animated_origin();
-        let dock_left = (self.position.left * self.scale).round();
-        let left = origin.x + dock_left as i32;
+        let left = origin.x;
         let bottom = origin.y + (self.position.top * self.scale).round() as i32;
         let width = (self.layout.width * self.scale).round() as i32;
         let height = (f64::from(seasonal::BAND_HEIGHT) * self.scale).round() as i32;
@@ -1413,9 +1468,9 @@ impl Dock {
             let (x, width) = self.wave_span();
             // Include subpixel differences between full and partial spectrum repaints.
             SpectrumArea {
-                left: ((x * self.scale).floor() - dock_left) as f32 - 1.,
+                left: (x * self.scale).floor() as f32 - 1.,
                 top: (height as f64 - (MUSIC_WAVE_HEIGHT * self.scale).ceil()) as f32 - 1.,
-                right: (((x + width) * self.scale).ceil() - dock_left) as f32 + 1.,
+                right: ((x + width) * self.scale).ceil() as f32 + 1.,
             }
         });
         let surface = self.surface.0;
@@ -1499,8 +1554,7 @@ impl Dock {
         {
             return clear;
         }
-        let dock_left =
-            self.position.origin.x + (self.position.left * self.scale).round() as i32;
+        let dock_left = self.position.origin.x;
         let dock_right = dock_left + (self.layout.width * self.scale).round() as i32;
         let dock_top = self.position.origin.y + (self.position.top * self.scale).round() as i32;
         let dock_bottom =
@@ -1533,7 +1587,7 @@ impl Dock {
 
     fn update_auto_hide(&mut self, now: Instant, elapsed: f64) -> Result<bool> {
         let hide_distance =
-            (self.layout.height + self.settings.appearance.controls.bottom_gap + 6.) * self.scale;
+            (self.layout.height + 6.) * self.scale + self.settings.appearance.controls.bottom_gap * self.monitor_scale;
         let (mode, overlapping) = self.window_obstruction(now);
         let previous = self.window_mode;
         self.set_window_mode(mode);
@@ -1557,7 +1611,7 @@ impl Dock {
             }
             return Ok(false);
         }
-        let should_hide = self.settings.preferences.auto_hide_dock
+        let should_hide = self.scene.active>=2 || self.settings.preferences.auto_hide_dock || (self.scene.active==1 && overlapping)
             || (self.settings.preferences.smart_hide_dock && overlapping);
         let target = if !should_hide {
             self.auto_hide_revealed = true;
@@ -1570,7 +1624,7 @@ impl Dock {
             let over_dock = self.auto_hide_revealed && {
                 let (x, y) = self.position.point(cursor, self.scale);
                 (-16. ..self.layout.width + 16.).contains(&x)
-                    && (-18. ..self.layout.height + self.settings.appearance.controls.bottom_gap + 12.)
+                    && (-18. ..self.layout.height + self.settings.appearance.controls.bottom_gap * self.monitor_scale / self.scale + 12.)
                         .contains(&y)
             };
             let keep_open = near_bottom
@@ -1583,7 +1637,7 @@ impl Dock {
         };
         if previous == WindowMode::Fullscreen {
             self.auto_hide_offset = target;
-            self.place(false)?;
+            self.place()?;
             return Ok(true);
         }
         if (self.auto_hide_offset - target).abs() < 0.5 {
@@ -1603,7 +1657,7 @@ impl Dock {
     }
 
     fn sync_display(&mut self) -> Result<bool> {
-        let (work, screen, scale) = if self.settings.preferences.follow_cursor_monitor {
+        let (work, screen, scale) = if self.mirror.is_none() && self.settings.preferences.follow_cursor_monitor {
             if self.popup_open() || self.drag.is_some() {
                 return Ok(false);
             }
@@ -1611,9 +1665,9 @@ impl Dock {
             let _ = unsafe { GetCursorPos(&mut cursor) };
             monitor_info_at(cursor)
         } else {
-            display_info()
+            screens::fixed(self.mirror.as_ref().map(|m|m.id).unwrap_or(if self.settings.preferences.workspace.mirrors {0} else {self.settings.preferences.workspace.monitor}))
         };
-        if (scale - self.scale).abs() > 0.001
+        if (scale - self.monitor_scale).abs() > 0.001
             || screen != self.screen
             || (self.appbar.is_none() && work != self.work)
         {
@@ -1659,14 +1713,12 @@ impl Dock {
             return Ok(false);
         }
         self.entrance_offset = offset;
-        self.place(false)?;
+        self.place()?;
         Ok(true)
     }
 
-    fn partition_overflow(&mut self, work_width: f64, system_width: f64) {
-        let max_tiles =
-            Layout::max_visible_slots(&self.settings.appearance, work_width, system_width)
-                .saturating_sub(1);
+    fn partition_overflow(&mut self, capacity: usize) {
+        let max_tiles = capacity.saturating_sub(1);
         self.tiles.clear();
         self.tiles.extend(self.all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned());
         if self.tiles.len() <= max_tiles || self.tiles.len() <= 3 {
@@ -1745,9 +1797,10 @@ impl Dock {
                 shell::recycle_count().to_string()
             } else {
                 format!(
-                    "{}:{}",
+                    "{}:{:?}:{:?}",
                     tile.app.launch_item,
-                    tile.windows.first().map_or(0, |window| window.owner)
+                    tile.app.image_path,
+                    tile.windows.first().map(|window| (window.owner, window.handle))
                 )
             };
             if self
@@ -1756,21 +1809,8 @@ impl Dock {
                 .is_none_or(|entry| entry.source != source || entry.icon.0.is_invalid())
             {
                 let icon = shell::icon(tile);
-                let (bitmap, plate) = self
-                    .visuals
-                    .drawing
-                    .bitmap_from_icon_classified(icon.0)
-                    .map(|(bmp, plate)| (Some(bmp), plate))
-                    .unwrap_or((None, crate::graphics::IconPlate::Light));
-                self.icons.insert(
-                    tile.app.id.clone(),
-                    TileIcon {
-                        source,
-                        icon,
-                        bitmap,
-                        plate,
-                    },
-                );
+                let bitmap = self.visuals.drawing.dock_artwork(icon.0).ok();
+                self.icons.insert(tile.app.id.clone(), TileIcon { source, icon, bitmap });
             }
         }
     }
@@ -1933,8 +1973,10 @@ impl Dock {
         if layout_changed {
             self.reflow()?;
         } else if tiles_changed {
-            let system = strip_width(self.settings.preferences.show_notification_bell, has_music);
-            self.partition_overflow((self.work.right - self.work.left) as f64 / self.scale, system);
+            let system = system_width(&self.settings,has_music);
+            let width = f64::from(self.work.right - self.work.left);
+            let capacity = Layout::slot_capacity(&self.settings.appearance, self.monitor_scale, width, system);
+            self.partition_overflow(capacity);
         }
         if preview_app.is_some_and(|(index, id)| {
             self.tiles.get(index - 1).is_none_or(|tile| tile.app.id != id)
@@ -1951,6 +1993,7 @@ impl Dock {
 
     fn pointer(&self, point: POINT) -> (Option<usize>, f64) {
         let (x, y) = self.position.point(point, self.scale);
+        if self.layout.search_hit(&self.slots, x, y) { return (None, f64::INFINITY); }
         let hit = |slots: &[IconPlacement]| {
             slots
                 .iter()
@@ -1969,8 +2012,7 @@ impl Dock {
                 .map(|(index, _)| index)
         };
         let slot = hit(&self.slots).or_else(|| hit(&self.resting_slots));
-        let over_row = (0. ..self.layout.row_width
-            - self.settings.appearance.horizontal_padding.min(4.))
+        let over_row = (0. ..self.layout.strip_left)
             .contains(&x)
             && (0. ..self.layout.height).contains(&y);
         (
@@ -1989,9 +2031,23 @@ impl Dock {
             return false;
         }
         // A native taskbar flyout can cover a Dock slot. Only react to the actual hit surface.
+        let hit = unsafe { WindowFromPoint(cursor) };
+        let (_, y) = self.position.point(cursor, self.scale);
+        let preview_over_dock = (0. ..self.layout.height).contains(&y)
+            && (hit == self.preview.window.0
+                || self.media_preview.as_ref().is_some_and(|(_, panel)| panel.hwnd() == hit)
+                || self.notice_preview.as_ref().is_some_and(|panel| panel.hwnd() == hit));
         let receives_hover = !self.native || self.taskbar_guard.is_some()
-            || unsafe { WindowFromPoint(cursor) } == self.surface.0;
-        let (slot, pointer) = if receives_hover { self.pointer(cursor) } else { (None, f64::INFINITY) };
+            || hit == self.surface.0 || preview_over_dock;
+        let (mut slot, pointer) = if receives_hover { self.pointer(cursor) } else { (None, f64::INFINITY) };
+        if pointer.is_finite() && (0. ..self.layout.height).contains(&y) {
+            // Magnification moves the painted icons. Keep the hover lanes fixed to the resting row.
+            slot = self.resting_slots.iter().enumerate().min_by(|(_, a), (_, b)| {
+                let a = (pointer - (a.left + a.size / 2.)).abs();
+                let b = (pointer - (b.left + b.size / 2.)).abs();
+                a.total_cmp(&b)
+            }).map(|(index, _)| index);
+        }
         if self.preview_suppressed_slot != slot {
             self.preview_suppressed_slot = None;
         }
@@ -2018,11 +2074,9 @@ impl Dock {
                 && self.preview_suppressed_slot != Some(*index)
                 && self.can_preview(*index, media)
         });
-        if over_preview {
+        if let Some((index, since)) = candidate {
             self.preview_leave = None;
-        } else if let Some((index, since)) = candidate {
-            self.preview_leave = None;
-            let delay = if open { 110 } else { 240 };
+            let delay = if open { 75 } else { 240 };
             let has_notice = self.tile_attention(&self.tiles[index - 1]).is_some();
             if (self.preview_slot != Some(index) || self.notice_preview.is_some() != has_notice)
                 && now.duration_since(since) >= Duration::from_millis(delay)
@@ -2033,7 +2087,10 @@ impl Dock {
                 }
                 changed = true;
             }
-        } else if open && slot.is_some() && self.preview_slot == slot {
+        } else if open && slot.is_some() && self.preview_slot != slot {
+            self.dismiss_preview();
+            changed = true;
+        } else if over_preview || (open && self.preview_slot == slot && slot.is_some()) {
             self.preview_leave = None;
         } else if open
             && now.duration_since(*self.preview_leave.get_or_insert(now))
@@ -2042,8 +2099,7 @@ impl Dock {
             self.dismiss_preview();
             changed = true;
         }
-        if !self.preview_open() || candidate.is_some_and(|(index, _)| self.preview_slot != Some(index))
-        {
+        if !self.preview_open() || pointer.is_finite() {
             for (index, state) in self.hover.iter_mut().enumerate() {
                 changed |= state.advance(self.layout.target(index, pointer), elapsed);
             }
@@ -2055,10 +2111,12 @@ impl Dock {
     }
 
     fn settle_popup_hover(&mut self, elapsed: f64) -> bool {
-        let target_x = self
-            .menu
-            .as_ref()
-            .and_then(|_| self.menu_slot)
+        let anchor = if self.start_selected {
+            Some(0)
+        } else {
+            self.menu.as_ref().and(self.menu_slot)
+        };
+        let target_x = anchor
             .and_then(|slot| self.resting_slots.get(slot))
             .map_or(f64::INFINITY, |slot| slot.left + slot.size / 2.);
         let mut changed = if target_x.is_finite() {
@@ -2164,7 +2222,7 @@ impl Dock {
             anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
             let icon = self.icons.get(&tile.app.id).map(|entry| entry.icon.0);
             if let Ok(panel) =
-                NoticePreview::show(anchor, self.work, self.scale, self.light, tile, icon, unread)
+                NoticePreview::show(anchor, self.work, self.monitor_scale, tile, icon, unread)
             {
                 self.hide_caption();
                 self.preview.hide();
@@ -2183,7 +2241,7 @@ impl Dock {
             let caption = String::from_utf16_lossy(&media.title);
             let content = self.media_preview_content(index, &caption, media);
             if let Ok(panel) =
-                MediaPreview::show(anchor, self.work, self.scale, self.light, &content, cached)
+                MediaPreview::show(anchor, self.work, self.monitor_scale, &content, cached)
             {
                 self.hide_caption();
                 self.preview.hide();
@@ -2222,7 +2280,7 @@ impl Dock {
             && let Some(tile) = slot.and_then(|index| self.tiles.get(index - 1))
             && app_id.as_deref() == Some(&tile.app.id)
         {
-            if !shell::activate_running(tile, false)
+            if !shell::activate_running(tile, false, &mut self.launches)
                 && !self.launch_app(tile.app.clone(), false)
             {
                 self.tip("无法打开应用");
@@ -2240,7 +2298,7 @@ impl Dock {
         {
             let caption = String::from_utf16_lossy(&media.title);
             let content = self.media_preview_content(index, &caption, media);
-            if panel.update(self.light, &content).is_ok() {
+            if panel.update(&content).is_ok() {
                 self.media_preview = Some((pid, panel));
                 return;
             }
@@ -2268,7 +2326,7 @@ impl Dock {
         let anchor = self.preview_anchor(index);
         self.preview_slot = (self
             .preview
-            .show_app_in(&windows, anchor, self.work, self.scale, icon, &tile.app.name)
+            .show_app_in(&windows, anchor, self.work, self.monitor_scale, icon, &tile.app.name)
             > 0)
         .then_some(index);
     }
@@ -2296,8 +2354,11 @@ impl Dock {
                             if let Some(window) = close.iter().find(|window| window.handle == target) {
                                 let _ = shell_actions::close(window);
                             }
-                        } else {
-                            desktop::activate(target);
+                        } else if let Some(window) = self.all_tiles.iter()
+                            .flat_map(|tile| &tile.windows)
+                            .find(|window| window.handle == target && window.visible())
+                        {
+                            self.launches.focus(window);
                         }
                     }
                 }
@@ -2307,7 +2368,7 @@ impl Dock {
         } else if hwnd == self.surface.0 {
             let slot = self.pointer(screen_point).0;
             match slot {
-                Some(0) => self.toggle_start(),
+                Some(0) => self.toggle_start()?,
                 Some(index) if self.tiles[index - 1].app.id.starts_with(crate::tray_overflow::PIN_PREFIX) => {
                     if !self.launch_app(self.tiles[index - 1].app.clone(), false) {
                         self.tip("托盘应用当前不可用");
@@ -2330,7 +2391,7 @@ impl Dock {
                     self.dismiss_preview();
                     self.preview_suppressed_slot = Some(index);
                     let tile = &self.tiles[index - 1];
-                    if !shell::activate_running(tile, true)
+                    if !shell::activate_running(tile, true, &mut self.launches)
                         && !self
                             .launch_app(tile.app.clone(), false)
                     {
@@ -2458,33 +2519,87 @@ impl Dock {
 
     fn begin_native_popup(&mut self) {
         self.hide_caption();
+        self.start_selected = true;
         if !self.native_popup_visible {
             self.native_popup_pending = Some(Instant::now() + Duration::from_millis(1500));
         }
+    }
+
+    fn sync_start_anchor(&self) {
         crate::start_placement::set_overhang(
             self.backdrop.0,
             (self.layout.menu_overhang() * self.scale).ceil() as i32,
         );
     }
 
-    fn toggle_start(&mut self) {
-        self.preview.hide();
-        self.dismiss_preview();
-        if std::mem::take(&mut self.start_mouse_down) && !shell::start_foreground() {
-            return;
+    fn toggle_start(&mut self) -> Result<()> {
+        self.toggle_launcher(false)
+    }
+
+    fn search_open(&self) -> bool {
+        self.start.as_ref().is_some_and(|panel| panel.search_only())
+    }
+
+    fn toggle_launcher(&mut self, search_only: bool) -> Result<()> {
+        if self.start.is_some() && self.search_open() == search_only {
+            self.dismiss_start();
+            return Ok(());
         }
-        self.begin_native_popup();
-        if self
-            .taskbar_guard
-            .as_ref()
-            .is_some_and(taskbar::Guard::open_start)
-        {
-            return;
+        self.dismiss_all_popups();
+        self.hide_caption();
+        let mut anchor = self.tile_anchor(0);
+        if search_only && let Some(center) = self.layout.search_center(&self.resting_slots) {
+            anchor.x = self.position.origin.x + ((center - 15.) * self.scale).round() as i32;
         }
-        crate::start_placement::toggle_native();
+        anchor.y -= (crate::popup::POPUP_GAP * self.monitor_scale).round() as i32;
+        self.start = Some(crate::start_panel::Panel::open(
+            self.instance,
+            anchor,
+            self.work,
+            self.monitor_scale as f32,
+            &self.settings,
+            search_only,
+        )?);
+        self.start_selected = !search_only;
+        Ok(())
+    }
+
+    fn dismiss_start(&mut self) {
+        if let Some(mut panel) = self.start.take() {
+            panel.begin_close();
+            self.closing_overlays.push(ClosingOverlay::Start(panel));
+            self.start_selected = false;
+        }
+    }
+
+    fn start_action(&mut self, action: crate::start_panel::Action) {
+        use crate::start_panel::{Action, Panel};
+        self.dismiss_start();
+        let accepted = match action {
+            Action::Close => true,
+            Action::Launch(app) => self.launch_app(app, false),
+            Action::LaunchAdmin(app) => {
+                let target = app.image_path.as_deref().unwrap_or(&app.launch_item);
+                shell::launch(target, "", "", "runas", SW_SHOWNORMAL.0).is_ok()
+            }
+            Action::Open(item) => shell::launch(&item, "", "", "open", SW_SHOWNORMAL.0).is_ok(),
+            Action::RevealInExplorer(path) => {
+                let args = format!("/select,\"{path}\"");
+                shell::launch("explorer.exe", &args, "", "open", SW_SHOWNORMAL.0).is_ok()
+            }
+            Action::Session(operation) => Panel::session(operation).is_ok(),
+        };
+        if !accepted {
+            self.tip("Windows 未能完成该操作");
+        }
     }
 
     fn open_main(&mut self, feature: Feature) -> Result<()> {
+        if let Some(mirror)=&self.mirror {
+            mirror.send(screens::Request::Open(feature));
+            self.dismiss_all_popups();
+            return Ok(())
+        }
         let feature = if feature == Feature::Lighting && !self.settings.preferences.lighting_enabled {
             Feature::Home
         } else {
@@ -2499,7 +2614,7 @@ impl Dock {
                 self.instance,
                 feature,
                 self.work,
-                self.scale as f32,
+                self.monitor_scale as f32,
                 self.light,
             )?);
         }
@@ -2509,6 +2624,9 @@ impl Dock {
     fn main_action(&mut self, action: app_window::Action) -> Result<bool> {
         use app_window::Action;
         match action {
+            Action::Tool(tool)=> self.tool(tool)?,
+            Action::CheckUpdates => self.updater.check_now(),
+            Action::InstallUpdate => self.updater.install_available(),
             Action::Close => {
                 self.save_appearance()?;
                 self.main_window = None;
@@ -2608,13 +2726,15 @@ impl Dock {
     fn lighting_preference_changed(&mut self) {
         self.dismiss_quick();
         if !self.settings.preferences.lighting_enabled {
-            crate::lighting::recipes::stop();
+            crate::lighting::recipes::stop_all();
         }
     }
 
     fn sync_main(&mut self) {
         if let Some(window) = &mut self.main_window {
             let model = app_window::Model {
+                scene:self.scene.active,
+                update: &self.updater,
                 settings: &self.settings,
                 enabled: self.enabled,
                 taskbar: self.taskbar_guard.is_some(),
@@ -2678,6 +2798,7 @@ impl Dock {
             self.set_window_mode(mode);
         }
         if !enabled {
+            self.scene=Default::default();
             self.cancel_dock_drag();
             self.appbar = None;
             self.seasonal_overlay = None;
@@ -2688,6 +2809,8 @@ impl Dock {
             }
             self.menu = None;
             self.submenu = None;
+            self.start = None;
+            self.start_selected = false;
             self.quick = None;
             self.status_popup = None;
             self.tray_popup = None;
@@ -2740,6 +2863,7 @@ impl Dock {
                 match taskbar::Guard::hide() {
                     Ok(guard) => {
                         self.taskbar_guard = Some(guard);
+                        self.taskbar_error=None;
                         true
                     }
                     Err(error) => {
@@ -2765,7 +2889,11 @@ impl Dock {
             self.work = display().0;
             self.reflow()?;
         } else {
-            self.settings_message = Some(("未能切换 Windows 任务栏。", true));
+            let reason=match self.taskbar_error.as_deref(){
+                Some("Windows 任务栏恢复快捷键不可用")=>"恢复快捷键被占用，请先释放 Ctrl + Alt + Shift + F10。",
+                Some("Windows 拒绝修改任务栏窗口（访问被拒绝）")=>"Windows 拒绝切换任务栏，请检查权限。",
+                _=>"任务栏恢复进程未就绪，请重试或导出诊断。",
+            };self.settings_message=Some((reason,true));
         }
         self.sync_main();
         Ok(result)
@@ -2774,7 +2902,7 @@ impl Dock {
     fn dock_anchor(&self) -> POINT {
         POINT {
             x: self.position.origin.x
-                + ((self.position.left + self.layout.width) * self.scale).round() as i32,
+                + (self.layout.strip_right * self.scale).round() as i32,
             y: self.position.origin.y
                 + ((self.position.top - crate::popup::POPUP_GAP) * self.scale).round() as i32,
         }
@@ -2784,7 +2912,7 @@ impl Dock {
         let slot = self.slots[index];
         POINT {
             x: self.position.origin.x
-                + ((self.position.left + slot.left) * self.scale).round() as i32,
+                + (slot.left * self.scale).round() as i32,
             y: self.position.origin.y
                 + ((self.position.top + (slot.top - slot.hit_padding).min(0.)) * self.scale)
                     .round() as i32,
@@ -2806,7 +2934,7 @@ impl Dock {
         }
         POINT {
             x: self.position.origin.x
-                + ((self.position.left + slot.left) * self.scale).round() as i32,
+                + (slot.left * self.scale).round() as i32,
             y: self.position.origin.y
                 + ((self.position.top + (slot.top - slot.hit_padding).min(0.)) * self.scale)
                     .round() as i32,
@@ -2901,8 +3029,8 @@ impl Dock {
     fn open_tray_menu(&mut self, rows: Vec<menus::Item>, anchor: POINT, parent: RECT, work: RECT) -> Result<()> {
         let previous = self.tray_menu.take();
         self.dismiss_menu();
-        let mut menu = Menu::open(self.instance, rows, self.scale as f32,
-            self.light, work, anchor, false, menus::Placement::Beside(parent))?;
+        let mut menu = Menu::open(self.instance, rows, self.monitor_scale as f32,
+            work, anchor, false, menus::Placement::Beside(parent))?;
         menu.paint(|_| None)?;
         if let Some(previous) = previous {
             previous.cancel(menu.hwnd());
@@ -2955,6 +3083,7 @@ impl Dock {
 
     fn dismiss_all_popups(&mut self) {
         self.dismiss_native_tray_menu();
+        self.dismiss_start();
         self.dismiss_quick();
         self.dismiss_status();
         self.dismiss_tray();
@@ -2979,15 +3108,15 @@ impl Dock {
     fn open_native_tray_menu(
         &mut self, target: tray_overflow::TrayTarget, point: POINT, cell: RECT, anchor: NativeMenuAnchor,
     ) -> bool {
-        let (work, _, scale) = monitor_info_at(point);
-        let gap = (6. * scale).round() as i32;
+        let work = monitor_info_at(point).0;
+        let gap = (6. * self.monitor_scale).round() as i32;
         self.tray_menu = NativeMenu::open(target, point, cell, anchor, work, gap);
         self.tray_menu.is_some()
     }
 
     fn dock_tile_bounds(&self, index: usize) -> RECT {
         let slot = self.slots[index];
-        let x = |value: f64| self.position.origin.x + ((self.position.left + value) * self.scale).round() as i32;
+        let x = |value: f64| self.position.origin.x + (value * self.scale).round() as i32;
         let y = |value: f64| self.position.origin.y + ((self.position.top + value) * self.scale).round() as i32;
         RECT {
             left: x(slot.left), top: y(slot.top),
@@ -2996,6 +3125,7 @@ impl Dock {
     }
 
     fn open_quick(&mut self, page: QuickPage) -> Result<()> {
+        self.dismiss_start();
         if page == QuickPage::Lighting && !self.settings.preferences.lighting_enabled {
             return self.open_main(Feature::Home);
         }
@@ -3016,8 +3146,7 @@ impl Dock {
             self.quick = Some(Panel::open(
                 self.instance,
                 page,
-                self.scale as f32,
-                self.light,
+                self.monitor_scale as f32,
                 self.work,
                 self.dock_anchor(),
                 &self.settings,
@@ -3029,6 +3158,7 @@ impl Dock {
 
     fn open_context(&mut self, slot: Option<usize>, point: POINT, shift: bool) -> Result<()> {
         let mut previous = self.tray_menu.take();
+        self.dismiss_start();
         self.hide_caption();
         self.dismiss_status();
         self.dismiss_tray();
@@ -3072,8 +3202,8 @@ impl Dock {
             anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
             anchor
         } else {
-            let right = self.dock_anchor().x;
-            work.left = self.position.origin.x + (self.position.left * self.scale).round() as i32;
+            let right = self.position.origin.x + (self.layout.width * self.scale).round() as i32;
+            work.left = self.position.origin.x;
             work.right = right;
             POINT {
                 x: point.x,
@@ -3119,8 +3249,7 @@ impl Dock {
         let mut menu = Menu::open(
             self.instance,
             rows,
-            self.scale as f32,
-            self.light,
+            self.monitor_scale as f32,
             work,
             anchor,
             simple,
@@ -3141,8 +3270,7 @@ impl Dock {
                 let mut menu = Menu::open(
                     self.instance,
                     rows,
-                    self.scale as f32,
-                    self.light,
+                    self.monitor_scale as f32,
                     self.work,
                     point,
                     true,
@@ -3161,6 +3289,14 @@ impl Dock {
     }
 
     fn menu_action(&mut self, action: MenuAction) -> Result<()> {
+        if let Some(mirror)=&self.mirror {
+            match action {
+                MenuAction::Taskbar => return Ok(mirror.send(screens::Request::Taskbar)),
+                MenuAction::CloseDock => return Ok(mirror.send(screens::Request::Close)),
+                MenuAction::ExitPudding => return Ok(mirror.send(screens::Request::Exit)),
+                _=>{}
+            }
+        }
         let ok = match action {
             MenuAction::Home => {
                 self.open_main(Feature::Home)?;
@@ -3177,7 +3313,7 @@ impl Dock {
             MenuAction::Theme(theme) => {
                 self.light = light_theme(theme);
                 self.sample_backdrop();
-                let _ = self.place(false);
+                let _ = self.place();
                 if self.editable {
                     self.settings.set_preference("Theme", theme.into()).is_ok()
                 } else {
@@ -3231,19 +3367,7 @@ impl Dock {
                 self.reflow()?;
                 saved
             }
-            MenuAction::FollowMonitor => {
-                let next = !self.settings.preferences.follow_cursor_monitor;
-                self.settings.preferences.follow_cursor_monitor = next;
-                let saved = if self.editable {
-                    self.settings
-                        .set_preference("FollowCursorMonitor", next.into())
-                        .is_ok()
-                } else {
-                    true
-                };
-                self.reflow()?;
-                saved
-            }
+            MenuAction::FollowMonitor => {self.tool(crate::workspace::Tool::Follow)?;true}
             MenuAction::Taskbar => self.taskbar(taskbar::visible())?,
             MenuAction::CloseDock => {
                 if self.native {
@@ -3267,7 +3391,7 @@ impl Dock {
                 }),
             MenuAction::OpenApp(id) => {
                 if let Some(tile) = self.all_tiles.iter().find(|tile| tile.app.id == id) {
-                    shell::activate_running(tile, false)
+                    shell::activate_running(tile, false, &mut self.launches)
                         || self.launch_app(tile.app.clone(), false)
                 } else {
                     false
@@ -3354,6 +3478,7 @@ impl Dock {
                         .set_preference("ShowWallpaperEngine", false.into())
                         .is_ok()
             }
+            MenuAction::OpenStart => self.toggle_start().is_ok(),
             MenuAction::OpenTrayIcon(target, cell) => {
                 self.dismiss_tray();
                 let point = tray_overflow::icon_menu_point(cell);
@@ -3602,6 +3727,9 @@ impl Dock {
         }
         self.closing_overlays
             .retain(|overlay| !overlay.is_closed());
+        if let Some(panel) = &mut self.start {
+            panel.poll(now)?;
+        }
         if let Some(panel) = &mut self.quick {
             let appearance = panel.poll(now)?;
             self.quick_snapshot = panel.snapshot();
@@ -3635,6 +3763,7 @@ impl Dock {
         if automatic
             || (self.menu.is_none()
                 && self.tray_menu.is_none()
+                && self.start.is_none()
                 && self.quick.is_none()
                 && self.status_popup.is_none()
                 && self.tray_popup.is_none())
@@ -3662,7 +3791,8 @@ impl Dock {
         if changed[4] || changed[5] {
             dirty |= self.dismiss_native_tray_menu_outside(cursor);
         }
-        let in_popup = self.tray_menu.as_ref().is_some_and(|menu| menu.contains(cursor))
+        let in_popup = self.start.as_ref().is_some_and(|panel| panel.contains(cursor))
+            || self.tray_menu.as_ref().is_some_and(|menu| menu.contains(cursor))
             || self.menu.as_ref().is_some_and(|menu| menu.contains(cursor))
             || self
                 .submenu
@@ -3689,7 +3819,7 @@ impl Dock {
             self.dismiss_menu();
             return Ok(true);
         }
-        if changed[0] && !self.quick.as_ref().is_some_and(|panel| panel.typing())
+        if changed[0] && self.start.is_none() && !self.quick.as_ref().is_some_and(|panel| panel.typing())
             || (changed[4] || changed[5]) && !(in_popup || in_dock)
         {
             self.dismiss_all_popups();
@@ -3710,9 +3840,28 @@ impl Dock {
         Ok(dirty)
     }
 
+    fn search_button_hit(&self) -> bool {
+        let Some(center) = self.layout.search_center(&self.slots) else { return false; };
+        let pt = POINT {
+            x: self.position.origin.x + (center * self.scale).round() as i32,
+            y: self.position.origin.y + ((self.position.top+self.layout.content_center())*self.scale).round() as i32,
+        };
+        self.control_at(pt) == Some(Control::Search) && self.pointer(pt).0.is_none()
+    }
+
+    fn tools_button_hit(&self) -> bool {
+        let x = self.layout.strip_left + if self.has_music { MUSIC_WIDTH } else { 0. } + TRAY_WIDTH + 112.;
+        let y = self.position.top + self.layout.content_center();
+        self.control_at(POINT {
+            x:self.position.origin.x + (x * self.scale).round() as i32,
+            y:self.position.origin.y + (y * self.scale).round() as i32,
+        }) == Some(Control::Tools)
+    }
+
     fn control_at(&self, point: POINT) -> Option<Control> {
         let (x, y) = self.position.point(point, self.scale);
-        let x = x - (self.strip_left() - self.position.left);
+        if self.layout.search_hit(&self.slots, x, y) { return Some(Control::Search); }
+        let x = x - self.layout.strip_left;
         let hit = |left, right, half_height| {
             (left..right).contains(&x) && (y - self.layout.content_center()).abs() <= half_height
         };
@@ -3747,6 +3896,9 @@ impl Dock {
         if hit(status + 38., status + 93., 15.) {
             return Some(Control::Quick);
         }
+        let tools=self.settings.preferences.workspace.button_width();
+        if tools>0. && hit(status+97.,status+127.,15.) {return Some(Control::Tools);}
+        let status=status+tools;
         let bell = self.settings.preferences.show_notification_bell;
         if bell && hit(status + 97., status + 127., 15.) {
             return Some(Control::Notices);
@@ -3760,6 +3912,7 @@ impl Dock {
 
     fn status_click(&mut self, point: POINT, media: &Media) -> Result<bool> {
         match self.control_at(point) {
+            Some(Control::Search) => self.toggle_launcher(true)?,
             Some(Control::Tray) => self.open_tray_overflow(media)?,
             Some(Control::Input) => {
                 self.hide_caption();
@@ -3770,19 +3923,20 @@ impl Dock {
                     self.tip("无法读取当前输入法");
                 } else {
                     let music = if self.has_music { MUSIC_WIDTH } else { 0. };
-                    let center = self.strip_left() + music + TRAY_WIDTH
+                    let center = self.layout.strip_left + music + TRAY_WIDTH
                         + (INPUT_BUTTON_LEFT + INPUT_BUTTON_RIGHT) / 2.;
                     let anchor = POINT {
                         x: self.position.origin.x + (center * self.scale).round() as i32,
                         y: self.dock_anchor().y,
                     };
-                    let mut menu = Menu::open(self.instance, rows, self.scale as f32, self.light,
+                    let mut menu = Menu::open(self.instance, rows, self.monitor_scale as f32,
                         self.work, anchor, true, menus::Placement::AboveCenter)?;
                     menu.paint(|_| None)?;
                     self.menu = Some(menu);
                 }
             }
             Some(Control::Quick) => self.open_quick(QuickPage::Overview)?,
+            Some(Control::Tools) => self.open_status(StatusKind::Tools)?,
             Some(Control::Notices) => self.open_status(StatusKind::Notices)?,
             Some(Control::Calendar) => self.open_status(StatusKind::Calendar)?,
             Some(Control::ShowDesktop) => {
@@ -3796,6 +3950,7 @@ impl Dock {
     }
 
     fn open_tray_overflow(&mut self, media: &Media) -> Result<()> {
+        self.dismiss_start();
         self.hide_caption();
         self.dismiss_quick();
         self.dismiss_status();
@@ -3812,7 +3967,7 @@ impl Dock {
         let stored: Vec<_> = self.all_tiles.iter().filter(|tile| tile.app.in_tray).collect();
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
         let left_x = self.position.origin.x
-            + ((self.strip_left() + offset + TRAY_BUTTON_LEFT) * self.scale).round() as i32;
+            + ((self.layout.strip_left + offset + TRAY_BUTTON_LEFT) * self.scale).round() as i32;
         let anchor = POINT {
             x: left_x,
             y: self.dock_anchor().y,
@@ -3821,9 +3976,8 @@ impl Dock {
             self.instance,
             anchor,
             self.work,
-            self.scale as f32,
-            self.light,
-            self.settings.appearance.status_tint(self.light),
+            self.monitor_scale as f32,
+            self.settings.appearance.status_tint(),
             &stored,
             |tile| self.tile_attention(tile).is_some(),
         )?;
@@ -3832,6 +3986,7 @@ impl Dock {
     }
 
     fn open_status(&mut self, kind: StatusKind) -> Result<()> {
+        self.dismiss_start();
         self.hide_caption();
         if let Some(snapshot) = quick_controls::poll_job(&mut self.notice_prefetch) {
             self.update_notice_snapshot(snapshot);
@@ -3846,15 +4001,20 @@ impl Dock {
             .is_some_and(|panel| panel.kind() == kind);
         self.dismiss_status();
         if !open {
+            if kind==StatusKind::Tools {
+                let mut config=self.settings.preferences.workspace;
+                if self.mirror.is_some() {config.task=false;config.weather=false;}
+                self.info.tick(&self.settings.root,config,self.music_track.as_ref(),Instant::now());
+            }
             self.status_popup = Some(status_panels::Panel::open(
                 kind,
                 self.instance,
                 self.dock_anchor(),
                 self.work,
-                self.scale as f32,
-                self.light,
-                self.settings.appearance.status_tint(self.light),
+                self.monitor_scale as f32,
+                self.settings.appearance.status_tint(),
                 self.notice_snapshot.clone(),
+                status_panels::tools::Content::read(self.settings.preferences.workspace,&self.info,self.scene.active),
             )?);
         }
         Ok(())
@@ -3924,6 +4084,7 @@ impl Dock {
                                 .rsplit_once(" - ")
                                 .is_none_or(|(title, _)| title.trim() == track.title.trim())
                     });
+                    if let (Some(previous),Some(current))=(&mut self.music_track,&track) {previous.elapsed_ms=current.elapsed_ms;}
                     if self.music_track != track {
                         if let (Some(last), Some(current)) = (&self.music_track, &track) {
                             self.music_tracks_followed += u32::from(
@@ -4082,7 +4243,7 @@ impl Dock {
     fn drop_slot(&self, point: POINT, section: Section) -> Option<(usize, f64)> {
         let (x, y) = self.position.point(point, self.scale);
         if !(0. ..self.layout.height).contains(&y)
-            || !(0. ..self.layout.row_width - self.settings.appearance.horizontal_padding.min(4.))
+            || !(0. ..self.layout.strip_left)
                 .contains(&x)
         {
             return None;
@@ -4143,7 +4304,7 @@ impl Dock {
             let icon = self.icons.get(&drag.id).map(|entry| entry.icon.0);
             let name = self.tiles.iter().find(|tile| tile.app.id == drag.id)
                 .map_or("", |tile| tile.app.name.as_str());
-            let size = (self.settings.appearance.controls.icon_size + 4.).clamp(32., 72.);
+            let size = crate::appearance::BASE_ICON_SIZE + 4.;
             let image = DragImage::show(self.instance, point, (size * self.scale).round() as i32,
                 icon, name, self.surface_light).ok();
             self.drag.as_mut().unwrap().image = image;
@@ -4263,7 +4424,12 @@ impl Dock {
     }
 
     fn external_drop(&mut self, drop: HDROP, point: POINT) {
+        let mut local=POINT::default();
+        let point = if unsafe {DragQueryPoint(drop,&mut local).as_bool() && ClientToScreen(self.surface.0,&mut local).as_bool()} {local} else {point};
         let files = pins::dropped_files(drop);
+        if self.control_at(point)==Some(Control::Tools) && self.settings.preferences.workspace.contains(crate::workspace::Module::Shelf) {
+            self.add_files(&files);return;
+        }
         if self.editable
             && let Some((index, _)) = self.drop_slot(point, Section::Pinned)
         {
@@ -4318,14 +4484,9 @@ impl Dock {
         changed
     }
 
-    fn strip_left(&self) -> f64 {
-        self.position.left + self.layout.row_width
-            - self.settings.appearance.horizontal_padding.min(4.)
-    }
-
     fn wave_span(&self) -> (f64, f64) {
-        let wave_x = self.strip_left() + 8.;
-        let wave_right = self.position.left + self.layout.width
+        let wave_x = self.layout.strip_left + 8.;
+        let wave_right = self.layout.strip_right
             - self.settings.appearance.corner_radius.max(12.);
         (wave_x, (wave_right - wave_x).max(120.))
     }
@@ -4343,14 +4504,19 @@ impl Dock {
         self.refresh_media_preview(media);
         let origin = self.animated_origin();
         let p = |number| (number * self.scale) as f32;
-        let left = self.position.left;
         let top = self.position.top;
         let bottom = BACKDROP_BOTTOM;
-        let right = left + self.layout.width;
-        let radius = self.settings.appearance.corner_radius;
+        let (plate, width, height) = self.backdrop_bounds(origin);
+        let plate_top = (plate.y - origin.y) as f32;
+        let plate_bottom = plate_top + height as f32;
+        let radius = backdrop_radius(self.settings.appearance.corner_radius, self.scale, height);
         let indicator_y = p(top + self.layout.indicator_center());
         let wave_visible = self.wave_visible();
         let (wave_x, wave_w) = self.wave_span();
+        let search_hover = self.control_hover == Some(Control::Search);
+        let search_pressed = self.pressed == Some(Press::Control(Control::Search));
+        let search_feedback = (search_hover || search_pressed || self.search_open())
+            .then(|| self.status_feedback(search_pressed, search_hover));
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
         // Paint the tint over the live blur so the theme also applies to windows behind the Dock.
@@ -4359,8 +4525,8 @@ impl Dock {
         } else {
             self.settings.appearance.fallback(self.light)
         };
-        let bounds = [p(left), p(top), p(right), p(bottom)];
-        canvas.tile(bounds, p(radius), rgba_color(tint));
+        let bounds = [0., plate_top, width as f32, plate_bottom];
+        canvas.tile(bounds, radius, rgba_color(tint));
         let sheen_stops = if self.light {
             [
                 (0., [240, 255, 248, 8]),
@@ -4374,12 +4540,13 @@ impl Dock {
                 (1., [0, 0, 0, 10]),
             ]
         };
-        let sheen = canvas.gradient(p(top), p(bottom), &sheen_stops)?;
-        canvas.fill_gradient(bounds, p(radius), &sheen);
+        let sheen = canvas.gradient(plate_top, plate_bottom, &sheen_stops)?;
+        canvas.fill_gradient(bounds, radius, &sheen);
         draw_dock_rim(
             canvas,
             bounds,
-            p(radius),
+            radius,
+            p(1.),
             self.backdrop_samples,
             self.light,
         )?;
@@ -4421,18 +4588,15 @@ impl Dock {
                 .and_then(|index| self.tiles.get(index))
                 .and_then(|tile| self.launch_bounces.get(&tile.app.id))
                 .map_or(0., |bounce| bounce.offset(now));
-            (left + slot.left, top + slot.top + offset, slot.size)
+            (slot.left, top + slot.top + offset, slot.size)
         };
         for (index, slot) in self.slots.iter().enumerate() {
             let (x, y, size) = face(index, slot);
             let dark_indicators = dock_luma_at(
-                &self.backdrop_samples, (x + size * 0.5 - left) / self.layout.width,
+                &self.backdrop_samples, (x + size * 0.5) / self.layout.width,
             ) >= 134.;
             if index == 0 {
-                if self.native_popup_visible
-                    || self.native_popup_pending.is_some()
-                    || self.menu_slot == Some(0)
-                {
+                if self.start_selected || self.menu_slot == Some(0) {
                     let pad = 4.5;
                     let (shade, alpha) = if self.surface_light { (0, 22) } else { (255, 32) };
                     canvas.tile(
@@ -4442,6 +4606,27 @@ impl Dock {
                     );
                 }
                 draw_start(canvas, &self.visuals.start_mark, p(x), p(y), p(size))?;
+                if let Some(center) = self.layout.search_center(&self.slots) {
+                    let base = self.layout.icon;
+                    let cy = top + (self.layout.content_center() - base * 0.5).max(4.) + base * 0.5;
+                    if let Some(feedback) = search_feedback {
+                        let half = base * 0.5;
+                        canvas.tile(
+                            [p(center - half), p(cy - half), p(center + half), p(cy + half)],
+                            p(base * 0.26),
+                            feedback,
+                        );
+                    }
+                    let dark = dock_luma_at(&self.backdrop_samples, center / self.layout.width) >= 134.;
+                    let ink = if dark { [28, 32, 42, 255] } else { [238, 240, 244, 255] };
+                    self.visuals.search.draw(
+                        canvas,
+                        [p(center), p(cy)],
+                        p(if search_hover { 17. } else { 16. }),
+                        rgba_color(ink),
+                        p(1.7),
+                    );
+                }
             } else {
                 let tile = &self.tiles[index - 1];
                 if self.drag.as_ref().is_some_and(|d| d.image.is_some() && d.id == tile.app.id) {
@@ -4456,7 +4641,7 @@ impl Dock {
                             && prev.app.id != shell::OVERFLOW_ID);
                     if before_utility {
                         let prev_slot = self.slots[index - 1];
-                        let mid_x = left + (prev_slot.left + prev_slot.size + slot.left) * 0.5;
+                        let mid_x = (prev_slot.left + prev_slot.size + slot.left) * 0.5;
                         let cy = top + self.layout.content_center();
                         draw_feathered_divider(
                             canvas,
@@ -4470,99 +4655,33 @@ impl Dock {
                     }
                 }
                 if tile.app.id == shell::SETTINGS_ID {
-                    // Pudding.png has ~4.7% transparent outer margin on each side; bleed
-                    // slightly so its visible squircle matches neighboring full-bleed icons.
-                    let bleed = size * 0.047;
-                    canvas.bitmap(
-                        &self.visuals.pudding,
-                        [
-                            p(x - bleed),
-                            p(y - bleed),
-                            p(x + size + bleed),
-                            p(y + size + bleed),
-                        ],
-                    );
+                    canvas.draw_dock_artwork(&self.visuals.pudding, p(x), p(y), p(size));
                 } else if tile.app.id == shell::OVERFLOW_ID {
-                    draw_icon_plate(
-                        canvas,
-                        p(x),
-                        p(y),
-                        p(size),
-                        if self.surface_light {
-                            crate::graphics::IconPlate::Light
-                        } else {
-                            crate::graphics::IconPlate::Dark
-                        },
-                    )?;
                     let dot = if self.surface_light {
                         [35, 39, 48, 220]
                     } else {
                         [244, 245, 247, 235]
                     };
-                    let r = p(size * 0.08).max(1.8);
+                    let r = p((size * 0.08).max(1.8));
                     let cy = p(y + size * 0.5);
                     for offset in [-0.24, 0.0, 0.24] {
                         let cx = p(x + size * (0.5 + offset));
                         canvas.tile([cx - r, cy - r, cx + r, cy + r], r, rgba_color(dot));
                     }
-                } else if let Some(entry) = self.icons.get(&tile.app.id) {
-                    if let Some(bitmap) = &entry.bitmap {
-                        if tile.app.id == shell::RECYCLE_ID {
-                            // Match macOS Trash: floats cleanly without a square tile behind it.
-                            let ix = p(x).round();
-                            let iy = p(y).round();
-                            let isize = p(size).round();
-                            canvas.bitmap(bitmap, [ix, iy, ix + isize, iy + isize]);
-                        } else if entry.plate == crate::graphics::IconPlate::FullBleed {
-                            let ix = p(x).round();
-                            let iy = p(y).round();
-                            let isize = p(size).round();
-                            canvas.rounded_bitmap(
-                                bitmap,
-                                [ix, iy, ix + isize, iy + isize],
-                                p(size * 0.24),
-                            );
-                        } else {
-                            draw_icon_plate(canvas, p(x), p(y), p(size), entry.plate)?;
-                            let pad = size
-                                * if entry.plate == crate::graphics::IconPlate::Dark {
-                                    0.15
-                                } else {
-                                    0.13
-                                };
-                            let ix = p(x + pad).round();
-                            let iy = p(y + pad).round();
-                            let isize = p(size - 2. * pad).round();
-                            canvas.rounded_bitmap(
-                                bitmap,
-                                [ix, iy, ix + isize, iy + isize],
-                                p(size * 0.14),
-                            );
-                        }
-                    } else if tile.app.id != shell::RECYCLE_ID {
-                        draw_icon_plate(canvas, p(x), p(y), p(size), entry.plate)?;
-                    }
-                } else if self
-                    .icons
-                    .get(&tile.app.id)
-                    .is_none_or(|entry| entry.icon.0.is_invalid())
-                {
-                    let initials: String = tile.app.name.chars().take(1).collect();
-                    let accent = if self.light {
-                        [35, 39, 48, 255]
+                } else if let Some(bitmap) = self.icons.get(&tile.app.id).and_then(|entry| entry.bitmap.as_ref()) {
+                    canvas.draw_dock_artwork(bitmap, p(x), p(y), p(size));
+                } else {
+                    let initial = tile.app.name.trim().chars().next().unwrap_or('?');
+                    let ink = if dark_indicators {
+                        color(25, 31, 41, 255)
                     } else {
-                        [244, 245, 247, 255]
+                        color(242, 246, 251, 255)
                     };
-                    canvas.text(
-                        &utf16(&initials),
-                        [
-                            p(x + size * 0.25),
-                            p(y + size * 0.1),
-                            p(x + size),
-                            p(y + size),
-                        ],
-                        rgba_color(accent),
-                        false,
+                    canvas.formatted_text(
+                        &utf16(&initial.to_string()),
+                        [p(x), p(y), p(x + size), p(y + size)],
+                        ink,
+                        &self.visuals.fonts.input_font,
                     );
                 }
                 let attention = if tile.app.id == shell::OVERFLOW_ID {
@@ -4602,7 +4721,7 @@ impl Dock {
         if !self.popup_open()
             && let Some((text, _)) = &self.active_tip
         {
-            let center = left + self.layout.width / 2.;
+            let center = self.layout.width / 2.;
             let (tip_bg, tip_ink) = if self.light {
                 (color(248, 250, 253, 242), color(24, 28, 36, 255))
             } else {
@@ -4622,8 +4741,7 @@ impl Dock {
         }
         let tray_target = self.tray_popup.as_ref().and_then(|panel| panel.drag_point())
             .and_then(|point| self.drop_slot(point, Section::Pinned));
-        if let Some((_, marker)) = tray_target.or_else(|| self.drag.as_ref().and_then(|drag| drag.target)) {
-            let x = left + marker;
+        if let Some((_, x)) = tray_target.or_else(|| self.drag.as_ref().and_then(|drag| drag.target)) {
             let shade = if self.surface_light { 25 } else { 235 };
             self.visuals.drawing.tile(
                 [p(x - 1.), p(top + 12.), p(x + 1.), p(bottom - 12.)],
@@ -4631,24 +4749,17 @@ impl Dock {
                 color(shade, shade, shade, 145),
             );
         }
-        let canvas = &self.visuals.drawing;
-        canvas.finish()?;
-        for (index, (tile, slot)) in self.tiles.iter().zip(self.slots.iter().skip(1)).enumerate() {
-            if let Some(entry) = self.icons.get(&tile.app.id)
-                && entry.bitmap.is_none()
-                && !self.drag.as_ref().is_some_and(|d| d.image.is_some() && d.id == tile.app.id)
-            {
-                let (x, y, size) = face(index + 1, slot);
-                let pad = size * 0.14;
-                canvas.icon(
-                    entry.icon.0,
-                    p(x + pad).round() as i32,
-                    p(y + pad).round() as i32,
-                    p(size - 2. * pad).round() as i32,
-                );
-            }
+        self.visuals.drawing.finish()?;
+        let surface_visible = unsafe { IsWindowVisible(self.surface.0).as_bool() };
+        // Submit the new pixels with their destination, without repositioning the old frame first.
+        if self.backdrop_pending && surface_visible {
+            self.place_backdrop(origin, true)?;
         }
-        canvas.show(self.surface.0, origin, None)?;
+        self.visuals.drawing.show(self.surface.0, origin, None)?;
+        if !surface_visible {
+            self.place()?;
+        }
+        self.backdrop_pending = false;
         self.paint_caption(origin, media)
     }
 
@@ -4665,6 +4776,7 @@ impl Dock {
             || self.tray_menu.is_some()
             || self.menu.is_some()
             || self.submenu.is_some()
+            || self.start.is_some()
             || self.quick.is_some()
             || self.status_popup.is_some()
             || self.tray_popup.is_some()
@@ -4679,10 +4791,7 @@ impl Dock {
             return;
         }
         let native = if self.taskbar_guard.is_some() {
-            // The guard exposes a transparent taskbar for the lifetime of either
-            // native menu, including the transition between Start and Search.
-            taskbar::primary()
-                .is_some_and(|bar| unsafe { IsWindowVisible(bar).as_bool() })
+            false
         } else {
             let foreground = unsafe { GetForegroundWindow() };
             let mut class = [0u16; 48];
@@ -4704,6 +4813,9 @@ impl Dock {
             self.native_popup_pending = None;
         }
         self.native_popup_visible = native;
+        if !native && self.native_popup_pending.is_none() && self.start.is_none() {
+            self.start_selected = false;
+        }
     }
 
     fn paint_caption(&mut self, origin: POINT, media: &Media) -> Result<()> {
@@ -4717,7 +4829,8 @@ impl Dock {
                     || self.preview_suppressed_slot == Some(*index)
                     || !self.can_preview(*index, media))
         });
-        let Some((index, _)) = slot else {
+        let search = self.control_hover == Some(Control::Search) && !popup_open && self.entrance.is_none() && self.context_press.is_none();
+        let Some((index, _)) = slot.or_else(|| search.then_some((0,Instant::now()))) else {
             if let Some(caption) = &mut self.caption {
                 if popup_open {
                     caption.hide();
@@ -4727,7 +4840,10 @@ impl Dock {
             }
             return Ok(());
         };
-        let name = if index == 0 {
+        let name = if search {
+            let key = self.settings.preferences.workspace.hotkey;
+            crate::workspace::key_label(key).filter(|_| key != 0).map_or_else(|| "搜索".to_string(), |key| format!("搜索 · {key}"))
+        } else if index == 0 {
             String::from("开始")
         } else {
             let tile = &self.tiles[index - 1];
@@ -4763,9 +4879,14 @@ impl Dock {
             name
         };
         let slot = self.slots[index];
-        let center = origin.x
-            + ((self.position.left + slot.left + slot.size / 2.) * self.scale).round() as i32;
-        let top = origin.y + ((self.position.top + slot.top - 33.) * self.scale).round() as i32;
+        let mid = if search { self.layout.search_center(&self.slots).unwrap_or(slot.left) } else { slot.left + slot.size / 2. };
+        let center = origin.x + (mid * self.scale).round() as i32;
+        let anchor_top = if search {
+            self.position.top - 36.
+        } else {
+            (self.position.top + slot.top - 33.).min(self.position.top - 34.)
+        };
+        let top = origin.y + (anchor_top * self.scale).round() as i32;
         let scale = self.scale as f32;
         if self.caption.is_none() {
             self.caption = Some(HoverCaption::new(self.instance, scale)?);
@@ -4795,7 +4916,7 @@ impl Dock {
         let visuals = &self.visuals;
         let canvas = &visuals.drawing;
         let center_y = self.position.top + self.layout.content_center();
-        let mut x = self.strip_left();
+        let mut x = self.layout.strip_left;
         let selected = if self.quick.is_some() {
             Some(Control::Quick)
         } else if self.tray_popup.is_some() || self.drag.as_ref().is_some_and(|drag| drag.over_tray) {
@@ -4804,6 +4925,8 @@ impl Dock {
             self.status_popup.as_ref().map(|panel| match panel.kind() {
                 StatusKind::Calendar => Control::Calendar,
                 StatusKind::Notices => Control::Notices,
+                StatusKind::Tools if self.settings.preferences.workspace.button_width()==0. => Control::Calendar,
+                StatusKind::Tools => Control::Tools,
             })
         };
         for control in [
@@ -4816,6 +4939,7 @@ impl Dock {
             let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
             let status = offset + TRAY_WIDTH;
             let bell = self.settings.preferences.show_notification_bell;
+            let extra = self.settings.preferences.workspace.button_width();
             let (left, right, height) = match control {
                 Control::Music(MusicCommand::Previous) => (142., 166., 15.),
                 Control::Music(MusicCommand::Toggle) => (166., 194., 15.),
@@ -4831,12 +4955,13 @@ impl Dock {
                     STATUS_BUTTON_SIZE / 2.,
                 ),
                 Control::Quick => (status + 38., status + 93., 15.),
-                Control::Notices => (status + 97., status + 127., 15.),
+                Control::Tools => (status+97.,status+127.,15.),
+                Control::Notices => (status + extra + 97., status + extra + 127., 15.),
                 Control::Calendar => {
-                    let start = status + if bell { 134. } else { 100. };
+                    let start = status + extra + if bell { 134. } else { 100. };
                     (start, start + 76., 18.)
                 }
-                Control::ShowDesktop => continue,
+                Control::ShowDesktop | Control::Search => continue,
             };
             canvas.tile(
                 [
@@ -4940,7 +5065,7 @@ impl Dock {
                     p(center_y + title_bottom),
                 ],
                 music_title_ink,
-                &visuals.title_font,
+                &visuals.fonts.title_font,
             );
             if !artist.is_empty() {
                 let music_artist_ink = if ink_light {
@@ -4957,7 +5082,7 @@ impl Dock {
                         p(center_y + 13.5),
                     ],
                     music_artist_ink,
-                    &visuals.artist_font,
+                    &visuals.fonts.artist_font,
                 );
             }
             glyph(&visuals.previous, labels + 112., 12., 0.);
@@ -4997,7 +5122,7 @@ impl Dock {
                     p(center_y + 10.),
                 ],
                 ink,
-                &visuals.input_font,
+                &visuals.fonts.input_font,
             );
         }
         x += 38.;
@@ -5022,6 +5147,14 @@ impl Dock {
             1.25,
         );
         x += 55.;
+        let tools=self.settings.preferences.workspace.button_width();
+        if tools>0. {
+            for dx in [-6.5,1.] {for dy in [-6.5,1.] {
+                let left=x+19.+dx;let top=center_y+dy;
+                canvas.stroke([p(left),p(top),p(left+5.5),p(top+5.5)],p(1.4),p(1.25),ink);
+            }}
+            x+=tools;
+        }
         if self.settings.preferences.show_notification_bell {
             glyph(&visuals.bell, x + 19., 11., 1.25);
             x += BELL_WIDTH;
@@ -5041,13 +5174,13 @@ impl Dock {
             &utf16(&self.status.time),
             [p(x), p(center_y - 14.5), p(x + 76.), p(center_y + 0.5)],
             rgba_color(time_ink),
-            &visuals.clock_font,
+            &visuals.fonts.clock_font,
         );
         canvas.formatted_text(
             &utf16(&self.status.date),
             [p(x), p(center_y + 0.5), p(x + 76.), p(center_y + 14.5)],
             rgba_color(date_ink),
-            &visuals.date_font,
+            &visuals.fonts.date_font,
         );
         // Far-right "Show Desktop" sliver hairline (Win+D): ultra-thin 1px feathered line.
         let desktop_cx = x + 93.;
@@ -5105,6 +5238,11 @@ impl Dock {
         canvas.finish()?;
         canvas.show(self.surface.0, origin, Some(&region))
     }
+}
+
+fn system_width(settings:&Settings, music:bool)->f64 {
+    let p=settings.preferences;
+    strip_width(p.show_notification_bell,music) + p.workspace.button_width() + p.workspace.search_width()
 }
 
 fn strip_width(bell: bool, music: bool) -> f64 {
@@ -5170,41 +5308,6 @@ fn draw_start(
     Ok(())
 }
 
-fn draw_icon_plate(
-    canvas: &Drawing,
-    x: f32,
-    y: f32,
-    size: f32,
-    plate: crate::graphics::IconPlate,
-) -> Result<()> {
-    let r = size * 0.24;
-    match plate {
-        crate::graphics::IconPlate::Dark => {
-            let fill = canvas.gradient(
-                y,
-                y + size,
-                &[(0., [44, 48, 58, 255]), (1., [22, 25, 32, 255])],
-            )?;
-            canvas.fill_gradient([x, y, x + size, y + size], r, &fill);
-            let rim = canvas.gradient(
-                y,
-                y + size,
-                &[(0., [255, 255, 255, 68]), (1., [255, 255, 255, 16])],
-            )?;
-            canvas.outline(
-                [x + 0.5, y + 0.5, x + size - 0.5, y + size - 0.5],
-                (r - 0.5).max(0.),
-                1.,
-                &rim,
-            );
-        }
-        _ => {
-            canvas.tile([x, y, x + size, y + size], r, color(255, 255, 255, 255));
-        }
-    }
-    Ok(())
-}
-
 fn luma([r, g, b]: [u8; 3]) -> f32 {
     0.299 * f32::from(r) + 0.587 * f32::from(g) + 0.114 * f32::from(b)
 }
@@ -5236,28 +5339,34 @@ fn rim_highlight(rgb: [u8; 3], light: bool) -> [u8; 4] {
     [r, g, b, alpha]
 }
 
+fn backdrop_radius(radius: f64, scale: f64, height: i32) -> f32 {
+    // Use the same rounded physical bounds in the compositor and the foreground drawing.
+    (radius * scale).min(f64::from(height) / 2.) as f32
+}
+
 fn draw_dock_rim(
     canvas: &Drawing,
     [left, top, right, bottom]: [f32; 4],
     radius: f32,
+    stroke: f32,
     samples: [[u8; 3]; BACKDROP_SAMPLE_STOPS.len()],
     light: bool,
 ) -> Result<()> {
-    let side = if light { 95 } else { 115 };
+    let side = if light { [72, 82, 87, 66] } else { [191, 212, 213, 46] };
     let outline = canvas.gradient(
         top,
         bottom,
         &[
-            (0., [243, 255, 249, 20]),
-            (0.29, [0, 5, 4, side]),
-            (0.71, [0, 5, 4, side]),
-            (1., [230, 250, 240, 15]),
+            (0., [243, 255, 249, 53]),
+            (0.5, side),
+            (1., [230, 250, 240, 23]),
         ],
     )?;
+    let inset = stroke / 2.;
     canvas.outline(
-        [left + 0.5, top + 0.5, right - 0.5, bottom - 0.5],
-        (radius - 0.5).max(0.),
-        1.,
+        [left + inset, top + inset, right - inset, bottom - inset],
+        (radius - inset).max(0.),
+        stroke,
         &outline,
     );
 
@@ -5273,13 +5382,13 @@ fn draw_dock_rim(
         stops.extend(BACKDROP_SAMPLE_STOPS.into_iter().zip(highlights));
         stops.push((1., [last[0], last[1], last[2], 0]));
         let highlight = canvas.gradient_between([start, top], [end, top], &stops)?;
-        let edge = 1.15;
+        let edge = 1.15 * stroke;
         canvas.fill_gradient([start, top, end, top + edge], 0., &highlight);
         canvas.fill_gradient([start, bottom - edge, end, bottom], 0., &highlight);
         unsafe { highlight.SetOpacity(0.24) };
-        canvas.fill_gradient([start, top + edge, end, top + edge + 1.], 0., &highlight);
+        canvas.fill_gradient([start, top + edge, end, top + edge + stroke], 0., &highlight);
         canvas.fill_gradient(
-            [start, bottom - edge - 1., end, bottom - edge],
+            [start, bottom - edge - stroke, end, bottom - edge],
             0.,
             &highlight,
         );
@@ -5333,504 +5442,8 @@ fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y
     );
 }
 
-fn expand_symmetric(bands: [f32; BANDS]) -> [f32; 32] {
-    // Arrange bands symmetrically from center outward with a smooth sine bell
-    // envelope so both ends melt seamlessly into 0 at the Dock rim (no steep cliffs).
-    let mut out = [0.0f32; 32];
-    for i in 0..32 {
-        let t = (i as f32 + 0.5) / 32.0; // 0..1 left to right
-        let dist = (t - 0.5).abs() * 2.0; // 0 at center, 1 at edges
-        let band_pos = (dist * (BANDS - 1) as f32).clamp(0., (BANDS - 1) as f32);
-        let lo = band_pos.floor() as usize;
-        let hi = (lo + 1).min(BANDS - 1);
-        let frac = band_pos - lo as f32;
-        let value = bands[lo] * (1. - frac) + bands[hi] * frac;
-        let s = (std::f32::consts::PI * t).sin();
-        let envelope = s * s; // Hann window: zero slope at both ends for seamless tangential fusion.
-        out[i] = (value * envelope).clamp(0., 1.);
-    }
-    out
-}
-
-fn wave_palette(light: bool, accent: Option<[u8; 3]>) -> [u8; 3] {
-    // The visualizer floats over the desktop wallpaper (outside the Dock), so it
-    // should always read as luminous frosted light rather than dark ink—even in Light Mode.
-    let Some([r, g, b]) = accent else {
-        return if light { [248, 251, 255] } else { [255, 255, 255] };
-    };
-    let (rf, gf, bf) = (r as f32, g as f32, b as f32);
-    let max = rf.max(gf).max(bf).max(1.);
-    let boost = (232. / max).max(1.);
-    let white_mix = if light { 0.25 } else { 0.35 };
-    let mix = |c: f32| {
-        ((c * boost).min(255.) * (1. - white_mix) + 255. * white_mix).clamp(0., 255.) as u8
-    };
-    [mix(rf), mix(gf), mix(bf)]
-}
-
-fn draw_wave(
-    canvas: &Drawing,
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-    levels: [f32; BANDS],
-    peaks: [f32; BANDS],
-    phase: f32,
-    style: u8,
-    light: bool,
-    accent: Option<[u8; 3]>,
-) -> Result<()> {
-    let active = levels.iter().any(|&v| v > 0.) || peaks.iter().any(|&v| v > 0.);
-    if !active {
-        return Ok(());
-    }
-    let scale = (height / MUSIC_WAVE_HEIGHT as f32).max(0.5);
-    let bars = expand_symmetric(levels);
-    let peak_bars = expand_symmetric(peaks);
-    let bottom = y + height;
-    let rgb = wave_palette(light, accent);
-    let tint = |alpha: u8| [rgb[0], rgb[1], rgb[2], alpha];
-    match style {
-        // Style 0: 频谱柱 — 32 slender frosted-glass bars rising cleanly above the Dock rim
-        0 => {
-            let pad = 6. * scale;
-            let inner_w = (width - 2. * pad).max(32.);
-            let count = bars.len() as f32;
-            let slot = inner_w / count;
-            let gap = (slot * 0.44).max(2. * scale);
-            let bar_w = (slot - gap).clamp(2.2 * scale, 5.2 * scale);
-            let radius = bar_w * 0.5;
-            let stops = if light {
-                [
-                    (0., tint(168)),
-                    (0.55, tint(96)),
-                    (0.88, tint(22)),
-                    (1., tint(0)),
-                ]
-            } else {
-                [
-                    (0., tint(205)),
-                    (0.55, tint(118)),
-                    (0.88, tint(26)),
-                    (1., tint(0)),
-                ]
-            };
-            let brush = canvas.gradient(y, bottom, &stops)?;
-            let max_h = (height - 2. * scale).max(2.);
-            canvas.clip([x, y, x + width, bottom]);
-            for (i, &level) in bars.iter().enumerate() {
-                if level <= 0.01 {
-                    continue;
-                }
-                let bar_h = (level * max_h).max(2. * scale);
-                let left = x + pad + i as f32 * slot + (slot - bar_w) * 0.5;
-                let top = bottom - bar_h;
-                canvas.fill_gradient([left, top, left + bar_w, bottom + radius], radius, &brush);
-            }
-            canvas.unclip();
-        }
-        // Style 1: 双层波浪 — Live frosted wave + lagging echo mist wave
-        1 => {
-            let max_h = (bottom - y - 2.5 * scale).max(2.);
-            let smooth = |src: &[f32; 32]| -> [f32; 32] {
-                let mut dst = [0.0f32; 32];
-                for i in 0..32usize {
-                    let prev = src[i.saturating_sub(1)];
-                    let curr = src[i];
-                    let next = src[(i + 1).min(31)];
-                    dst[i] = (prev * 0.25 + curr * 0.5 + next * 0.25).clamp(0., 1.);
-                }
-                dst
-            };
-            let build_wave = |samples: &[f32; 32]| -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
-                let mut pts = Vec::with_capacity(samples.len() + 2);
-                pts.push(Vector2 { X: x, Y: bottom });
-                for (i, &level) in samples.iter().enumerate() {
-                    let t = (i as f32 + 0.5) / samples.len() as f32;
-                    pts.push(Vector2 {
-                        X: x + t * width,
-                        Y: bottom - level * max_h,
-                    });
-                }
-                pts.push(Vector2 {
-                    X: x + width,
-                    Y: bottom,
-                });
-                let fill_shape = canvas.geometry()?;
-                let stroke_shape = canvas.geometry()?;
-                unsafe {
-                    let fill_sink = fill_shape.Open()?;
-                    let stroke_sink = stroke_shape.Open()?;
-                    fill_sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_FILLED);
-                    stroke_sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                    for pair in pts.windows(2) {
-                        let [from, to] = [pair[0], pair[1]];
-                        let tangent = (to.X - from.X) * 0.48;
-                        let seg = D2D1_BEZIER_SEGMENT {
-                            point1: Vector2 {
-                                X: from.X + tangent,
-                                Y: from.Y,
-                            },
-                            point2: Vector2 {
-                                X: to.X - tangent,
-                                Y: to.Y,
-                            },
-                            point3: to,
-                        };
-                        fill_sink.AddBezier(&seg);
-                        stroke_sink.AddBezier(&seg);
-                    }
-                    fill_sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                    stroke_sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    fill_sink.Close()?;
-                    stroke_sink.Close()?;
-                }
-                Ok((fill_shape, stroke_shape))
-            };
-            canvas.clip([x, y, x + width, bottom]);
-            let live = smooth(&bars);
-            let echo = smooth(&smooth(&peak_bars));
-            let (back_fill, back_stroke) = build_wave(&echo)?;
-            let back_stops = [
-                (0., tint(84)),
-                (0.55, tint(36)),
-                (0.85, tint(10)),
-                (1., tint(0)),
-            ];
-            let back_brush = canvas.gradient(y, bottom, &back_stops)?;
-            canvas.fill_geometry(&back_fill, &back_brush);
-            let back_stroke_brush = canvas.gradient_between(
-                [x, 0.],
-                [x + width, 0.],
-                &[
-                    (0., tint(0)),
-                    (0.24, tint(42)),
-                    (0.76, tint(42)),
-                    (1., tint(0)),
-                ],
-            )?;
-            canvas.stroke_geometry(&back_stroke, &back_stroke_brush, 1.0);
-            let (fill_shape, stroke_shape) = build_wave(&live)?;
-            let stops = [
-                (0., tint(152)),
-                (0.5, tint(72)),
-                (0.84, tint(18)),
-                (1., tint(0)),
-            ];
-            let brush = canvas.gradient(y, bottom, &stops)?;
-            canvas.fill_geometry(&fill_shape, &brush);
-            let stroke_brush = canvas.gradient_between(
-                [x, 0.],
-                [x + width, 0.],
-                &[
-                    (0., tint(0)),
-                    (0.24, tint(76)),
-                    (0.76, tint(76)),
-                    (1., tint(0)),
-                ],
-            )?;
-            canvas.stroke_geometry(&stroke_shape, &stroke_brush, 1.0);
-            canvas.unclip();
-        }
-        // Style 2: 极光光晕 — 5 soft breathing radial ambient glows clipped strictly above the Dock rim
-        2 => {
-            canvas.clip([x, y, x + width, bottom]);
-            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
-            let bass = avg(&levels[0..4]);
-            let mid_lo = avg(&levels[4..8]);
-            let mid_hi = avg(&levels[8..12]);
-            let treble = avg(&levels[12..BANDS]);
-            let orbs = [
-                (0.18 + 0.03 * (phase * 0.7).sin(), treble * 0.85 + mid_hi * 0.35, 0.20),
-                (0.35 + 0.035 * (phase * 0.9 + 1.2).cos(), mid_lo * 0.8 + bass * 0.3, 0.24),
-                (0.50 + 0.025 * (phase * 0.6 + 2.4).sin(), bass * 0.95 + mid_lo * 0.2, 0.28),
-                (0.66 + 0.035 * (phase * 0.85 + 3.6).cos(), mid_hi * 0.8 + bass * 0.3, 0.24),
-                (0.82 + 0.03 * (phase * 0.75 + 4.8).sin(), treble * 0.85 + mid_hi * 0.35, 0.20),
-            ];
-            let max_alpha = 152.0f32;
-            for (pos, energy, rx_ratio) in orbs {
-                let e = energy.clamp(0., 1.);
-                if e <= 0.015 {
-                    continue;
-                }
-                let cx = x + pos * width;
-                let rx = width * rx_ratio * (0.78 + 0.38 * e);
-                let ry = height * (0.42 + 0.68 * e);
-                let a0 = (max_alpha * e).round().clamp(0., 255.) as u8;
-                let a1 = (a0 as f32 * 0.42).round() as u8;
-                canvas.radial_glow(
-                    [cx, bottom],
-                    rx,
-                    ry,
-                    &[(0., tint(a0)), (0.52, tint(a1)), (1., tint(0))],
-                )?;
-            }
-            canvas.unclip();
-        }
-        // Style 3: 点阵星光 — 32-column Hi-Fi dot matrix with gentle peak dot
-        3 => {
-            canvas.clip([x, y, x + width, bottom]);
-            let pad = 6. * scale;
-            let inner_w = (width - 2. * pad).max(32.);
-            let count = bars.len() as f32;
-            let slot = inner_w / count;
-            let rows = 5usize;
-            let row_step = (height - 3. * scale) / rows as f32;
-            let dot_r = (slot * 0.24).clamp(1.2 * scale, 2.0 * scale);
-            let max_alpha = 215.0f32;
-            for (i, (&level, &peak)) in bars.iter().zip(peak_bars.iter()).enumerate() {
-                let cx = x + pad + (i as f32 + 0.5) * slot;
-                let lit = level * rows as f32;
-                for row in 0..rows {
-                    let frac = (lit - row as f32).clamp(0., 1.);
-                    if frac <= 0.04 {
-                        continue;
-                    }
-                    let cy = bottom - (row as f32 + 0.55) * row_step;
-                    let height_fade = 0.45 + 0.55 * ((row + 1) as f32 / rows as f32);
-                    let alpha = (max_alpha * frac * height_fade).round().clamp(0., 255.) as u8;
-                    canvas.tile(
-                        [cx - dot_r, cy - dot_r, cx + dot_r, cy + dot_r],
-                        dot_r,
-                        rgba_color(tint(alpha)),
-                    );
-                }
-                let peak_row = ((peak * rows as f32).floor() as usize).min(rows - 1);
-                if peak > 0.08 && (peak_row as f32) >= lit {
-                    let cy = bottom - (peak_row as f32 + 0.55) * row_step;
-                    let r = dot_r * 0.82;
-                    canvas.tile(
-                        [cx - r, cy - r, cx + r, cy + r],
-                        r,
-                        rgba_color(tint(155)),
-                    );
-                }
-            }
-            canvas.unclip();
-        }
-        // Style 4: 声波光丝 — 3 interlaced silk harmonic threads
-        4 => {
-            canvas.clip([x, y, x + width, bottom]);
-            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
-            let bass = avg(&levels[0..4]);
-            let mid = avg(&levels[4..10]);
-            let treble = avg(&levels[10..BANDS]);
-            let threads = [
-                (bass, 2.2f32, 0.0f32, 205u8, 1.45 * scale),
-                (mid, 3.6f32, 1.9f32, 158u8, 1.15 * scale),
-                (treble, 5.2f32, 3.8f32, 120u8, 0.95 * scale),
-            ];
-            let max_h = (height - 3. * scale).max(2.);
-            let steps = 40usize;
-            for (energy, freq, offset, alpha, stroke_w) in threads {
-                if energy <= 0.01 {
-                    continue;
-                }
-                let shape = canvas.geometry()?;
-                unsafe {
-                    let sink = shape.Open()?;
-                    let mut pts = Vec::with_capacity(steps + 1);
-                    for s in 0..=steps {
-                        let t = s as f32 / steps as f32;
-                        let env = (std::f32::consts::PI * t).sin();
-                        let env = env * env;
-                        let carrier = (t * freq * std::f32::consts::TAU + phase * 1.4 + offset)
-                            .sin()
-                            * 0.5
-                            + 0.5;
-                        let h = env * energy * (0.35 + 0.65 * carrier) * max_h;
-                        pts.push(Vector2 {
-                            X: x + t * width,
-                            Y: bottom - h - 0.5,
-                        });
-                    }
-                    sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
-                    for pair in pts.windows(2) {
-                        let [from, to] = [pair[0], pair[1]];
-                        let tangent = (to.X - from.X) * 0.45;
-                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                            point1: Vector2 {
-                                X: from.X + tangent,
-                                Y: from.Y,
-                            },
-                            point2: Vector2 {
-                                X: to.X - tangent,
-                                Y: to.Y,
-                            },
-                            point3: to,
-                        });
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                }
-                let brush = canvas.gradient_between(
-                    [x, 0.],
-                    [x + width, 0.],
-                    &[
-                        (0., tint(0)),
-                        (0.18, tint(alpha)),
-                        (0.82, tint(alpha)),
-                        (1., tint(0)),
-                    ],
-                )?;
-                canvas.stroke_geometry(&shape, &brush, stroke_w);
-            }
-            canvas.unclip();
-        }
-        // Style 5: 悬浮音符 — 32 slender floating capsules levitating above the Dock rim
-        5 => {
-            canvas.clip([x, y, x + width, bottom]);
-            let pad = 6. * scale;
-            let inner_w = (width - 2. * pad).max(32.);
-            let count = bars.len() as f32;
-            let slot = inner_w / count;
-            let gap = (slot * 0.46).max(2. * scale);
-            let bar_w = (slot - gap).clamp(2.0 * scale, 4.6 * scale);
-            let radius = bar_w * 0.5;
-            let lift_base = 2.5 * scale;
-            let travel = (height - lift_base - bar_w - 2. * scale).max(2.);
-            for (i, &level) in bars.iter().enumerate() {
-                if level <= 0.015 {
-                    continue;
-                }
-                let cap_h = (bar_w + level * 6.5 * scale).min(height - lift_base - 1. * scale);
-                let cy = bottom - lift_base - cap_h * 0.5 - level * travel * 0.62;
-                let left = x + pad + i as f32 * slot + (slot - bar_w) * 0.5;
-                let top = (cy - cap_h * 0.5).max(y + 1. * scale);
-                let bot = (top + cap_h).min(bottom - 1.5 * scale);
-                if bot <= top {
-                    continue;
-                }
-                let alpha = (210. * (0.35 + 0.65 * level)).round().clamp(0., 255.) as u8;
-                canvas.tile([left, top, left + bar_w, bot], radius, rgba_color(tint(alpha)));
-            }
-            canvas.unclip();
-        }
-        // Style 6: 光轨流萤 — 14 luminous drifting firefly particles dancing with music energy
-        6 => {
-            canvas.clip([x, y, x + width, bottom]);
-            let count = 14usize;
-            for i in 0..count {
-                let seed = i as f32;
-                // Smooth continuous horizontal drift with edge fade-in/out.
-                let speed = 0.08 + (i % 4) as f32 * 0.025;
-                let dir = if i % 2 == 0 { 1. } else { -1. };
-                let u = ((seed / count as f32) + dir * phase * speed / std::f32::consts::TAU)
-                    .rem_euclid(1.);
-                let edge = (std::f32::consts::PI * u).sin();
-                let band = levels[(i * 3) % BANDS];
-                let peak = peaks[(i * 3) % BANDS];
-                let energy = (band * 0.7 + peak * 0.3).clamp(0., 1.);
-                if energy <= 0.02 || edge <= 0.05 {
-                    continue;
-                }
-                let halo_r = (3.4 + 4.4 * energy) * scale;
-                let core_r = (1.1 + 1.1 * energy) * scale;
-                let bob = ((phase * (1.2 + (i % 3) as f32 * 0.35) + seed * 1.7).sin() * 0.5 + 0.5)
-                    * 0.35;
-                let lift = (0.15 + energy * 0.65 + bob * energy).min(0.95);
-                let cx = x + u * width;
-                let min_cy = y + halo_r + 1. * scale;
-                let max_cy = (bottom - core_r - 1.5 * scale).max(min_cy);
-                let cy = (max_cy - lift * (max_cy - min_cy)).clamp(min_cy, max_cy);
-                let halo_a = (125. * energy * edge).round().clamp(0., 255.) as u8;
-                let core_a = (235. * (0.35 + 0.65 * energy) * edge)
-                    .round()
-                    .clamp(0., 255.) as u8;
-                canvas.radial_glow(
-                    [cx, cy],
-                    halo_r * 1.35,
-                    halo_r,
-                    &[(0., tint(halo_a)), (0.5, tint(halo_a / 3)), (1., tint(0))],
-                )?;
-                canvas.tile(
-                    [cx - core_r, cy - core_r, cx + core_r, cy + core_r],
-                    core_r,
-                    rgba_color(tint(core_a)),
-                );
-            }
-            canvas.unclip();
-        }
-        // Style 7: 星环脉冲 — Concentric luminous ripple arcs radiating from center on the beat
-        _ => {
-            canvas.clip([x, y, x + width, bottom]);
-            let avg = |slice: &[f32]| slice.iter().sum::<f32>() / slice.len() as f32;
-            let bass = avg(&levels[0..4]);
-            let mid = avg(&levels[4..10]);
-            let treble = avg(&levels[10..BANDS]);
-            let total = (bass * 0.5 + mid * 0.35 + treble * 0.15).clamp(0., 1.);
-            let cx = x + width * 0.5;
-            if total > 0.02 {
-                // Soft core glow at the center of the ripple.
-                let core_a = (135. * total).round().clamp(0., 255.) as u8;
-                canvas.radial_glow(
-                    [cx, bottom],
-                    width * (0.12 + 0.14 * bass),
-                    (height * (0.42 + 0.48 * total)).min(height - 2. * scale),
-                    &[(0., tint(core_a)), (0.55, tint(core_a / 3)), (1., tint(0))],
-                )?;
-            }
-            let rings = 4usize;
-            let segments = 32usize;
-            for r in 0..rings {
-                let progress = ((phase / std::f32::consts::TAU) * 1.15 + r as f32 / rings as f32)
-                    .rem_euclid(1.);
-                let band_e = match r {
-                    0 => bass,
-                    1 => mid,
-                    2 => treble,
-                    _ => total,
-                };
-                let energy = (band_e * 0.65 + total * 0.35).clamp(0., 1.);
-                if energy <= 0.02 {
-                    continue;
-                }
-                let rx = width * (0.08 + 0.42 * progress);
-                let ry = (height * (0.28 + 0.72 * progress) * (0.55 + 0.55 * energy))
-                    .min(height - 2. * scale);
-                let fade = (1. - progress).powf(0.85) * (progress * 5.).min(1.);
-                let alpha = (210. * fade * (0.35 + 0.65 * energy))
-                    .round()
-                    .clamp(0., 255.) as u8;
-                if alpha < 4 {
-                    continue;
-                }
-                let shape = canvas.geometry()?;
-                unsafe {
-                    let sink = shape.Open()?;
-                    for s in 0..=segments {
-                        let angle = std::f32::consts::PI * (s as f32 / segments as f32);
-                        let px = cx - rx * angle.cos();
-                        let py = bottom - ry * angle.sin();
-                        let pt = Vector2 { X: px, Y: py };
-                        if s == 0 {
-                            sink.BeginFigure(pt, D2D1_FIGURE_BEGIN_HOLLOW);
-                        } else {
-                            sink.AddLine(pt);
-                        }
-                    }
-                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                    sink.Close()?;
-                }
-                let brush = canvas.gradient_between(
-                    [cx - rx, 0.],
-                    [cx + rx, 0.],
-                    &[
-                        (0., tint(0)),
-                        (0.2, tint(alpha)),
-                        (0.8, tint(alpha)),
-                        (1., tint(0)),
-                    ],
-                )?;
-                let stroke_w = (1.6 - 0.7 * progress).max(0.8) * scale;
-                canvas.stroke_geometry(&shape, &brush, stroke_w);
-            }
-            canvas.unclip();
-        }
-    }
-    Ok(())
-}
+mod wave;
+use wave::draw_wave;
 
 fn mouse_point(message: &MSG) -> POINT {
     let mut point = POINT {
@@ -5880,11 +5493,14 @@ pub fn run(options: &Options) -> Result<String> {
     };
     if options.initial_feature.is_some() {
         dock.open_main(feature)?;
+        if let (Some(section),Some(w))=(options.initial_section,dock.main_window.as_mut()){w.section_open(section);}
+    } else if options.native_app && !options.background {
+        dock.open_main(if dock.settings.welcome {Feature::Dock} else {feature})?;
     }
     dock.paint(&media)?;
     if let Some(target) = options.popup.as_deref() {
         let anchor = dock.dock_anchor();
-        let left = dock.position.origin.x + (dock.position.left * dock.scale).round() as i32;
+        let left = dock.position.origin.x;
         let point = POINT {
             x: left + 20,
             y: anchor.y,
@@ -5892,12 +5508,15 @@ pub fn run(options: &Options) -> Result<String> {
         match target {
             "dock" => dock.open_context(None, point, false)?,
             "start" => dock.open_context(Some(0), point, false)?,
+            "launcher" => dock.toggle_start()?,
+            "search" => dock.toggle_launcher(true)?,
             "quick" => dock.open_quick(QuickPage::Overview)?,
             "wifi" => dock.open_quick(QuickPage::Wifi)?,
             "bluetooth" => dock.open_quick(QuickPage::Bluetooth)?,
             "lighting" => dock.open_quick(QuickPage::Lighting)?,
             "audio" => dock.open_quick(QuickPage::Audio)?,
             "appearance" => dock.open_quick(QuickPage::Dock)?,
+            "tools" => dock.open_status(StatusKind::Tools)?,
             "calendar" => dock.open_status(StatusKind::Calendar)?,
             "notifications" => dock.open_status(StatusKind::Notices)?,
             other if other.starts_with("app:") => {
@@ -5932,6 +5551,8 @@ pub fn run(options: &Options) -> Result<String> {
     let mut paints = 1u64;
     let mut wave_paints = 0u64;
     let mut next_main = start;
+    let mut mirrors=screens::Mirrors::default();
+    let mut board=crate::desktop_clock::board::Board::default();
     let mut desktop_clock = crate::desktop_clock::DesktopClock::default();
     loop {
         let status = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
@@ -5994,6 +5615,9 @@ pub fn run(options: &Options) -> Result<String> {
             }
             continue;
         }
+        if message.hwnd==dock.surface.0 && message.message==WM_HOTKEY && dock.enabled {
+            dock.toggle_launcher(true)?;dock.paint(&media)?;continue;
+        }
         if message.hwnd == dock.surface.0 && message.message == WM_TIMER {
             if _instance
                 .as_ref()
@@ -6013,17 +5637,66 @@ pub fn run(options: &Options) -> Result<String> {
                 .as_secs_f64()
                 .clamp(0.001, 0.05);
             last_frame = now;
+            let mut dirty = false;
             if now >= next_main {
+                if let Some(mirror)=&options.mirror {
+                    if !mirror.alive(){break;}
+                    if dock.scene.active!=mirror.scene(){dock.scene.active=mirror.scene();dock.reflow()?;dirty=true;}
+                } else if options.native_app {
+                    dirty |= mirrors.dispatch(&mut dock)?;
+                }
+                let config=dock.settings.preferences.workspace;
+                if dock.scene.ready(){
+                    dock.settings_message=Some(if dock.scene.partial {("部分灯具未响应，请检查连接。",true)}else{("灯光场景已同步。",false)});
+                    dock.sync_main();
+                }
+                if options.native_app && options.data_dir.is_none(){
+                    mirrors.poll(dock.enabled && config.mirrors && !dock.settings.preferences.follow_cursor_monitor,now);
+                    if !dock.hotkey.sync(dock.surface.0,if dock.enabled {config.hotkey}else{0}) {
+                        dock.settings_message=Some(("快捷键已被占用，请选择其他组合。",true));dock.sync_main();
+                    }
+                }
+                let tools_visible=dock.status_popup.as_ref().is_some_and(|p|p.kind()==StatusKind::Tools);
+                let mut visible=config;
+                if dock.mirror.is_some(){visible.weather=false;visible.task=false;}
+                if !tools_visible {for slot in &mut visible.slots {slot.enabled=false;}}
+                dock.info.tick(&dock.settings.root,visible,dock.music_track.as_ref(),now);
+                if tools_visible && let Some(p)=dock.status_popup.as_mut(){p.update_tools(status_panels::tools::Content::read(config,&dock.info,dock.scene.active))?;}
                 next_main = now + Duration::from_millis(120);
                 if options.native_app || options.data_dir.is_some() {
-                    desktop_clock.poll(dock.instance, dock.settings.preferences.desktop_clock, now);
+                    let mut config = dock.settings.preferences.desktop_clock;
+                    if let Some(position) = dock.main_window.as_ref().and_then(AppWindow::dragged_clock_position) {
+                        (config.x, config.y) = position;
+                    }
+                    desktop_clock.poll(dock.instance, config, now);
+                    board.poll(dock.instance,dock.settings.preferences.workspace,&dock.info,now);
                 }
+                let was_selected = dock.start_selected;
                 dock.poll_native_popup(now);
+                dirty |= was_selected != dock.start_selected;
                 if let Some(tray) = &mut tray {
                     tray.poll(now);
+                    dock.updater.check_if_due(now);
+                }
+                if dock.updater.poll(now) && let Some(window) = dock.main_window.as_mut() {
+                    window.invalidate();
+                }
+                if let Some(tray) = &tray
+                    && !(dock.scene.active!=0 && config.scene_quiet)
+                    && let Some(version) = dock.updater.notify_if_available(now, |version| {
+                        let reading_updates = dock.main_window.as_ref().is_some_and(|window| {
+                            window.feature() == Feature::Updates
+                                && window.hwnd() == unsafe { GetForegroundWindow() }
+                        });
+                        reading_updates || tray.notify_update(version)
+                    })
+                {
+                    let _ = dock.settings.save_json(crate::updates::NOTIFIED_FILE, &version);
                 }
                 if let Some(window) = &mut dock.main_window {
                     let model = app_window::Model {
+                        scene:dock.scene.active,
+                        update: &dock.updater,
                         settings: &dock.settings,
                         enabled: dock.enabled,
                         taskbar: dock.taskbar_guard.is_some(),
@@ -6042,6 +5715,7 @@ pub fn run(options: &Options) -> Result<String> {
                     dock.reservation_controls.get_or_insert(dock.settings.appearance.controls);
                 } else if dock.reservation_controls.take().is_some() {
                     dock.reflow()?;
+                    dirty = true;
                 }
                 if !quick_drag && !dock.main_window.as_ref().is_some_and(AppWindow::adjusting_appearance) {
                     dock.save_appearance()?;
@@ -6060,7 +5734,7 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.context_press = None;
             }
             let dragging = dock.drag.as_ref().is_some_and(|drag| drag.active);
-            let mut dirty = dock.animate_entrance(now)?;
+            dirty |= dock.animate_entrance(now)?;
             dirty |= dock.update_auto_hide(now, elapsed)?;
             if dock.enabled && now.duration_since(start).as_millis() % 500 < 20 {
                 dirty |= dock.sync_display()?;
@@ -6082,6 +5756,7 @@ pub fn run(options: &Options) -> Result<String> {
                     && dock.auto_hide_offset < 2. * dock.scale
                     && dock.menu.is_none()
                     && dock.quick.is_none()
+                    && dock.start.is_none()
                     && dock.status_popup.is_none()
                     && dock.tray_popup.is_none()
                     && dock.native_popup_pending.is_none()
@@ -6090,9 +5765,11 @@ pub fn run(options: &Options) -> Result<String> {
                     dirty |= dock.hover(now, elapsed, &media);
                 } else if dock.menu.is_some()
                     || dock.tray_menu.is_some()
+                    || dock.start.is_some()
                     || dock.quick.is_some()
                     || dock.status_popup.is_some()
                     || dock.tray_popup.is_some()
+                    || dock.native_popup_pending.is_some()
                     || dock.native_popup_visible
                 {
                     dirty |= dock.settle_popup_hover(elapsed);
@@ -6217,7 +5894,8 @@ pub fn run(options: &Options) -> Result<String> {
             } else if message.message == app_runtime::TRAY {
                 let action = match message.lParam.0 as u16 as u32 {
                     WM_LBUTTONUP => 1,
-                    WM_RBUTTONUP => tray.context(dock.enabled),
+                    WM_RBUTTONUP => tray.context(dock.enabled, message.pt),
+                    windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK => 3,
                     _ => 0,
                 };
                 match action {
@@ -6226,6 +5904,7 @@ pub fn run(options: &Options) -> Result<String> {
                         dock.set_enabled(!dock.enabled)?;
                         dock.paint(&media)?;
                     }
+                    3 => dock.open_main(Feature::Updates)?,
                     4 => break,
                     _ => (),
                 }
@@ -6236,6 +5915,8 @@ pub fn run(options: &Options) -> Result<String> {
             .is_some_and(|app| message.hwnd == app.hwnd())
         {
             let model = app_window::Model {
+                scene:dock.scene.active,
+                update: &dock.updater,
                 settings: &dock.settings,
                 enabled: dock.enabled,
                 taskbar: dock.taskbar_guard.is_some(),
@@ -6348,6 +6029,15 @@ pub fn run(options: &Options) -> Result<String> {
                     _ => {}
                 }
             }
+        } else if let Some(panel) = dock.start.as_mut().filter(|panel| panel.owns(message.hwnd)) {
+            let navigation = panel.handles_navigation(&message);
+            if (navigation || message.hwnd == panel.hwnd())
+                && let Some(action) = panel.input(&message, mouse_point(&message))?
+            {
+                dock.start_action(action);
+                dock.paint(&media)?;
+            }
+            if navigation { continue; }
         } else if let Some(panel) = dock
             .quick
             .as_mut()
@@ -6410,9 +6100,18 @@ pub fn run(options: &Options) -> Result<String> {
             } else if message.message == WM_MOUSEMOVE {
                 panel.drag(mouse_point(&message))?;
             } else if message.message == WM_LBUTTONUP {
-                if panel.click(mouse_point(&message))?.is_some() {
-                    dock.open_status(StatusKind::Notices)?;
+                use status_panels::Change;
+                match panel.click(mouse_point(&message))? {
+                    Some(Change::Notices)=>dock.open_status(StatusKind::Notices)?,
+                    Some(Change::Tools)=>dock.open_status(StatusKind::Tools)?,
+                    Some(Change::Module(m))=>{dock.dismiss_status();dock.open_module(m)?;},
+                    Some(Change::Tool(t))=>{
+                        if !matches!(t,crate::workspace::Tool::Scene(_)){dock.dismiss_status();}
+                        dock.tool(t)?;dock.sync_main();
+                        if let Some((why,true))=dock.settings_message{dock.dismiss_status();dock.tip(why);}
+                    },None=>()
                 }
+                dock.paint(&media)?;
             } else if message.message == WM_MOUSEWHEEL {
                 panel.scroll(((message.wParam.0 >> 16) as i16 / 120) as i32)?;
             } else if message.message == WM_CAPTURECHANGED {
@@ -6492,6 +6191,9 @@ pub fn run(options: &Options) -> Result<String> {
         } else if message.hwnd == dock.surface.0 && message.message == WM_LBUTTONDOWN {
             let point = mouse_point(&message);
             dock.suppress_left_click = false;
+            if dock.start.is_some() && dock.pointer(point).0 != Some(0) && dock.control_at(point) != Some(Control::Search) {
+                dock.dismiss_start();
+            }
             if dock.menu.is_some() || dock.submenu.is_some() {
                 dock.dismiss_menu();
                 dock.suppress_left_click = true;
@@ -6509,7 +6211,6 @@ pub fn run(options: &Options) -> Result<String> {
             } else {
                 let slot = dock.pointer(point).0;
                 dock.control_hover = dock.control_at(point);
-                dock.start_mouse_down = slot == Some(0) && shell::start_foreground();
                 dock.pressed = slot
                     .map(Press::Tile)
                     .or_else(|| dock.control_hover.map(Press::Control));
@@ -6572,6 +6273,13 @@ pub fn run(options: &Options) -> Result<String> {
             DispatchMessageW(&message);
         }
     }
+    if options.appearance_preview && dock.fixture && let Some(path)=&options.capture {
+        if let Some(w)=&mut dock.main_window {
+            w.capture(&app_window::Model{scene:dock.scene.active,update:&dock.updater,settings:&dock.settings,enabled:dock.enabled,taskbar:dock.taskbar_guard.is_some(),startup:dock.settings_startup, light:dock.light,saved:dock.settings_message},path)?;
+        }else if let Some(panel)=&dock.status_popup {panel.capture(path).map_err(Error::from)?;}
+        else if let Some(panel)=&dock.start {panel.capture(path).map_err(Error::from)?;}
+        else{dock.visuals.drawing.preview_bmp(path).map_err(Error::from)?;}
+    }
     dock.save_appearance()?;
     let (private_ws, private_commit, _) = crate::counters();
     let (audio_packets, voiced_frames, audio_error) = media
@@ -6583,11 +6291,19 @@ pub fn run(options: &Options) -> Result<String> {
         "duration_ms": start.elapsed().as_millis(),
         "glass": dock.glass.is_some(),
         "configured_pins": dock.settings.pins.len(),
+        "modules":dock.settings.preferences.workspace.popup_slots().filter(|(_,s)|s.enabled).map(|(_,s)|s.kind.name()).collect::<Vec<_>>(),
+        "search_button_width":dock.settings.preferences.workspace.search_width(),
+        "search_button_hit":dock.search_button_hit(),
+        "tools_button_width":dock.settings.preferences.workspace.button_width(),
+        "tools_button_hit":dock.tools_button_hit(),
+        "calendar_tools_hit":dock.status_popup.as_ref().is_some_and(|p|p.calendar_tools_hit()),
+        "tools_open":dock.status_popup.as_ref().is_some_and(|p|p.kind()==StatusKind::Tools),
         "tiles": dock.tiles.iter().map(|tile| &tile.app.name).collect::<Vec<_>>(),
-        "dpi_scale": dock.scale,
-        "appearance": { "width": dock.layout.width, "height": dock.layout.height,
-            "icon_size": dock.settings.appearance.controls.icon_size, "bottom_gap": dock.settings.appearance.controls.bottom_gap,
-            "hover_scale": dock.settings.appearance.controls.hover_scale, "corner_radius": dock.settings.appearance.corner_radius },
+        "dpi_scale": dock.monitor_scale,
+        "appearance": { "width": dock.layout.width * dock.scale / dock.monitor_scale, "height": dock.layout.height * dock.scale / dock.monitor_scale,
+            "dock_scale": dock.settings.appearance.controls.dock_scale,
+            "icon_size": crate::appearance::BASE_ICON_SIZE * dock.scale / dock.monitor_scale, "bottom_gap": dock.settings.appearance.controls.bottom_gap,
+            "hover_scale": dock.settings.appearance.controls.hover_scale, "corner_radius": dock.settings.appearance.corner_radius * dock.scale / dock.monitor_scale },
         "full_paints": paints,
         "wave_paints": wave_paints,
         "track_changes": media.changes,
@@ -6602,6 +6318,7 @@ pub fn run(options: &Options) -> Result<String> {
         "menu": dock.menu.as_ref().map(Menu::labels),
         "quick": dock.quick.as_ref().map(|panel| (format!("{:?}", panel.page()), panel.status())),
         "quick_state": dock.quick.as_ref().map(|panel| panel.verification()),
+        "start_panel": if options.data_dir.is_some() { dock.start.as_ref().map(|panel| panel.verification()) } else { None },
         "window": dock.main_window.as_ref().map(|window|serde_json::json!({
             "feature":format!("{:?}",window.feature()),"section":format!("{:?}",window.section()),
             "catalog_count":window.catalog_count(),"dock_enabled":dock.enabled

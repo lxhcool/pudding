@@ -1,7 +1,7 @@
 {
-  "height": 54,
-  "cornerRadius": 17,
-  "horizontalPadding": 12,
+  "height": 58,
+  "cornerRadius": 16,
+  "horizontalPadding": 18,
   "background": "#C41A1C20",
   "iconSize": 32,
   "hoverScale": 1.10,

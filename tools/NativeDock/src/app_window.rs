@@ -1,4 +1,5 @@
 mod view;
+pub(crate) use view::lighting_surfaces;
 
 use crate::{
     app_runtime::Feature,
@@ -43,6 +44,8 @@ const MIN_HEIGHT: f32 = 640.;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     General,
+    Modules,
+    Tools,
     Appearance,
     Pins,
 }
@@ -62,13 +65,17 @@ impl AppGroup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
+    Tool(crate::workspace::Tool),
+    Reorder(usize),
+    CheckUpdates,
+    InstallUpdate,
     Navigate(Feature),
     Section(Section),
     Dock,
     LightingEnabled,
     ClockEnabled,
-    ClockStyle(u8),
     ClockSize(u8),
+    ClockPreset(u16, u16),
     ClockPosition,
     Taskbar,
     Bell,
@@ -102,6 +109,9 @@ struct Area {
 }
 
 pub enum Action {
+    Tool(crate::workspace::Tool),
+    CheckUpdates,
+    InstallUpdate,
     DesktopClock(crate::desktop_clock::ClockConfig),
     Exit,
     Close,
@@ -119,6 +129,8 @@ pub enum Action {
 }
 
 pub struct Model<'a> {
+    pub scene:u8,
+    pub update: &'a crate::updates::Updater,
     pub settings: &'a Settings,
     pub enabled: bool,
     pub taskbar: bool,
@@ -127,14 +139,21 @@ pub struct Model<'a> {
     pub saved: Option<(&'static str, bool)>,
 }
 
+#[derive(Clone, Copy)]
+struct ClockDrag {
+    position: (u16, u16),
+    grab: [f32; 2],
+}
+
 struct State {
+    recording:bool,
     feature: Feature,
     section: Section,
     hover: Option<Hit>,
     focus: Option<Hit>,
     pressed: Option<Hit>,
     slide: Option<(usize, Controls)>,
-    clock_position: Option<(u16, u16)>,
+    clock_drag: Option<ClockDrag>,
     clock_minute: Option<u16>,
     preview_x: f32,
     pinned: Option<String>,
@@ -284,13 +303,14 @@ impl AppWindow {
             frame: None,
             areas: Vec::new(),
             state: State {
+                recording:false,
                 feature,
                 section: Section::General,
                 hover: None,
                 focus: None,
                 pressed: None,
                 slide: None,
-                clock_position: None,
+                clock_drag: None,
                 clock_minute: None,
                 preview_x: f32::INFINITY,
                 pinned: None,
@@ -362,6 +382,12 @@ impl AppWindow {
         self.invalidate();
     }
 
+    pub fn capture(&mut self,model:&Model<'_>,path:&std::path::Path)->Result<()> {
+        self.repaint(model)?;
+        if let Some(frame)=&self.frame {frame.canvas.preview_bmp(path).map_err(Error::from)?;}
+        Ok(())
+    }
+    pub fn section_open(&mut self,section:Section){self.navigate(Feature::Dock);self.state.section=section;self.reset_page();}
     pub fn navigate(&mut self, feature: Feature) {
         if self.state.feature == feature {
             return;
@@ -372,7 +398,8 @@ impl AppWindow {
     }
 
     fn reset_page(&mut self) {
-        self.state.clock_position = None;
+        self.state.recording=false;
+        self.state.clock_drag = None;
         self.state.hover = None;
         self.state.pressed = None;
         self.state.focus = None;
@@ -387,6 +414,10 @@ impl AppWindow {
 
     pub fn lighting_hwnd(&self) -> Option<HWND> {
         self.lighting.as_ref().map(Panel::hwnd)
+    }
+
+    pub fn dragged_clock_position(&self) -> Option<(u16, u16)> {
+        self.state.clock_drag.map(|drag| drag.position)
     }
 
     pub fn invalidate(&mut self) {
@@ -425,8 +456,8 @@ impl AppWindow {
                 self.invalidate();
             }
         }
-        if self.state.clock_position.is_some() && unsafe { GetCapture() } != self.hwnd() {
-            self.state.clock_position = None;
+        if self.state.clock_drag.is_some() && unsafe { GetCapture() } != self.hwnd() {
+            self.state.clock_drag = None;
             self.invalidate();
         }
         if self.adjusting_appearance() && unsafe { GetCapture() } != self.hwnd() {
@@ -749,10 +780,24 @@ impl AppWindow {
                 self.invalidate();
             }
             WM_LBUTTONDOWN => {
+                self.state.recording=false;
                 self.state.pressed = self.hit(x, y).map(|area| area.hit);
-                if self.state.pressed == Some(Hit::ClockPosition) {
-                    unsafe { SetCapture(self.hwnd()) };
-                    self.preview_clock_position(x, y);
+                if matches!(self.state.pressed,Some(Hit::Reorder(_))) {
+                    unsafe {SetCapture(self.hwnd())};
+                } else if self.state.pressed == Some(Hit::ClockPosition) {
+                    if let Some(layout) = self.frame.as_ref().and_then(|f| f.clock_layout.get()) {
+                        let config = model.settings.preferences.desktop_clock;
+                        let position = (config.x, config.y);
+                        let [cx, cy] = layout.center(position);
+                        let grab = if inside(layout.bounds(position), x, y) {
+                            [x - cx, y - cy]
+                        } else {
+                            [0., 0.]
+                        };
+                        self.state.clock_drag = Some(ClockDrag { position, grab });
+                        unsafe { SetCapture(self.hwnd()) };
+                        self.preview_clock_position(x, y);
+                    }
                 } else if self.state.pressed == Some(Hit::PinScroll) {
                     if let Some((_, thumb_y, thumb_h, _, _)) =
                         self.frame.as_ref().and_then(|f| f.pin_scroll.get())
@@ -780,9 +825,14 @@ impl AppWindow {
                 }
             }
             WM_LBUTTONUP => {
-                if self.state.clock_position.is_some() {
+                if let Some(Hit::Reorder(i))=self.state.pressed {
+                    if let Some(Hit::Reorder(j))=self.hit(x,y).map(|a|a.hit) && i!=j {
+                        result=Some(Action::Tool(crate::workspace::Tool::Move(i,j)));
+                    }
+                    let _=unsafe{ReleaseCapture()};
+                } else if self.state.clock_drag.is_some() {
                     self.preview_clock_position(x, y);
-                    if let Some((x, y)) = self.state.clock_position.take() {
+                    if let Some(ClockDrag { position: (x, y), .. }) = self.state.clock_drag.take() {
                         result = Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
                             x, y, ..model.settings.preferences.desktop_clock
                         }));
@@ -806,13 +856,18 @@ impl AppWindow {
                 self.invalidate();
             }
             WM_CAPTURECHANGED => {
+                if matches!(self.state.pressed, Some(Hit::Reorder(_))) {self.state.pressed=None;self.invalidate();}
+                if self.state.clock_drag.take().is_some() {
+                    self.state.pressed = None;
+                    self.invalidate();
+                }
                 self.state.pin_scroll_drag = None;
                 if let Some((_, controls)) = self.state.slide.take() {
                     result = Some(Action::Appearance(controls, true));
                 }
             }
             WM_MOUSEMOVE => {
-                if self.state.clock_position.is_some() {
+                if self.state.clock_drag.is_some() {
                     self.preview_clock_position(x, y);
                 }
                 if self.state.pin_scroll_drag.is_some() {
@@ -859,6 +914,20 @@ impl AppWindow {
                     location.y as f32 / dpi(self.hwnd()),
                 );
             }
+            WM_SYSKEYDOWN | WM_KEYDOWN if self.state.recording=>{
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_MENU,VK_CONTROL};
+                let vk=msg.wParam.0 as u16;
+                let down=|v|unsafe{GetKeyState(v)<0};
+                let mods=u16::from(down(VK_MENU.0 as i32)) | (u16::from(down(VK_CONTROL.0 as i32))<<1) | (u16::from(down(VK_SHIFT.0 as i32))<<2);
+                let key=if vk==8||vk==46 {0}else{(mods<<8)|vk};
+                if vk==27 {self.state.recording=false;}
+                else if crate::workspace::key_label(key).is_some(){
+                    self.state.recording=false;
+                    result=Some(Action::Tool(crate::workspace::Tool::SetKey(key)));
+                }
+                self.invalidate();
+            }
+            WM_KILLFOCUS=>{self.state.recording=false;self.invalidate();}
             WM_KEYDOWN => result = self.key(msg.wParam.0 as u32, model)?,
             _ => (),
         }
@@ -931,14 +1000,8 @@ impl AppWindow {
                 self.state.available_offset = next_row * cols;
             }
         } else {
-            let limit = if self.state.feature == Feature::Home {
-                110.
-            } else if self.state.feature == Feature::Dock {
-                270.
-            } else {
-                0.
-            };
-            self.state.scroll = (self.state.scroll - lines as f32 * 36.).clamp(0., limit);
+            let limit = self.frame.as_ref().map_or(0., |frame| frame.scroll_limit.get());
+            self.state.scroll = (self.state.scroll.min(limit) - lines as f32 * 36.).clamp(0., limit);
         }
         self.invalidate();
     }
@@ -970,14 +1033,14 @@ impl AppWindow {
     }
 
     fn preview_clock_position(&mut self, x: f32, y: f32) {
-        if let Some(area) = self.areas.iter().find(|a| a.hit == Hit::ClockPosition) {
-            let [left, top, right, bottom] = area.rect;
-            let ratio = |v: f32| (v.clamp(0., 1.) * 1000.).round() as u16;
-            self.state.clock_position = Some((
-                ratio((x - left) / (right - left)),
-                ratio((y - top) / (bottom - top)),
-            ));
-            self.invalidate();
+        if let Some(drag) = &mut self.state.clock_drag
+            && let Some(layout) = self.frame.as_ref().and_then(|f| f.clock_layout.get())
+        {
+            let position = layout.drag_to(x - drag.grab[0], y - drag.grab[1], drag.position);
+            if drag.position != position {
+                drag.position = position;
+                self.invalidate();
+            }
         }
     }
 
@@ -987,7 +1050,7 @@ impl AppWindow {
         let area = self.areas.iter().find(|a| a.hit == Hit::Slider(index))?;
         let t = f64::from(((x - area.rect[0]) / (area.rect[2] - area.rect[0])).clamp(0., 1.));
         match index {
-            0 => controls.icon_size = 16. + (t * 32.).round(),
+            0 => controls.set_size_percent(50. + t * 100.),
             1 => controls.hover_scale = 1. + (t * 75.).round() / 100.,
             _ => controls.bottom_gap = (t * 48.).round(),
         }
@@ -1050,7 +1113,7 @@ impl AppWindow {
                 let direction: f64 = if key == 37 { -1. } else { 1. };
                 let mut controls = model.settings.appearance.controls;
                 match index {
-                    0 => controls.icon_size = (controls.icon_size + direction).clamp(16., 48.),
+                    0 => controls.set_size_percent(controls.dock_scale * 100. + direction),
                     1 => {
                         controls.hover_scale =
                             (controls.hover_scale + direction / 100.).clamp(1., 1.75)
@@ -1068,6 +1131,11 @@ impl AppWindow {
 
     fn action(&mut self, hit: Hit, model: &Model<'_>) -> Result<Option<Action>> {
         let result = match hit {
+            Hit::Tool(crate::workspace::Tool::Hotkey)=>{unsafe{let _=SetFocus(Some(self.hwnd()));}self.state.recording=true;None}
+            Hit::Tool(t) => Some(Action::Tool(t)),
+            Hit::Reorder(_) => None,
+            Hit::CheckUpdates => Some(Action::CheckUpdates),
+            Hit::InstallUpdate => Some(Action::InstallUpdate),
             Hit::Navigate(feature) => {
                 self.navigate(feature);
                 None
@@ -1092,11 +1160,11 @@ impl AppWindow {
                 enabled: !model.settings.preferences.desktop_clock.enabled,
                 ..model.settings.preferences.desktop_clock
             })),
-            Hit::ClockStyle(style) => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
-                style, ..model.settings.preferences.desktop_clock
-            })),
             Hit::ClockSize(size) => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
                 size, ..model.settings.preferences.desktop_clock
+            })),
+            Hit::ClockPreset(x, y) => Some(Action::DesktopClock(crate::desktop_clock::ClockConfig {
+                x, y, ..model.settings.preferences.desktop_clock
             })),
             Hit::ClockPosition => None,
             Hit::Taskbar => Some(Action::Taskbar),

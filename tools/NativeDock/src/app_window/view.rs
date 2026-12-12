@@ -1,3 +1,4 @@
+mod tools;
 use super::{AppGroup, Area, Hit, Model, Section, State};
 use crate::{
     app_runtime::Feature,
@@ -37,11 +38,13 @@ pub struct Frame {
     pub canvas: Drawing,
     pub edit_pos: Cell<Option<Rect>>,
     pub stage: Cell<Option<Rect>>,
+    pub scroll_limit: Cell<f32>,
+    pub clock_layout: Cell<Option<crate::desktop_clock::ClockLayout>>,
     pub pin_scroll: Cell<Option<(f32, f32, f32, f32, usize)>>,
     pub pin_strip: Cell<(f32, usize)>,
     brand: ID2D1Bitmap,
-    fonts: [IDWriteTextFormat; 7],
-    symbols: [Glyph; 10],
+    fonts: [IDWriteTextFormat; 6],
+    symbols: [Glyph; 14],
     seasonal_preview: RefCell<seasonal::Preview>,
 }
 
@@ -61,17 +64,12 @@ impl Frame {
         let normal = DWRITE_FONT_WEIGHT_NORMAL;
         let medium = DWRITE_FONT_WEIGHT_MEDIUM;
         let bold = DWRITE_FONT_WEIGHT_SEMI_BOLD;
-        let description = font(13., normal)?;
-        unsafe {
-            description.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        }
         let fonts = [
             font(13., normal)?,
             font(11.5, normal)?,
             font(14., medium)?,
             font(16., bold)?,
             font(24., bold)?,
-            description,
             font(20., bold)?,
         ];
         let symbols = [
@@ -97,12 +95,18 @@ impl Frame {
             Glyph::new(&canvas, "M 1,1 H 10 V 10 H 1 Z")?,
             Glyph::new(&canvas, "M 1,1 L 10,10 M 10,1 L 1,10")?,
             Glyph::new(&canvas, "M 12,3 A 9,9 0 1 0 12,21 A 9,9 0 1 0 12,3 M 12,7 V 12 L 16,14")?,
+            Glyph::new(&canvas, "M 3 6 H 8 M 14 6 H 21 M 3 18 H 12 M 18 18 H 21 M 14 6 A 3 3 0 1 1 8 6 A 3 3 0 1 1 14 6 M 18 18 A 3 3 0 1 1 12 18 A 3 3 0 1 1 18 18")?,
+            Glyph::new(&canvas,"M 7 3 H 17 L 16 10 L 20 14 V 15 H 4 V 14 L 8 10 Z M 12 15 V 22")?,
+            Glyph::new(&canvas,"M 3 3 H 21 V 9 H 3 Z M 3 13 H 10 V 21 H 3 Z M 14 13 H 21 V 21 H 14 Z")?,
+            Glyph::new(&canvas,"M 3 8 L 12 3 L 21 8 L 12 13 Z M 3 12 L 12 17 L 21 12 M 3 16 L 12 21 L 21 16")?,
         ];
         Ok(Self {
             geometry,
             canvas,
             edit_pos: Cell::new(None),
             stage: Cell::new(None),
+            scroll_limit: Cell::new(0.),
+            clock_layout: Cell::new(None),
             pin_scroll: Cell::new(None),
             pin_strip: Cell::new((0., 0)),
             brand,
@@ -135,6 +139,8 @@ impl Frame {
         }
         self.canvas.begin(None, rgba_color(palette.bg))?;
         self.stage.set(None);
+        self.scroll_limit.set(0.);
+        self.clock_layout.set(None);
         areas.clear();
         if cache.len() > 512 {
             cache.clear();
@@ -156,6 +162,10 @@ impl Frame {
             p.shell(model);
             p.clip([LEFT + 1., HEADER + 1., width - 1., height - 1.]);
             let places = match state.feature {
+                Feature::Updates => {
+                    p.updates(model.update)?;
+                    Placements::default()
+                }
                 Feature::Home => {
                     p.home(model);
                     Placements::default()
@@ -236,6 +246,11 @@ impl Palette {
     }
 }
 
+pub(crate) fn lighting_surfaces(light: bool) -> (Color, Color) {
+    let palette = Palette::new(light);
+    (palette.bg, palette.surface)
+}
+
 struct Paint<'a> {
     frame: &'a Frame,
     scale: f32,
@@ -299,6 +314,11 @@ impl Paint<'_> {
     }
     fn card(&self, bounds: Rect) {
         self.box_(bounds, 12., self.c.surface, self.c.border);
+    }
+    fn page_scroll(&self, bottom: f32) -> f32 {
+        let limit = (bottom + 24. - self.height).max(0.);
+        self.frame.scroll_limit.set(limit);
+        self.state.scroll.min(limit)
     }
     fn active(&self, hit: Hit) -> bool {
         self.state.hover == Some(hit) || self.state.pressed == Some(hit)
@@ -455,7 +475,7 @@ impl Paint<'_> {
             self.c.muted,
         );
         self.text("工作区", [24., 62., 180., 83.], 1, self.c.muted);
-        let nav_items: [(Hit, &str, usize, bool, bool); 6] = [
+        let nav_items = [
             (
                 Hit::Navigate(Feature::Home),
                 "概览",
@@ -473,17 +493,19 @@ impl Paint<'_> {
             (
                 Hit::Section(Section::Appearance),
                 "外观与动效",
-                1,
+                10,
                 self.state.feature == Feature::Dock && self.state.section == Section::Appearance,
                 false,
             ),
             (
                 Hit::Section(Section::Pins),
                 "固定应用",
-                1,
+                11,
                 self.state.feature == Feature::Dock && self.state.section == Section::Pins,
                 false,
             ),
+            (Hit::Section(Section::Modules),"快捷工具",12,self.state.feature==Feature::Dock && self.state.section==Section::Modules,false),
+            (Hit::Section(Section::Tools),"场景与备份",13,self.state.feature==Feature::Dock && self.state.section==Section::Tools,false),
             (
                 Hit::Navigate(Feature::Widgets),
                 "桌面组件",
@@ -498,12 +520,17 @@ impl Paint<'_> {
                 self.state.feature == Feature::Lighting,
                 false,
             ),
+            (
+                Hit::Navigate(Feature::Updates),
+                "版本与更新",
+                4,
+                self.state.feature == Feature::Updates,
+                matches!(model.update.status, crate::updates::Status::Available(_)),
+            ),
         ];
-        for (i, (hit, name, icon_idx, selected, show_dot)) in nav_items.into_iter().enumerate() {
-            if hit == Hit::Navigate(Feature::Lighting) && !model.settings.preferences.lighting_enabled
-            {
-                continue;
-            }
+        let show_lighting = model.settings.preferences.lighting_enabled;
+        for (i, (hit, name, icon_idx, selected, show_dot)) in nav_items.into_iter()
+            .filter(|item| show_lighting || item.0 != Hit::Navigate(Feature::Lighting)).enumerate() {
             let y = 88. + 42. * i as f32;
             if selected {
                 self.box_(
@@ -523,7 +550,7 @@ impl Paint<'_> {
                 self.dot(
                     184.,
                     y + 19.,
-                    if model.enabled {
+                    if model.enabled || hit == Hit::Navigate(Feature::Updates) {
                         self.c.accent
                     } else {
                         self.c.muted
@@ -533,13 +560,6 @@ impl Paint<'_> {
             self.focus(hit, [12., y, 204., y + 38.]);
             self.hit(hit, [12., y, 204., y + 38.], true);
         }
-        self.tile([18., h - 107., 198., h - 106.], 0., self.c.divider);
-        self.text(
-            "关闭窗口后，Pudding 会在托盘继续运行。",
-            [22., h - 99., 196., h - 55.],
-            5,
-            self.c.muted,
-        );
         let exit = [12., h - 49., 142., h - 16.];
         if self.active(Hit::Exit) {
             self.tile(exit, 6., self.c.danger_soft);
@@ -554,11 +574,14 @@ impl Paint<'_> {
         self.focus(Hit::Exit, exit);
         self.hit(Hit::Exit, exit, true);
         let title = match self.state.feature {
+            Feature::Updates => "版本与更新",
             Feature::Home => "概览",
             Feature::Dock => match self.state.section {
                 Section::General => "设置 / 常规与行为",
                 Section::Appearance => "设置 / 外观与动效",
                 Section::Pins => "设置 / 固定应用",
+                Section::Modules=>"设置 / 快捷工具",
+                Section::Tools=>"设置 / 场景与备份",
             },
             Feature::Lighting => "设置 / 桌面灯光",
             Feature::Widgets => "桌面组件",
@@ -598,80 +621,322 @@ impl Paint<'_> {
         }
     }
 
-    fn heading(&self, title: &str, description: &str, x: f32, y: f32, r: f32) {
-        self.text(title, [x, y, r, y + 32.], 4, self.c.text);
-        self.text(description, [x, y + 36., r, y + 57.], 0, self.c.quiet);
-    }
-
     fn widgets(&mut self, model: &Model<'_>) -> Result<()> {
         use crate::desktop_clock;
         let config = model.settings.preferences.desktop_clock;
-        let x = CONTENT;
-        let right = self.width - 28.;
-        self.text("桌面时钟", [x, 72., right - 66., 112.], 4, self.c.text);
-        self.switch(right - 44., 92., config.enabled, Hit::ClockEnabled, true);
-        self.text("拖动预览中的时钟，调整它在主屏桌面的位置。", [x, 119., right, 149.], 0, self.c.quiet);
+        let (x, r) = (CONTENT, self.width - 28.);
 
-        let (work, _, dpi) = crate::appearance_preview::display_info();
-        let w = ((work.right - work.left) as f32 / dpi as f32).max(1.);
-        let h = ((work.bottom - work.top) as f32 / dpi as f32).max(1.);
-        let scale = ((right-x)/w).min(240./h);
-        let left = (x+right-w*scale)*0.5;
-        let top = 166.;
-        let stage = [left, top, left+w*scale, top+h*scale];
-        self.box_(stage, 9., rgb(0x293432), self.c.control_border);
+        // Page header matching Dock settings pages
+        self.text("桌面时钟", [x, 79., r - 185., 119.], 4, self.c.text);
+        self.card([r - 166., 79., r, 119.]);
+        self.dot(
+            r - 151.,
+            99.,
+            if config.enabled {
+                self.c.accent
+            } else {
+                self.c.muted
+            },
+        );
+        self.text(
+            if config.enabled {
+                "时钟已启用"
+            } else {
+                "时钟已关闭"
+            },
+            [r - 140., 81., r - 56., 116.],
+            0,
+            self.c.text,
+        );
+        self.switch(r - 54., 99., config.enabled, Hit::ClockEnabled, true);
+
+        let top = 135.;
+        let display = crate::appearance_preview::display_info();
+        let screen = display.1;
+        let width = (screen.right - screen.left).max(1) as f32;
+        let height = (screen.bottom - screen.top).max(1) as f32;
+        let stage_max_w = (r - x - 40.).max(120.);
+        let scale = (stage_max_w / width).min(198. / height);
+        let stage_w = width * scale;
+        let stage_h = height * scale;
+
+        let preview_h = 54. + stage_h + 20.;
+        let settings_h = 64. + 1. + 140.;
+        let total_bottom = top + preview_h + 16. + settings_h + 283.;
+        let scroll = self.page_scroll(total_bottom);
+
+        self.clip([x, top, r, self.height - 1.]);
+        let y = top - scroll;
+
+        // Card 1: Desktop live preview card
+        let preview_bottom = y + preview_h;
+        self.card([x, y, r, preview_bottom]);
+        self.box_(
+            [x + 18., y + 14., x + 82., y + 38.],
+            7.,
+            self.c.elevated,
+            self.c.border,
+        );
+        self.center("实时预览", [x + 18., y + 14., x + 82., y + 38.], 1, self.c.text);
+        self.text(
+            "拖动调整主屏位置",
+            [x + 92., y + 14., r - 130., y + 38.],
+            1,
+            self.c.quiet,
+        );
+
+        let position = self
+            .state
+            .clock_drag
+            .map_or((config.x, config.y), |drag| drag.position);
+        let preset_name = desktop_clock::POSITION_PRESETS
+            .iter()
+            .find(|&&(_, point)| point == position)
+            .map_or("自定义位置", |&(label, _)| label);
+        self.center(
+            preset_name,
+            [r - 106., y + 14., r - 18., y + 38.],
+            1,
+            self.c.muted,
+        );
+
+        let left = (x + r - stage_w) * 0.5;
+        let stage_top = y + 54.;
+        let stage = [left, stage_top, left + stage_w, stage_top + stage_h];
+        let stage_px = self.scale(stage);
+        let wallpaper = self.frame.canvas.gradient_between(
+            [stage_px[0], stage_px[1]],
+            [stage_px[2], stage_px[3]],
+            &[
+                (0., [22, 34, 31, 255]),
+                (0.55, [31, 46, 42, 255]),
+                (1., [17, 25, 24, 255]),
+            ],
+        )?;
+        self.frame
+            .canvas
+            .fill_gradient(stage_px, 10. * self.scale, &wallpaper);
+        self.frame.canvas.stroke(
+            stage_px,
+            10. * self.scale,
+            self.scale,
+            rgba_color(self.c.control_border),
+        );
+
+        // Subtle miniature Dock silhouette at bottom of preview for spatial context
+        let dock_w = (stage_w * 0.42).min(stage_w - 24.);
+        let dock_l = left + (stage_w - dock_w) * 0.5;
+        let dock_b = stage[3] - 7.;
+        self.tile(
+            [dock_l, dock_b - 5., dock_l + dock_w, dock_b],
+            2.5,
+            [255, 255, 255, 28],
+        );
+
         self.focus(Hit::ClockPosition, stage);
-        let unit = config.unit()*scale;
-        let cw = desktop_clock::WIDTH*unit;
-        let ch = desktop_clock::HEIGHT*unit;
-        let (px,py) = self.state.clock_position.unwrap_or((config.x,config.y));
-        let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-        desktop_clock::draw(&self.frame.canvas,
-            (left+(w*scale-cw)*f32::from(px.min(1000))/1000.)*self.scale,
-            (top+(h*scale-ch)*f32::from(py.min(1000))/1000.)*self.scale,
-            unit*self.scale, config.style, time)?;
-        self.hit(Hit::ClockPosition, [left+cw/2., top+ch/2., stage[2]-cw/2., stage[3]-ch/2.], true);
+        self.hit(Hit::ClockPosition, stage, true);
 
-        let style_row = stage[3] + 24.;
-        self.text("时钟风格", [x, style_row, right - 180., style_row + 34.], 2, self.c.text);
-        for (i, label) in ["极简", "玻璃", "点阵"].into_iter().enumerate() {
-            let l = right - 162. + 54. * i as f32;
+        let layout = desktop_clock::ClockLayout::new(display, config, [left, stage_top], scale);
+        self.frame.clock_layout.set(Some(layout));
+        let bounds = layout.bounds(position);
+        if self.state.clock_drag.is_some()
+            && desktop_clock::POSITION_PRESETS
+                .iter()
+                .any(|&(_, point)| point == position)
+        {
+            self.frame.canvas.stroke(
+                self.scale(bounds),
+                4. * self.scale,
+                self.scale,
+                rgba_color(self.c.accent),
+            );
+        }
+        desktop_clock::draw(
+            &self.frame.canvas,
+            bounds[0] * self.scale,
+            bounds[1] * self.scale,
+            layout.unit * self.scale,
+            unsafe { windows::Win32::System::SystemInformation::GetLocalTime() },
+        )?;
+
+        // Card 2: Size & Quick Position settings card
+        let card_top = preview_bottom + 16.;
+        let card_bottom = card_top + settings_h;
+        self.card([x, card_top, r, card_bottom]);
+
+        // Row 1: Clock Size
+        self.text("时钟大小", [x + 20., card_top, r - 230., card_top + 64.], 2, self.c.text);
+        self.box_(
+            [r - 196., card_top + 14., r - 20., card_top + 50.],
+            9.,
+            self.c.elevated,
+            self.c.border,
+        );
+        for (i, label) in ["小", "中", "大"].into_iter().enumerate() {
+            let l = r - 192. + (i as f32) * 56.;
             self.segment(
                 label,
-                [l, style_row, l + 50., style_row + 34.],
-                Hit::ClockStyle(i as u8),
-                config.style.min(2) == i as u8,
+                [l, card_top + 18., l + 56., card_top + 46.],
+                Hit::ClockSize(i as u8),
+                config.size.min(2) == i as u8,
             );
         }
 
-        let row = style_row + 46.;
-        self.text("时钟大小", [x,row,right-180.,row+34.], 2, self.c.text);
-        for (i,label) in ["小","中","大"].into_iter().enumerate() {
-            let l = right-162.+54.*i as f32;
-            self.segment(label, [l,row,l+50.,row+34.], Hit::ClockSize(i as u8), config.size.min(2)==i as u8);
+        // Divider
+        let div_y = card_top + 64.;
+        self.tile([x + 20., div_y, r - 20., div_y + 1.], 0., self.c.divider);
+
+        // Row 2: Quick Position 3x3 grid
+        let grid_top = div_y + 17.;
+        let cell_width = 84.;
+        let cell_height = 30.;
+        let gap = 4.;
+        let grid_left = r - 20. - 3. * cell_width - 4. * gap;
+        let grid_bottom = grid_top + 3. * cell_height + 4. * gap;
+        self.text("快捷位置", [x + 20., grid_top + 4., grid_left - 16., grid_top + 28.], 2, self.c.text);
+        self.text(
+            "快速对齐主屏九宫格",
+            [x + 20., grid_top + 32., grid_left - 16., grid_top + 52.],
+            1,
+            self.c.quiet,
+        );
+        self.box_(
+            [grid_left, grid_top, r - 20., grid_bottom],
+            10.,
+            self.c.elevated,
+            self.c.border,
+        );
+        for (index, (label, (px, py))) in desktop_clock::POSITION_PRESETS.into_iter().enumerate() {
+            let l = grid_left + gap + (index % 3) as f32 * (cell_width + gap);
+            let t = grid_top + gap + (index / 3) as f32 * (cell_height + gap);
+            self.segment(
+                label,
+                [l, t, l + cell_width, t + cell_height],
+                Hit::ClockPreset(px, py),
+                position == (px, py),
+            );
+        }
+
+        use crate::workspace::Tool;
+        let c=model.settings.preferences.workspace;
+        let v=card_top+settings_h+16.;
+        self.card([x,v,r,v+256.]);
+        self.setting_row(x,r,v+6.,"桌面月历",Tool::Calendar,c.calendar);
+        self.setting_row(x,r,v+54.,"待办与正倒计时",Tool::Task,c.task);
+        self.setting_row(x,r,v+102.,"天气 · Open-Meteo",Tool::Weather,c.weather);
+        self.text("开启天气后仅向 Open-Meteo 查询你填写的城市。",[x+20.,v+148.,r-16.,v+174.],1,self.c.quiet);
+        self.pair(x,r,v+188.,"桌面信息与场景设备",[("编辑内容",Tool::Edit),("场景设置",Tool::ShowScenes)]);
+        self.unclip();
+        Ok(())
+    }
+
+    fn updates(&mut self, updater: &crate::updates::Updater) -> Result<()> {
+        use crate::updates::{Status, VERSION};
+        let status = &updater.status;
+        let (x, r) = (CONTENT, self.width - 28.);
+        let (message, button, enabled) = match status {
+            Status::Idle => ("从 Pudding 官网获取新版。".to_owned(), "检查更新", true),
+            Status::Checking => ("正在读取官网更新清单…".to_owned(), "正在检查", false),
+            Status::Current => ("已是最新版本。".to_owned(), "重新检查", true),
+            Status::Available(release) => (format!("发现新版本 v{}，安装后会自动重启。", release.log.version), "下载安装", true),
+            Status::Downloading { received, total } => {
+                let downloaded_mb = *received as f64 / 1_000_000.;
+                let message = match total {
+                    Some(bytes) => format!("已下载 {downloaded_mb:.2} / {:.2} MB", *bytes as f64 / 1_000_000.),
+                    None => format!("已下载 {downloaded_mb:.2} MB"),
+                };
+                (message, "正在下载", false)
+            }
+            Status::Installing => ("下载完成，正在校验并安装更新…".to_owned(), "正在更新", false),
+            Status::Failed(reason) => (reason.clone(), "重新检查", true),
+        };
+        let progress = match status {
+            Status::Downloading { received, total: Some(total) } => Some((*received, *total)),
+            Status::Installing => Some((1, 1)),
+            _ => None,
+        };
+        let extra = if progress.is_some() { 24. } else { 0. };
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let font = popup::font(13., self.scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        unsafe {
+            font.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            font.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        }
+        let mut cards = Vec::new();
+        let mut content_bottom = 270. + extra;
+        for log in updater.history() {
+            let mut rows = Vec::new();
+            let mut height = 56.;
+            for note in &log.notes {
+                let text: Vec<_> = note.encode_utf16().collect();
+                let layout = unsafe { factory.CreateTextLayout(&text, &font, (r-x-54.) * self.scale, 4096.)? };
+                let mut metrics = DWRITE_TEXT_METRICS::default();
+                unsafe { layout.GetMetrics(&mut metrics)? };
+                let row_height = metrics.height / self.scale + 10.;
+                rows.push((layout, row_height));
+                height += row_height;
+            }
+            cards.push((log, rows, height));
+            content_bottom += height + 12.;
+        }
+        let offset = self.page_scroll(content_bottom);
+        let mut y = 70. - offset;
+        self.text("版本与更新", [x, y, r, y + 40.], 4, self.c.text);
+        y += 54.;
+        self.card([x, y, r, y + 84. + extra]);
+        self.text(&format!("当前版本  v{VERSION}"), [x+20., y+8., r-150., y+43.], 3, self.c.text);
+        self.text(&message, [x+20., y+43., r-135., y+75.], 1, self.c.quiet);
+        let action = if matches!(status, Status::Available(_)) { Hit::InstallUpdate } else { Hit::CheckUpdates };
+        self.button(button, [r-122., y+25., r-18., y+59.], action, enabled, true);
+        if let Some((received, total)) = progress {
+            let (left, right) = (x + 20., r - 77.);
+            let filled = left + (right - left) * (received as f32 / total as f32);
+            self.tile([left, y + 82., right, y + 88.], 3., self.c.control_border);
+            self.tile([left, y + 82., filled, y + 88.], 3., self.c.accent);
+            let percent = format!("{}%", 100 * received / total);
+            self.center(&percent, [right + 6., y + 72., r - 16., y + 98.], 1, self.c.text);
+        }
+        y += 104. + extra;
+        self.text("更新日志", [x, y, r, y+30.], 3, self.c.text);
+        y += 42.;
+        for (log, rows, height) in cards {
+            let bottom = y + height;
+            self.card([x, y, r, bottom]);
+            self.text(&format!("v{}", log.version), [x+20., y+8., r-140., y+43.], 3, self.c.text);
+            self.text(&log.date, [r-112., y+9., r-12., y+42.], 1, self.c.muted);
+            y += 44.;
+            for (layout, row_height) in rows {
+                self.dot(x+23., y+9., self.c.accent);
+                self.frame.canvas.text_layout([(x+36.) * self.scale, y * self.scale], &layout, rgba_color(self.c.quiet));
+                y += row_height;
+            }
+            y = bottom + 12.;
         }
         Ok(())
     }
 
     fn home(&mut self, model: &Model<'_>) {
         let (x, r) = (CONTENT, self.width - 28.);
-        let y = 70. - self.state.scroll;
-        self.heading("概览", "管理 Dock、桌面组件与智能灯光。", x, y, r);
-        let top = y + 79.;
+        let y = 70.;
+        let cards_top = y + 56.;
+        let theme_top = cards_top + 142.;
+        let status_top = theme_top + 93.;
+        let scroll = self.page_scroll(status_top + 103.);
+        let y = y - scroll;
+        self.text("概览", [x, y, r, y + 40.], 4, self.c.text);
+        let top = cards_top - scroll;
         let middle = (x + r) * 0.5;
-        for (i, (l, right, title, desc, feature)) in [
+        for (i, (l, right, title, feature)) in [
             (
                 x,
                 middle - 8.,
                 "Dock",
-                "自定义底部停靠栏的图标尺寸、悬停放大、固定应用以及 Windows 任务栏行为。",
                 Feature::Dock,
             ),
             (
                 middle + 8.,
                 r,
                 "米家灯光",
-                "连接米家灯具，实时调节颜色、亮度、色温与动态灯效，也可从 Dock 快速设置打开。",
                 Feature::Lighting,
             ),
         ]
@@ -683,7 +948,7 @@ impl Paint<'_> {
             } else {
                 (model.settings.preferences.lighting_enabled, Hit::LightingEnabled)
             };
-            self.card([l, top, right, top + 187.]);
+            self.card([l, top, right, top + 126.]);
             self.tile(
                 [l + 20., top + 20., l + 56., top + 56.],
                 9.,
@@ -734,49 +999,32 @@ impl Paint<'_> {
                     self.c.quiet
                 },
             );
-            self.text(
-                desc,
-                [l + 20., top + 64., right - 20., top + 122.],
-                5,
-                self.c.quiet,
-            );
             self.button(
                 if i == 0 {
                     "配置 Dock"
                 } else {
                     "打开灯光"
                 },
-                [right - 106., top + 126., right - 19., top + 158.],
+                [right - 106., top + 74., right - 19., top + 106.],
                 Hit::Navigate(feature),
                 i == 0 || enabled,
                 false,
             );
-            self.switch(l + 20., top + 142., enabled, toggle, true);
+            self.switch(l + 20., top + 90., enabled, toggle, true);
             self.text(
                 "启用",
-                [l + 72., top + 128., right - 109., top + 156.],
+                [l + 72., top + 76., right - 109., top + 104.],
                 1,
                 self.c.quiet,
             );
         }
-        let theme = top + 203.;
+        let theme = theme_top - scroll;
         self.card([x, theme, r, theme + 77.]);
         self.text(
             "外观主题",
-            [x + 20., theme + 12., r - 260., theme + 40.],
+            [x + 20., theme, r - 260., theme + 77.],
             2,
             self.c.text,
-        );
-        self.text(
-            match model.settings.preferences.theme {
-                1 => "固定使用深色黑夜主题",
-                2 => "固定使用明亮白天主题",
-                _ if model.light => "跟随系统（当前：白天）",
-                _ => "跟随系统（当前：黑夜）",
-            },
-            [x + 20., theme + 39., r - 252., theme + 66.],
-            1,
-            self.c.quiet,
         );
         self.box_(
             [r - 232., theme + 20., r - 20., theme + 56.],
@@ -793,8 +1041,8 @@ impl Paint<'_> {
                 model.settings.preferences.theme == i as u8,
             );
         }
-        let status = theme + 93.;
-        self.card([x, status, r, status + 125.]);
+        let status = status_top - scroll;
+        self.card([x, status, r, status + 103.]);
         self.text(
             "当前状态",
             [x + 20., status + 13., r - 20., status + 37.],
@@ -802,7 +1050,7 @@ impl Paint<'_> {
             self.c.muted,
         );
         let width = (r - x - 40.) / 3.;
-        for (i, (name, value, hint)) in [
+        for (i, (name, value)) in [
             (
                 "Windows 任务栏",
                 if model.taskbar {
@@ -810,7 +1058,6 @@ impl Paint<'_> {
                 } else {
                     "正常显示"
                 },
-                "恢复快捷键 Ctrl + Alt + Shift + F10",
             ),
             (
                 "登录启动",
@@ -819,7 +1066,6 @@ impl Paint<'_> {
                 } else {
                     "未开启"
                 },
-                "随 Windows 自动运行",
             ),
             (
                 "通知图标",
@@ -828,7 +1074,6 @@ impl Paint<'_> {
                 } else {
                     "已隐藏"
                 },
-                "Dock 栏通知中心入口",
             ),
         ]
         .into_iter()
@@ -847,23 +1092,18 @@ impl Paint<'_> {
                 2,
                 self.c.text,
             );
-            self.text(
-                hint,
-                [l, status + 91., l + width - 7., status + 114.],
-                1,
-                self.c.muted,
-            );
         }
     }
 
     fn dock(&mut self, model: &Model<'_>, loading: bool) -> Placements {
         let (x, r) = (CONTENT, self.width - 28.);
-        let (heading, subtitle) = match self.state.section {
-            Section::General => ("常规与行为", "配置任务栏隐藏、开机自启、主题与通知入口。"),
-            Section::Appearance => ("外观与动效", "调整图标尺寸、放大动效、底边距与音乐律动样式。"),
-            Section::Pins => ("固定应用", "管理 Dock 常驻应用与后台显示项。"),
+        let heading = match self.state.section {
+            Section::General => "常规与行为",
+            Section::Appearance => "外观与动效",
+            Section::Pins => "固定应用",
+            Section::Modules=>"快捷工具",Section::Tools=>"场景与备份",
         };
-        self.heading(heading, subtitle, x, 70., r - 185.);
+        self.text(heading, [x, 79., r - 185., 119.], 4, self.c.text);
         self.card([r - 166., 79., r, 119.]);
         self.dot(
             r - 151.,
@@ -893,8 +1133,8 @@ impl Paint<'_> {
                 if error { self.c.danger } else { self.c.quiet },
             );
         }
-        if self.state.section != Section::General && !model.enabled {
-            self.card([x, 152., r, 353.]);
+        if matches!(self.state.section,Section::Pins|Section::Appearance) && !model.enabled {
+            self.card([x, 152., r, 322.]);
             let middle = (x + r) * 0.5;
             self.box_(
                 [middle - 22., 183., middle + 22., 227.],
@@ -904,80 +1144,41 @@ impl Paint<'_> {
             );
             self.glyph(1, middle, 205., 20., self.c.quiet, false);
             self.center("Dock 当前已关闭", [x, 237., r, 263.], 3, self.c.text);
-            self.center(
-                "启用 Dock 后，即可实时预览外观并管理固定应用。",
-                [x, 266., r, 293.],
-                0,
-                self.c.quiet,
-            );
             self.button(
                 "启用 Dock",
-                [middle - 54., 302., middle + 54., 335.],
+                [middle - 54., 271., middle + 54., 304.],
                 Hit::Dock,
                 true,
                 true,
             );
             return Placements::default();
         }
-        let top = 152. - self.state.scroll;
+        let top = if self.state.section == Section::Appearance || model.saved.is_some() {
+            152.
+        } else {
+            135.
+        };
+        self.clip([x, top, r, self.height - 1.]);
         match self.state.section {
-            Section::General => self.general(x, r, top, model),
+            Section::General => self.behavior(x,r,top,model),
+            Section::Modules=>self.modules(x,r,top,model),
+            Section::Tools=>self.tools(x,r,top,model),
             Section::Appearance => self.appearance(x, r, top, model),
-            Section::Pins => return self.pins(x, r, top, model, loading),
+            Section::Pins => {
+                let placements = self.pins(x, r, top, model, loading);
+                self.unclip();
+                return placements;
+            }
         }
+        self.unclip();
         Placements::default()
     }
 
-    fn general(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>) {
-        self.text("桌面集成", [x + 2., y, r, y + 22.], 1, self.c.muted);
-        self.card([x, y + 29., r, y + 161.]);
-        self.tile([x + 20., y + 95., r - 20., y + 96.], 0., self.c.divider);
-        self.text("系统启动", [x + 2., y + 179., r, y + 201.], 1, self.c.muted);
-        self.card([x, y + 208., r, y + 274.]);
-        for (offset, title, desc, on, hit, enabled) in [
-            (
-                29.,
-                "隐藏 Windows 任务栏",
-                "启用 Dock 时隐藏系统原生任务栏，按 Ctrl + Alt + Shift + F10 可随时恢复",
-                model.taskbar,
-                Hit::Taskbar,
-                model.enabled,
-            ),
-            (
-                96.,
-                "显示通知图标",
-                "在 Dock 右侧显示通知铃铛与新消息提示点",
-                model.settings.preferences.show_notification_bell,
-                Hit::Bell,
-                true,
-            ),
-            (
-                208.,
-                "随 Windows 登录启动",
-                "登录系统后自动在后台启动 Pudding 并恢复 Dock",
-                model.startup,
-                Hit::Startup,
-                true,
-            ),
-        ] {
-            let top = y + offset;
-            self.text(
-                title,
-                [x + 20., top + 10., r - 80., top + 35.],
-                2,
-                self.c.text,
-            );
-            self.text(
-                desc,
-                [x + 20., top + 37., r - 80., top + 57.],
-                1,
-                self.c.quiet,
-            );
-            self.switch(r - 62., top + 33., on, hit, enabled);
-        }
-    }
-
     fn appearance(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>) {
+        let controls_top = y + 172.;
+        let wave_top = controls_top + 204.;
+        let scroll = self.page_scroll(wave_top + 168.);
+        let y = y - scroll;
         let stage = [x, y, r, y + 156.];
         self.frame.stage.set(Some(stage));
         self.card(stage);
@@ -1049,31 +1250,29 @@ impl Paint<'_> {
             self.hit(hit, bounds, true);
         }
         let appearance = &model.settings.appearance;
-        let pins: Vec<_> = model.settings.pins.iter().take(5).collect();
-        let layout = Layout::new(
-            appearance,
-            pins.len() + 2,
-            f64::from((r - x - 40.) / 0.76),
-            0.,
-        );
-        let dock_width = layout.width as f32 * 0.76;
+        let available = f64::from(r - x - 40.);
+        let capacity = Layout::slot_capacity(appearance, 0.76, available, 0.);
+        let pins: Vec<_> = model.settings.pins.iter().take(5.min(capacity.saturating_sub(2))).collect();
+        let preview_scale = Layout::drawing_scale(appearance, 0.76, available, 0., pins.len() + 2) as f32;
+        let layout = Layout::new(appearance, pins.len() + 2, 0.);
+        let dock_width = layout.width as f32 * preview_scale;
         let left = (x + r - dock_width) * 0.5;
         let top = y + 153.
             - (appearance.controls.bottom_gap as f32 * 0.76).max(8.)
-            - layout.height as f32 * 0.76;
-        let bounds = [left, top, left + dock_width, top + layout.height as f32 * 0.76];
-        let radius = appearance.corner_radius as f32 * 0.76;
+            - layout.height as f32 * preview_scale;
+        let bounds = [left, top, left + dock_width, top + layout.height as f32 * preview_scale];
+        let radius = appearance.corner_radius as f32 * preview_scale;
         self.box_(bounds, radius, rgb(0x1d1e24), rgb(0x464652));
         if season != Season::Off {
-            let effects_top = (top - seasonal::BAND_HEIGHT * 0.76).max(y + 42.);
+            let effects_top = (top - seasonal::BAND_HEIGHT * preview_scale).max(y + 42.);
             let _ = self.frame.seasonal_preview.borrow_mut().draw(
                 &self.frame.canvas,
                 self.scale([left, effects_top, left + dock_width, top]),
-                0.76 * self.scale,
+                preview_scale * self.scale,
                 effective_season,
             );
         }
-        let pointer = f64::from((self.state.preview_x - left) / 0.76);
+        let pointer = f64::from((self.state.preview_x - left) / preview_scale);
         let mut hover = vec![Hover::default(); pins.len() + 2];
         for (i, value) in hover.iter_mut().enumerate() {
             value.advance(layout.target(i, pointer), 1.);
@@ -1081,9 +1280,9 @@ impl Paint<'_> {
         let mut placements = Vec::new();
         layout.arrange(&hover, &mut placements);
         for (i, area) in placements.iter().enumerate() {
-            let l = left + area.left as f32 * 0.76;
-            let t = top + area.top as f32 * 0.76;
-            let size = area.size as f32 * 0.76;
+            let l = left + area.left as f32 * preview_scale;
+            let t = top + area.top as f32 * preview_scale;
+            let size = area.size as f32 * preview_scale;
             let bounds = [l, t, l + size, t + size];
             match i {
                 0 => self.glyph(5, l + size * 0.5, t + size * 0.5, size, rgb(0x60a5fa), true),
@@ -1094,8 +1293,8 @@ impl Paint<'_> {
                 _ => self.icon(pins[i - 2], bounds),
             }
         }
-        let top = y + 172.;
-        self.card([x, top, r, top + 228.]);
+        let top = controls_top - scroll;
+        self.card([x, top, r, top + 188.]);
         self.text(
             "尺寸与间距",
             [x + 20., top + 9., r - 120., top + 42.],
@@ -1112,32 +1311,28 @@ impl Paint<'_> {
         let controls = model.settings.appearance.controls;
         let labels = [
             (
-                "图标大小",
-                "控制 Dock 图标的基础显示尺寸",
-                format!("{:.0} px", controls.icon_size),
-                (controls.icon_size - 16.) / 32.,
+                "Dock 大小",
+                format!("{:.0}%", controls.dock_scale * 100.),
+                controls.dock_scale - 0.5,
             ),
             (
                 "悬停放大",
-                "鼠标经过图标时的缩放增强幅度",
                 format!("+{:.0}%", (controls.hover_scale - 1.) * 100.),
                 (controls.hover_scale - 1.) / 0.75,
             ),
             (
                 "底部间距",
-                "Dock 距离屏幕可用区域底边的像素",
                 format!("{:.0} px", controls.bottom_gap),
                 controls.bottom_gap / 48.,
             ),
         ];
-        for (i, (label, desc, value, position)) in labels.into_iter().enumerate() {
-            let t = top + 61. + 58. * i as f32;
+        for (i, (label, value, position)) in labels.into_iter().enumerate() {
+            let t = top + 49. + 46. * i as f32;
             self.tile([x + 19., t, r - 19., t + 1.], 0., self.c.divider);
-            self.text(label, [x + 20., t + 4., x + 220., t + 30.], 0, self.c.text);
-            self.text(desc, [x + 20., t + 25., x + 226., t + 48.], 1, self.c.quiet);
+            self.text(label, [x + 20., t, x + 190., t + 46.], 0, self.c.text);
             let end = r - 95.;
             let start = (end - 240.).max(x + 198.);
-            let center = t + 28.;
+            let center = t + 23.;
             let at = start + (end - start) * position.clamp(0., 1.) as f32;
             self.box_(
                 [start, center - 4., end, center + 4.],
@@ -1152,38 +1347,23 @@ impl Paint<'_> {
                 self.c.thumb,
             );
             self.box_(
-                [r - 84., t + 12., r - 20., t + 42.],
+                [r - 84., t + 8., r - 20., t + 38.],
                 6.,
                 self.c.elevated,
                 self.c.border,
             );
-            self.center(&value, [r - 84., t + 12., r - 20., t + 42.], 0, self.c.text);
+            self.center(&value, [r - 84., t + 8., r - 20., t + 38.], 0, self.c.text);
             let bounds = [start, center - 14., end, center + 14.];
             self.focus(Hit::Slider(i), bounds);
             self.hit(Hit::Slider(i), bounds, true);
         }
-        let wave = top + 244.;
-        self.card([x, wave, r, wave + 204.]);
+        let wave = wave_top - scroll;
+        self.card([x, wave, r, wave + 168.]);
         self.text(
             "音乐频谱样式",
             [x + 20., wave + 14., r - 20., wave + 38.],
             2,
             self.c.text,
-        );
-        self.text(
-            match model.settings.preferences.wave_style {
-                1 => "双层波浪：前景实时波浪叠加后景余韵光雾",
-                2 => "极光光晕：柔和呼吸氛围光，极度克制耐看",
-                3 => "点阵星光：32 列 Hi-Fi 点阵微光，轻盈通透",
-                4 => "声波光丝：三条交织流动的纤细半透明光丝",
-                5 => "悬浮音符：极细胶囊悬浮轻跳，兼具空气感与节奏",
-                6 => "光轨流萤：星尘萤火沿 Dock 上缘飘动，随鼓点起舞",
-                7 => "星环脉冲：以中心向外荡开的同心玻璃光纹涟漪",
-                _ => "频谱柱：32 根磨砂竖条随音乐节奏实时跳动",
-            },
-            [x + 20., wave + 39., r - 20., wave + 60.],
-            1,
-            self.c.quiet,
         );
         let styles = [
             "频谱柱",
@@ -1203,7 +1383,7 @@ impl Paint<'_> {
             let row = i / cols;
             let col = i % cols;
             let l = x + 20. + col as f32 * (pill_w + gap);
-            let t = wave + 68. + row as f32 * 34.;
+            let t = wave + 46. + row as f32 * 34.;
             self.segment(
                 label,
                 [l, t, l + pill_w, t + 28.],
@@ -1211,23 +1391,17 @@ impl Paint<'_> {
                 active_wave == i as u8,
             );
         }
-        let color_row = wave + 142.;
+        let color_row = wave + 120.;
         self.tile([x + 19., color_row, r - 19., color_row + 1.], 0., self.c.divider);
         self.text(
             "跟随专辑封面取色",
-            [x + 20., color_row + 10., r - 80., color_row + 34.],
+            [x + 20., color_row, r - 80., color_row + 48.],
             2,
             self.c.text,
         );
-        self.text(
-            "自动提取当前歌曲封面柔化主色，关闭时使用通用磨砂玻璃色",
-            [x + 20., color_row + 35., r - 80., color_row + 55.],
-            1,
-            self.c.quiet,
-        );
         self.switch(
             r - 62.,
-            color_row + 31.,
+            color_row + 24.,
             model.settings.preferences.wave_color_from_cover,
             Hit::WaveColorFromCover,
             true,
@@ -1564,35 +1738,24 @@ impl Paint<'_> {
         preferred_height: Option<f32>,
     ) -> Result<Placements> {
         let (x, r) = (CONTENT, self.width - 28.);
-        self.heading(
-            "灯光",
-            "调节颜色、亮度与色温，实时同步米家灯具状态。",
-            x,
-            70.,
-            r - 135.,
-        );
-        self.box_(
-            [r - 198., 83., r - 90., 113.],
-            8.,
-            self.c.surface,
-            self.c.border,
-        );
-        self.dot(r - 185., 98., self.c.accent);
-        self.text(
-            "状态实时同步",
-            [r - 174., 83., r - 91., 113.],
-            1,
-            self.c.quiet,
-        );
+        self.text("灯光", [x, 72., r - 95., 112.], 4, self.c.text);
         self.button(
             "刷新状态",
-            [r - 80., 83., r, 114.],
+            [r - 80., 76., r, 108.],
             Hit::RefreshLight,
             true,
             false,
         );
         let split = r - 314.;
-        let top = 148.;
+        let top = 128.;
+        let placements = Placements {
+            light: Some([x, top, r, self.height - 24.]),
+            search: None,
+            missing_icons: Vec::new(),
+        };
+        if lamp.is_none() {
+            return Ok(placements);
+        }
         let bottom = (top + preferred_height.unwrap_or(290.) + 88.).min(self.height - 24.);
         self.card([x, top, split, bottom]);
         self.card([split + 14., top, r, top + 422.]);
@@ -1719,17 +1882,11 @@ impl Paint<'_> {
         self.center(
             &orb,
             [l, center[1] - 20., rr, center[1] + 20.],
-            6,
+            5,
             if on { rgb(0xf5f5fa) } else { rgb(0x7e8290) },
         );
         self.text(
-            lamp.map_or("等待连接", |lamp| {
-                if lamp.device.model == "xiaomi.light.bed3" {
-                    "米家床头灯 3"
-                } else {
-                    lamp.device.name.as_str()
-                }
-            }),
+            lamp.map_or("等待连接", |lamp| lamp.device.display_name()),
             [l, top + 280., rr, top + 309.],
             3,
             self.c.text,
@@ -1738,7 +1895,7 @@ impl Paint<'_> {
             || "连接后显示灯光状态".into(),
             |lamp| {
                 if lamp.power().is_some() {
-                    format!("{} · 每 4 秒自动同步", lamp.connection_label())
+                    format!("型号 {} · {}", lamp.device.model, lamp.connection_label())
                 } else {
                     "暂时无法读取状态".into()
                 }
@@ -1755,7 +1912,11 @@ impl Paint<'_> {
                 halfway - 5.,
             ),
             (
-                "色彩 / 色温",
+                if lamp.is_some_and(|s| s.writable("color").is_none()) {
+                    "色温"
+                } else {
+                    "色彩 / 色温"
+                },
                 packed
                     .map(|n| format!("#{n:06X}"))
                     .or_else(|| temperature.map(|n| format!("{n} K"))),
@@ -1775,7 +1936,7 @@ impl Paint<'_> {
                 1,
                 self.c.muted,
             );
-            let metric_offset = if label == "色彩 / 色温" && lamp.is_some() {
+            let metric_offset = if left > l && lamp.is_some() {
                 self.dot(left + 16., top + 385., color);
                 14.
             } else {
@@ -1793,11 +1954,7 @@ impl Paint<'_> {
                 self.c.text,
             );
         }
-        Ok(Placements {
-            light: Some([x + 12., top + 24., split - 12., self.height - 24.]),
-            search: None,
-            missing_icons: Vec::new(),
-        })
+        Ok(placements)
     }
 }
 

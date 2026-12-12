@@ -30,6 +30,26 @@ if ([Diagnostics.FileVersionInfo]::GetVersionInfo($source).ProductVersion -ne $V
     throw 'The publish output does not match the requested version.'
 }
 
+function Update-StartLayoutSnapshot {
+    $temporaryLayout = Join-Path $product ('layout-' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        Export-StartLayout -LiteralPath $temporaryLayout -ErrorAction Stop
+        $export = Get-Content -LiteralPath $temporaryLayout -Raw | ConvertFrom-Json
+        if ($export.PSObject.Properties.Name -contains 'pinnedList') {
+            $layout = Join-Path $product 'windows-start-layout.json'
+            if (Test-Path -LiteralPath $layout) {
+                [IO.File]::Replace($temporaryLayout, $layout, [NullString]::Value)
+            } else {
+                [IO.File]::Move($temporaryLayout, $layout)
+            }
+        }
+    } catch {
+        Write-Verbose "Windows Start layout export was unavailable: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $temporaryLayout) { Remove-Item -LiteralPath $temporaryLayout }
+    }
+}
+
 if (-not ('PuddingDeploymentWindow' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -211,6 +231,7 @@ try {
         (!$startupEnabled -and $savedStartup -ne $startup)) {
         throw 'The Windows sign-in entry did not match the expected startup setting.'
     }
+    Update-StartLayoutSnapshot
     [pscustomobject]@{
         ProductVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($target).ProductVersion
         Shortcut = $shortcut

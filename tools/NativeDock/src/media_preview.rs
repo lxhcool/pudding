@@ -87,7 +87,6 @@ impl MediaPreview {
         anchor: POINT,
         work: RECT,
         scale: f64,
-        light: bool,
         content: &Content<'_>,
         cached: Option<Self>,
     ) -> Result<Self> {
@@ -99,7 +98,7 @@ impl MediaPreview {
             y: anchor.y,
         };
         if let Some(mut preview) = cached.filter(|preview| {
-            (preview.popup.scale - scale).abs() < 0.001 && preview.popup.light == light
+            (preview.popup.scale - scale).abs() < 0.001
         }) {
             preview.popup.place_above(origin, work, false);
             preview.refresh_content(content, false);
@@ -113,7 +112,6 @@ impl MediaPreview {
             WIDTH,
             HEIGHT,
             scale,
-            light,
             None,
         )?;
         popup.place_above(origin, work, false);
@@ -170,14 +168,8 @@ impl MediaPreview {
             })
     }
 
-    pub fn update(&mut self, light: bool, content: &Content<'_>) -> Result<()> {
-        let theme_changed = self.popup.light != light;
-        if theme_changed {
-            self.popup.light = light;
-            self.popup.resize(HEIGHT)?;
-            self.icons = Icons::load(&self.popup)?;
-        }
-        if self.refresh_content(content, theme_changed) {
+    pub fn update(&mut self, content: &Content<'_>) -> Result<()> {
+        if self.refresh_content(content, false) {
             self.paint()?;
         }
         Ok(())
@@ -217,12 +209,7 @@ impl MediaPreview {
                     .canvas
                     .cropped_icon_bitmap(icon)
                     .map(|image| image.bitmap)
-                    .or_else(|_| {
-                        self.popup
-                            .canvas
-                            .bitmap_from_icon_classified(icon)
-                            .map(|(image, _)| image)
-                    })
+                    .or_else(|_| self.popup.canvas.bitmap_from_icon(icon))
                     .ok()
             });
             changed = true;

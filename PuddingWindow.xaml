@@ -182,23 +182,18 @@
                 </StackPanel>
 
                 <!-- Sidebar Footer -->
-                <StackPanel Grid.Row="2">
-                    <Border Height="1" Background="{DynamicResource ShellDivider}" Margin="6,0,6,12"/>
-                    <TextBlock Text="关闭窗口后，Pudding 会在托盘继续运行。" TextWrapping="Wrap"
-                               Foreground="{DynamicResource ShellMuted}" FontSize="11.5" Margin="10,0,10,10" LineHeight="17"/>
-                    <Button Style="{StaticResource ShellDangerButton}" HorizontalContentAlignment="Left" Padding="10,7" Click="OnExit">
-                        <StackPanel Orientation="Horizontal">
-                            <Viewbox Width="15" Height="15" Margin="0,0,9,0">
-                                <Canvas Width="24" Height="24">
-                                    <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                                          StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
-                                          Data="M 12,4 H 5 Q 4,4 4,5 V 19 Q 4,20 5,20 H 12 M 10,12 H 21 M 17,8 L 21,12 L 17,16"/>
-                                </Canvas>
-                            </Viewbox>
-                            <TextBlock Text="退出 Pudding" VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-                </StackPanel>
+                <Button Grid.Row="2" Style="{StaticResource ShellDangerButton}" HorizontalContentAlignment="Left" Padding="10,7" Click="OnExit">
+                    <StackPanel Orientation="Horizontal">
+                        <Viewbox Width="15" Height="15" Margin="0,0,9,0">
+                            <Canvas Width="24" Height="24">
+                                <Path Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                      StrokeThickness="1.7" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                                      Data="M 12,4 H 5 Q 4,4 4,5 V 19 Q 4,20 5,20 H 12 M 10,12 H 21 M 17,8 L 21,12 L 17,16"/>
+                            </Canvas>
+                        </Viewbox>
+                        <TextBlock Text="退出 Pudding" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Button>
             </Grid>
 
             <!-- Top Title Bar (Right Column) -->
@@ -214,7 +209,7 @@
                             <Path Data="M 0,0 H 9 V 9 H 0 Z" Stroke="{DynamicResource ShellCaptionGlyph}" StrokeThickness="1.2"/>
                         </Button>
                         <Button Style="{StaticResource CaptionCloseAction}" Click="OnCloseInterface"
-                                AutomationProperties.Name="关闭界面并在后台运行" ToolTip="关闭窗口，Pudding 继续在后台运行">
+                                AutomationProperties.Name="关闭窗口" ToolTip="关闭窗口">
                             <Path Data="M 0,0 L 9,9 M 9,0 L 0,9" Stroke="{DynamicResource ShellCaptionCloseGlyph}" StrokeThickness="1.2"/>
                         </Button>
                     </StackPanel>
@@ -226,10 +221,7 @@
                 <!-- Home Overview Page -->
                 <ScrollViewer x:Name="HomePage" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel>
-                        <StackPanel Margin="0,0,0,22">
-                            <TextBlock Text="概览" FontSize="24" FontWeight="SemiBold"/>
-                            <TextBlock Text="集中管理桌面 Dock、系统偏好与智能灯光。" Foreground="{DynamicResource ShellQuiet}" Margin="0,6,0,0"/>
-                        </StackPanel>
+                        <TextBlock Text="概览" FontSize="24" FontWeight="SemiBold" Margin="0,0,0,16"/>
 
                         <!-- Two Feature Cards -->
                         <Grid Margin="0,0,0,16">
@@ -244,7 +236,6 @@
                                 <Grid>
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="*"/>
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
 
@@ -269,10 +260,7 @@
                                         </StackPanel>
                                     </DockPanel>
 
-                                    <TextBlock Grid.Row="1" Text="自定义底部停靠栏的图标尺寸、悬停放大、固定应用以及 Windows 任务栏行为。"
-                                               Foreground="{DynamicResource ShellQuiet}" TextWrapping="Wrap" LineHeight="20" Margin="0,0,0,20"/>
-
-                                    <DockPanel Grid.Row="2">
+                                    <DockPanel Grid.Row="1">
                                         <Button DockPanel.Dock="Right" Content="配置 Dock" Tag="Dock" Style="{StaticResource ShellButton}"
                                                 Click="OnOpenFeature" VerticalAlignment="Center"/>
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -289,7 +277,6 @@
                                 <Grid>
                                     <Grid.RowDefinitions>
                                         <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="*"/>
                                         <RowDefinition Height="Auto"/>
                                     </Grid.RowDefinitions>
 
@@ -311,14 +298,8 @@
                                         </StackPanel>
                                     </DockPanel>
 
-                                    <TextBlock Grid.Row="1" Text="连接米家灯具，实时调节颜色、亮度、色温与动态灯效，也可从 Dock 快速设置打开。"
-                                               Foreground="{DynamicResource ShellQuiet}" TextWrapping="Wrap" LineHeight="20" Margin="0,0,0,20"/>
-
-                                    <DockPanel Grid.Row="2">
-                                        <Button DockPanel.Dock="Right" Content="打开灯光" Tag="Lighting" Style="{StaticResource ShellButton}"
-                                                Click="OnOpenFeature" VerticalAlignment="Center" AutomationProperties.Name="打开灯光模块"/>
-                                        <TextBlock Text="支持本地直连" Foreground="{DynamicResource ShellMuted}" FontSize="12" VerticalAlignment="Center"/>
-                                    </DockPanel>
+                                    <Button Grid.Row="1" Content="打开灯光" Tag="Lighting" Style="{StaticResource ShellButton}"
+                                            Click="OnOpenFeature" HorizontalAlignment="Right" AutomationProperties.Name="打开灯光模块"/>
                                 </Grid>
                             </Border>
                         </Grid>
@@ -340,11 +321,7 @@
                                                      Checked="OnThemeChanged" AutomationProperties.Name="白天主题"/>
                                     </StackPanel>
                                 </Border>
-                                <StackPanel Margin="0,0,16,0" VerticalAlignment="Center">
-                                    <TextBlock Text="外观主题" FontSize="15" FontWeight="SemiBold"/>
-                                    <TextBlock x:Name="ThemeStateHint" Text="自动跟随 Windows 浅色 / 深色模式切换"
-                                               Foreground="{DynamicResource ShellQuiet}" FontSize="12" Margin="0,4,0,0"/>
-                                </StackPanel>
+                                <TextBlock Text="外观主题" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"/>
                             </DockPanel>
                         </Border>
 
@@ -364,7 +341,6 @@
                                     <StackPanel Margin="0,0,16,0">
                                         <TextBlock Text="Windows 任务栏" Foreground="{DynamicResource ShellQuiet}" FontSize="12"/>
                                         <TextBlock x:Name="HomeTaskbarState" Text="正常显示" FontSize="15" FontWeight="SemiBold" Margin="0,5,0,3"/>
-                                        <TextBlock x:Name="HomeTaskbarHint" Foreground="{DynamicResource ShellMuted}" FontSize="11.5"/>
                                     </StackPanel>
 
                                     <Border Grid.Column="1" Background="{DynamicResource ShellDivider}" Margin="0,2"/>
@@ -372,7 +348,6 @@
                                     <StackPanel Grid.Column="2" Margin="18,0,16,0">
                                         <TextBlock Text="登录启动" Foreground="{DynamicResource ShellQuiet}" FontSize="12"/>
                                         <TextBlock x:Name="HomeStartupState" Text="未开启" FontSize="15" FontWeight="SemiBold" Margin="0,5,0,3"/>
-                                        <TextBlock Text="随 Windows 自动运行" Foreground="{DynamicResource ShellMuted}" FontSize="11.5"/>
                                     </StackPanel>
 
                                     <Border Grid.Column="3" Background="{DynamicResource ShellDivider}" Margin="0,2"/>
@@ -380,7 +355,6 @@
                                     <StackPanel Grid.Column="4" Margin="18,0,0,0">
                                         <TextBlock Text="通知图标" Foreground="{DynamicResource ShellQuiet}" FontSize="12"/>
                                         <TextBlock x:Name="HomeBellState" Text="已显示" FontSize="15" FontWeight="SemiBold" Margin="0,5,0,3"/>
-                                        <TextBlock Text="Dock 栏通知中心入口" Foreground="{DynamicResource ShellMuted}" FontSize="11.5"/>
                                     </StackPanel>
                                 </Grid>
                             </StackPanel>

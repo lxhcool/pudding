@@ -39,7 +39,7 @@ impl Target {
                 .unwrap_or_default()
                 .into(),
             show: SW_SHOWNORMAL.0,
-            requires_shell: false,
+            requires_shell: shell_checks_file(path),
         })
     }
 
@@ -71,7 +71,9 @@ impl Target {
             let flags = link
                 .cast::<IShellLinkDataList>()
                 .and_then(|data| data.GetFlags());
-            if !flags.is_ok_and(|flags| flags & SLDF_RUNAS_USER.0 as u32 == 0) {
+            if target.requires_shell || shell_checks_file(path)
+                || !flags.is_ok_and(|flags| flags & SLDF_RUNAS_USER.0 as u32 == 0)
+            {
                 target.requires_shell = true;
                 return Some(target);
             }
@@ -174,6 +176,31 @@ impl Target {
             DeleteProcThreadAttributeList(list);
             started
         }
+    }
+}
+
+// Explorer owns attachment warnings and elevation prompts. Preserve both the
+// original shortcut and its target when either needs the shell's launch checks.
+fn shell_checks_file(path: &str) -> bool {
+    path.starts_with(r"\\") || match std::fs::File::open(format!("{path}:Zone.Identifier")) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_downloaded_launcher_is_handed_to_explorer_for_security_ui() {
+        let file = std::env::temp_dir().join(format!("pudding-zone-{}.exe", std::process::id()));
+        std::fs::write(&file, []).unwrap();
+        let path = file.to_str().unwrap();
+        assert!(!Target::executable(path).unwrap().requires_shell);
+        std::fs::write(format!("{path}:Zone.Identifier"), b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+        assert!(Target::executable(path).unwrap().requires_shell);
+        std::fs::remove_file(file).unwrap();
     }
 }
 

@@ -17,6 +17,8 @@ use windows::{
 };
 
 pub const POPUP_GAP: f64 = 8.;
+pub const DARK_SURFACE_TINT: [u8; 4] = [24, 26, 31, 208];
+const MENU_TINT: [u8; 4] = DARK_SURFACE_TINT;
 pub const OPEN_DURATION: Duration = Duration::from_millis(185);
 pub const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const OPEN_OFFSET_UP: f32 = 12.;
@@ -71,7 +73,6 @@ impl Popup {
         width: f32,
         height: f32,
         scale: f32,
-        light: bool,
         status_tint: Option<[u8; 4]>,
     ) -> Result<Self> {
         let background = Window::new(
@@ -82,7 +83,7 @@ impl Popup {
         let foreground = Window::new(instance, title, WS_EX_LAYERED)?;
         let (w, h) = pixels(width, height, scale);
         let radius = if status_tint.is_some() { 14. } else { 12. };
-        let tint = status_tint.unwrap_or_else(|| menu_tint(light));
+        let tint = status_tint.unwrap_or(MENU_TINT);
         let glass = Glass::styled(background.0, w, h, radius * scale, tint).ok();
         if glass.is_some() {
             desktop::set_u32(background.0, DWMWA_WINDOW_CORNER_PREFERENCE, 1);
@@ -97,7 +98,7 @@ impl Popup {
             width,
             height,
             origin: POINT::default(),
-            light,
+            light: false,
             status_tint,
             embedded: false,
             slide_up: true,
@@ -110,12 +111,12 @@ impl Popup {
         instance: HINSTANCE,
         parent: HWND,
         bounds: [f32; 4],
-        height: f32,
+        [width, height]: [f32; 2],
         dpi: f32,
+        zoom: f32,
         light: bool,
     ) -> Result<Self> {
-        let width = 336.;
-        let scale = dpi * ((bounds[2] - bounds[0]) / width).min(1.0);
+        let scale = dpi * ((bounds[2] - bounds[0]) / width).min(zoom);
         let (w, h) = pixels(width, height - 38., scale);
         let origin = POINT {
             x: (bounds[0] * dpi).round() as i32,
@@ -186,7 +187,7 @@ impl Popup {
                 width,
                 pixels_high,
                 radius * self.scale,
-                self.status_tint.unwrap_or_else(|| menu_tint(self.light)),
+                self.status_tint.unwrap_or(MENU_TINT),
             )?;
         }
         self.canvas = canvas;
@@ -466,23 +467,15 @@ impl Popup {
     }
 
     pub fn surface(&mut self) -> Result<()> {
-        if self.embedded {
-            let bg = if self.light {
-                [255, 255, 255, 255]
-            } else {
-                [30, 30, 34, 255]
-            };
-            return self.canvas.begin(None, graphics::rgba_color(bg));
-        }
         self.canvas.begin(None, graphics::color(0, 0, 0, 0))?;
         let ink = if self.glass.is_some() {
             [0, 0, 0, 1]
         } else if let Some(tint) = self.status_tint {
             tint
         } else if self.light {
-            [248, 250, 253, 240]
+            [244, 247, 251, 244]
         } else {
-            [26, 28, 32, 230]
+            [24, 26, 31, 238]
         };
         let radius = self.radius();
         self.canvas.tile(
@@ -577,14 +570,6 @@ impl Popup {
         } else {
             [255, 255, 255, 28]
         }
-    }
-}
-
-fn menu_tint(light: bool) -> [u8; 4] {
-    if light {
-        [248, 250, 253, 176]
-    } else {
-        [22, 24, 28, 136]
     }
 }
 

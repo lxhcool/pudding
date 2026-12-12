@@ -14,7 +14,7 @@ internal partial class DockPage : UserControl
     {
         _runtime = runtime;
         InitializeComponent();
-        TaskbarHint.Text = $"启用 Dock 时隐藏系统原生任务栏，按 {WindowsTaskbar.RecoveryShortcut} 可随时恢复";
+        TaskbarHint.Text = $"恢复快捷键 {WindowsTaskbar.RecoveryShortcut}";
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)

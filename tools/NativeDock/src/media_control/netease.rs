@@ -248,6 +248,7 @@ impl Reader {
         }
         if let Some(track) = self.track.as_mut().filter(|track| track.id == id) {
             track.playing = playing.or(track.playing);
+            track.elapsed_ms=(position*1000.) as u64;
             let track = track.clone();
             self.fetch_artwork(id);
             return Some(track);
@@ -293,6 +294,7 @@ impl Reader {
             })
             .unwrap_or_default();
         let track = Track {
+            elapsed_ms:(position*1000.) as u64,
             id,
             title: title.into(),
             artist,

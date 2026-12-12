@@ -1,0 +1,12 @@
+name: Windows native
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup default stable-x86_64-pc-windows-msvc
+      - run: ./tools/NativeDock/Build.ps1 -Test
+      - run: ./tools/NativeDock/Build.ps1

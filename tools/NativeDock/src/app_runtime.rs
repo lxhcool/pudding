@@ -16,8 +16,9 @@ use windows::{
         UI::{
             Shell::{
                 ABE_BOTTOM, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA, NIF_ICON,
-                NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SHAppBarMessage,
-                Shell_NotifyIconW,
+                NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME,
+                NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SHAppBarMessage,
+                NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
             },
             WindowsAndMessaging::*,
         },
@@ -39,6 +40,7 @@ pub enum Feature {
     Dock,
     Lighting,
     Widgets,
+    Updates,
 }
 
 impl Feature {
@@ -48,6 +50,7 @@ impl Feature {
             Self::Dock => 1,
             Self::Lighting => 2,
             Self::Widgets => 3,
+            Self::Updates => 4,
         }
     }
 
@@ -57,6 +60,7 @@ impl Feature {
             1 => Some(Self::Dock),
             2 => Some(Self::Lighting),
             3 => Some(Self::Widgets),
+            4 => Some(Self::Updates),
             _ => None,
         }
     }
@@ -318,6 +322,23 @@ impl Tray {
         }
     }
 
+    pub fn notify_update(&self, version: &str) -> bool {
+        if !self.registered {
+            return false;
+        }
+        let mut data = self.data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
+        let title = format!("Pudding v{version} 可更新");
+        for (cell, ch) in data.szInfoTitle.iter_mut().zip(title.encode_utf16().take(63)) {
+            *cell = ch;
+        }
+        for (cell, ch) in data.szInfo.iter_mut().zip("点击查看更新日志并选择是否下载。".encode_utf16()) {
+            *cell = ch;
+        }
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+    }
+
     pub fn shell_restarted(&mut self, message: u32) -> bool {
         if message != self.taskbar_created || message == 0 {
             return false;
@@ -326,7 +347,7 @@ impl Tray {
         true
     }
 
-    pub fn context(&self, enabled: bool) -> u32 {
+    pub fn context(&self, enabled: bool, point: POINT) -> u32 {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return 0;
@@ -340,16 +361,23 @@ impl Tray {
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, 4, w!("退出 Pudding"));
-            let mut where_at = POINT::default();
-            let _ = GetCursorPos(&mut where_at);
+            let icon = NOTIFYICONIDENTIFIER {
+                cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: self.hwnd(),
+                uID: 1,
+                ..Default::default()
+            };
+            let exclude = Shell_NotifyIconGetRect(&icon).ok()
+                .filter(|r| (r.left..r.right).contains(&point.x) && (r.top..r.bottom).contains(&point.y))
+                .map(|r| TPMPARAMS { cbSize: size_of::<TPMPARAMS>() as u32, rcExclude: r });
             let _ = SetForegroundWindow(self.hwnd());
             let choice = TrackPopupMenuEx(
                 menu,
-                TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0,
-                where_at.x,
-                where_at.y,
+                TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0 | TPM_VERTICAL.0,
+                point.x,
+                point.y,
                 self.hwnd(),
-                None,
+                exclude.as_ref().map(std::ptr::from_ref),
             )
             .0 as u32;
             let _ = PostMessageW(Some(self.hwnd()), WM_NULL, WPARAM(0), LPARAM(0));

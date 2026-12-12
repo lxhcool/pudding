@@ -1,3 +1,4 @@
+mod lamp_cards;
 mod lighting_page;
 
 use crate::{
@@ -178,6 +179,7 @@ impl Device {
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
     Page(Page),
+    OpenLamp(usize),
     Edit(u32),
     Radio(u32),
     Night,
@@ -291,6 +293,7 @@ pub struct Panel {
     modules: u32,
     available_modules: u32,
     controls: Controls,
+    default_controls: Controls,
     choices: Vec<Device>,
     selected: Option<usize>,
     areas: Vec<ClickArea>,
@@ -333,7 +336,6 @@ impl Panel {
         instance: HINSTANCE,
         page: Page,
         scale: f32,
-        light: bool,
         work: RECT,
         anchor: POINT,
         settings: &Settings,
@@ -347,8 +349,7 @@ impl Panel {
             WIDTH,
             panel_height(page, modules, available, 0),
             scale,
-            light,
-            Some(settings.appearance.status_tint(light)),
+            Some(settings.appearance.status_tint()),
         )?;
         window.place_above(anchor, work, true);
         Self::mount(
@@ -364,7 +365,7 @@ impl Panel {
         light: bool,
         settings: &Settings,
     ) -> Result<Self> {
-        let window = Popup::embedded(instance, parent, bounds, 83., dpi, light)?;
+        let window = Popup::embedded(instance, parent, bounds, [WIDTH, 83.], dpi, 1., light)?;
         Self::mount(
             window,
             instance,
@@ -390,21 +391,10 @@ impl Panel {
         let modules = settings.preferences.quick_controls & 203;
         let scale = window.scale;
         let header_font = popup::font(13.5, scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
-        let center_font = popup::font(12., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        unsafe {
-            center_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        }
-        let right_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        unsafe {
-            right_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
-        }
+        let (fonts, center_font, right_font) = panel_text_formats(scale)?;
         let now = Instant::now();
         let mut panel = Self {
-            fonts: [
-                popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?,
-                popup::font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
-                popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
-            ],
+            fonts,
             header_font,
             center_font,
             right_font,
@@ -420,6 +410,7 @@ impl Panel {
             available_modules: available_modules(settings.preferences.lighting_enabled),
             state: snapshot,
             controls: settings.appearance.controls,
+            default_controls: settings.default_controls(),
             choices: Vec::new(),
             selected: None,
             areas: Vec::new(),
@@ -493,23 +484,51 @@ impl Panel {
     }
 
     fn resize(&mut self) -> Result<()> {
+        let grouped = self.page == Page::Lighting && self.light.grouped();
+        let (width, zoom) = self.host.filter(|_| grouped).map_or((WIDTH, 1.), |(_, b, _)| {
+            self.light.cards.desktop_size([b[2] - b[0], b[3] - b[1]])
+        });
         let height = if self.page == Page::Lighting {
-            self.light.height()
+            self.light.height(width)
         } else {
-            panel_height(self.page, self.modules, self.available_modules, self.choices.len())
+            let extra = if self.page == Page::Overview
+                && self.light.devices.len() == 2
+                && self.modules & self.available_modules & LIGHTING_MODULE != 0
+            {
+                52.
+            } else {
+                0.
+            };
+            panel_height(
+                self.page,
+                self.modules,
+                self.available_modules,
+                self.choices.len(),
+            ) + extra
         };
-        if (self.window.height - height).abs() <= 0.01 {
+        if (self.window.height - height).abs() <= 0.01 && (self.window.width - width).abs() <= 0.01
+        {
             return Ok(());
         }
-        if let Some((parent, bounds, dpi)) = self.host {
+        if let Some((parent, mut bounds, dpi)) = self.host {
+            if !grouped {
+                bounds[0] += 12.;
+                bounds[1] += 24.;
+                bounds[2] = (bounds[2] - 326.).max(bounds[0] + 1.);
+            }
+            let old_scale = self.window.scale;
             self.window = Popup::embedded(
                 self.instance,
                 parent,
                 bounds,
-                height,
+                [width, height],
                 dpi,
+                zoom,
                 self.window.light,
             )?;
+            if (old_scale - self.window.scale).abs() > 0.001 {
+                (self.fonts, self.center_font, self.right_font) = panel_text_formats(self.window.scale)?;
+            }
         } else {
             self.window.resize(height)?;
             self.window.place_above(self.anchor, self.work, true);
@@ -533,10 +552,17 @@ impl Panel {
         self.paint()
     }
     pub fn light_snapshot(&self) -> Option<&crate::lighting::Snapshot> {
-        self.light.snapshot.as_ref()
+        self.light
+            .snapshot
+            .as_ref()
+            .filter(|_| !self.light.grouped())
     }
     pub fn light_preview(&self) -> Option<crate::lighting::Snapshot> {
-        self.light.preview_snapshot()
+        if self.light.grouped() {
+            None
+        } else {
+            self.light.preview_snapshot()
+        }
     }
     pub fn light_height(&self) -> f32 {
         (self.window.height - self.window.top()) * self.window.scale
@@ -727,7 +753,7 @@ impl Panel {
     }
 
     pub fn scroll(&mut self, clicks: i32) -> Result<()> {
-        if self.page == Page::Lighting && self.light.scroll(clicks) {
+        if self.page == Page::Lighting && self.light.scroll(clicks, self.window.width) {
             self.paint()?;
             return Ok(());
         }
@@ -756,7 +782,7 @@ impl Panel {
         {
             let step = f64::from(steps);
             match index {
-                0 => self.controls.icon_size = (self.controls.icon_size + step * 2.).round().clamp(16., 48.),
+                0 => self.controls.set_size_percent(self.controls.dock_scale * 100. + step * 5.),
                 1 => self.controls.hover_scale = ((self.controls.hover_scale + step * 0.05) * 100.).round().clamp(100., 175.) / 100.,
                 _ => self.controls.bottom_gap = (self.controls.bottom_gap + step * 2.).round().clamp(0., 48.),
             }
@@ -823,7 +849,7 @@ impl Panel {
         if let Some(Hit::Appearance(index)) = hit {
             self.clear_input();
             let progress = match index {
-                0 => (self.controls.icon_size - 16.) / 32.,
+                0 => self.controls.dock_scale - 0.5,
                 1 => (self.controls.hover_scale - 1.) / 0.75,
                 _ => self.controls.bottom_gap / 48.,
             } as f32;
@@ -838,7 +864,16 @@ impl Panel {
             self.paint()?;
             return Ok(None);
         }
-        if matches!(hit, Some(Hit::Light(lighting_page::Hit::Adjust(_)))) {
+        if matches!(
+            hit,
+            Some(Hit::Light(
+                lighting_page::Hit::Adjust(_)
+                    | lighting_page::Hit::Card(
+                        _,
+                        lamp_cards::Action::Brightness | lamp_cards::Action::Temperature
+                    )
+            ))
+        ) {
             self.clear_input();
             self.user_drag_offset = 0.;
             self.user_drag = hit;
@@ -867,7 +902,7 @@ impl Panel {
                         .clamp(0., 1.),
                 );
                 match index {
-                    0 => self.controls.icon_size = (16. + position * 32.).round(),
+                    0 => self.controls.set_size_percent(50. + position * 100.),
                     1 => self.controls.hover_scale = (100. + position * 75.).round() / 100.,
                     _ => self.controls.bottom_gap = (position * 48.).round(),
                 }
@@ -877,8 +912,17 @@ impl Panel {
                 self.paint()?;
                 return Ok(Some(Change::Appearance(self.controls)));
             }
+            Some(Hit::Light(lighting_page::Hit::Card(key, action))) => {
+                self.light.cards.adjust(key, action, x, &self.window);
+                self.paint()?;
+            }
             Some(Hit::Light(lighting_page::Hit::Adjust(control))) => {
                 self.light.preview(control, x, y);
+                if let Some(value) = self.light.commit(control)
+                    && self.detail_lamp().is_some()
+                {
+                    self.send_detail_value(control.property(), value);
+                }
                 self.paint()?;
             }
             _ => {}
@@ -918,21 +962,8 @@ impl Panel {
         };
         let mut change = None;
         match hit {
-            Hit::Page(page) => {
-                self.clear_input();
-                self.light.clear_login();
-                self.light.picker = false;
-                self.light.editor = None;
-                self.page = page;
-                self.hover = None;
-                self.message = None;
-                self.selected = None;
-                self.last_detail_click = None;
-                self.offset = 0;
-                self.choices.clear();
-                self.scan();
-                self.resize()?;
-            }
+            Hit::Page(page) => self.open_page(page, None)?,
+            Hit::OpenLamp(key) => self.open_page(Page::Lighting, Some(key))?,
             Hit::Edit(flag) => {
                 self.modules ^= flag;
                 change = Some(Change::Modules(self.modules));
@@ -999,14 +1030,35 @@ impl Panel {
                 }
             }
             Hit::Defaults => {
-                let preview = Settings::new(std::path::PathBuf::new(), std::path::PathBuf::new());
-                self.controls = preview.appearance.controls;
+                self.controls = self.default_controls;
                 change = Some(Change::Appearance(self.controls));
             }
             Hit::Volume | Hit::Appearance(_) | Hit::Detail(_) | Hit::Night | Hit::Mute => {}
         }
         self.paint()?;
         Ok(change)
+    }
+
+    fn open_page(&mut self, page: Page, lamp: Option<usize>) -> Result<()> {
+        self.clear_input();
+        self.light.clear_login();
+        self.light.cards.focus(lamp);
+        self.light.details = false;
+        self.light.editor = None;
+        self.page = page;
+        self.hover = None;
+        self.message = None;
+        self.selected = None;
+        self.last_detail_click = None;
+        self.offset = 0;
+        self.choices.clear();
+        if lamp.is_some() {
+            self.overview_light = None;
+            self.light.cards.poll(false);
+        } else {
+            self.scan();
+        }
+        self.resize()
     }
 
     fn connect_selected(&mut self) {
@@ -1062,6 +1114,23 @@ impl Panel {
             return Ok(());
         }
         self.clear_input();
+        if let Some(lamp) = self.detail_lamp() {
+            use crate::lighting::controls::Change;
+            let change = match action {
+                Light::Power => lamp
+                    .view()
+                    .snapshot
+                    .and_then(|s| s.power())
+                    .map(|p| Change::Power(!p)),
+                Light::SeatSensing(enabled) => Some(Change::Seat(enabled)),
+                _ => None,
+            };
+            if let Some(change) = change {
+                lamp.change(change);
+                self.sync_detail(&lamp);
+                return Ok(());
+            }
+        }
         match action {
             Light::Power => {
                 if let Some(power) = self
@@ -1071,8 +1140,25 @@ impl Panel {
                     self.requested_power = Some(!power);
                     self.verify_power_at = None;
                     self.overview_light = None;
-                    crate::lighting::recipes::stop();
+                    if let Some(lamp) = &self.light.snapshot {
+                        recipes::stop(&lamp.device.id);
+                    }
                     self.submit_power();
+                }
+            }
+            Light::SeatSensing(enabled) => {
+                if self.task.is_none()
+                    && let Some((client, lamp)) = self.light.operation()
+                {
+                    self.message = Some("正在更新入座感应…");
+                    self.submit(move || {
+                        Reply::Light(
+                            client
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .set_seat_sensing(lamp, enabled),
+                        )
+                    });
                 }
             }
             Light::Tab(tab) => {
@@ -1094,33 +1180,28 @@ impl Panel {
             }
             Light::Scene(value) => self.write_light("mode", serde_json::json!(value)),
             Light::Refresh => self.discover_lights(),
-            Light::Picker => {
-                self.light.picker = !self.light.picker;
-                self.light.offset = 0;
+            Light::AllLights => {
+                self.light.details = false;
+                self.light.editor = None;
+                self.light.cards.poll(true);
+                self.hover = None;
+                self.message = None;
                 self.resize()?;
             }
-            Light::Select(index) => {
-                if self.task.is_none() {
-                    if let (Some(device), Some(client)) = (
-                        self.light.devices.get(index).cloned(),
-                        self.light.client.clone(),
-                    ) {
-                        let previous = self.light.snapshot.clone();
-                        let devices = self.light.devices.clone();
-                        self.light.picker = false;
-                        self.message = Some("正在读取灯具…");
-                        self.resize()?;
-                        self.submit(move || {
-                            let mut client =
-                                client.lock().unwrap_or_else(|error| error.into_inner());
-                            let result = client
-                                .open(device, previous)
-                                .inspect(|snapshot| client.save(devices, snapshot.clone()));
-                            Reply::Light(result)
-                        });
-                    }
+            Light::Card(key, lamp_cards::Action::Details) => {
+                if self.task.is_none()
+                    && let Some(lamp) = self.light.cards.lamp(key)
+                    && let Some(snapshot) = lamp.view().snapshot
+                {
+                    self.light.details = true;
+                    self.overview_light = None;
+                    self.verify_power_at = None;
+                    self.requested_power = None;
+                    self.message = self.light.complete(Ok(snapshot));
+                    self.resize()?;
                 }
             }
+            Light::Card(key, action) => self.light.cards.toggle(key, action),
             Light::Login => {
                 if let Some(directory) = crate::lighting::directory() {
                     self.light.login = Some(crate::lighting::auth::Session::start(directory));
@@ -1133,13 +1214,13 @@ impl Panel {
                 self.resize()?;
             }
             Light::NewRecipe | Light::EditRecipe(_) => {
-                if let Some(store) = &self.light.recipes {
+                if let (Some(store), Some(lamp)) = (&self.light.recipes, &self.light.snapshot) {
                     let row = if let Light::EditRecipe(index) = action {
                         Some(index)
                     } else {
                         None
                     };
-                    self.light.editor = Some(lighting_page::Editor::new(store, row));
+                    self.light.editor = Some(lighting_page::Editor::new(store, row, lamp));
                     self.resize()?;
                 }
             }
@@ -1229,7 +1310,9 @@ impl Panel {
                 }
             }
             Light::StopRecipe => {
-                recipes::stop();
+                if let Some(lamp) = &self.light.snapshot {
+                    recipes::stop(&lamp.device.id);
+                }
                 self.scan_light();
             }
             _ => {}
@@ -1237,12 +1320,60 @@ impl Panel {
         Ok(())
     }
 
+    fn detail_lamp(&self) -> Option<std::sync::Arc<crate::lighting::controls::Lamp>> {
+        if self.page != Page::Lighting || !self.light.details {
+            return None;
+        }
+        self.light
+            .cards
+            .by_device(&self.light.snapshot.as_ref()?.device.id)
+    }
+
+    fn sync_detail(&mut self, lamp: &crate::lighting::controls::Lamp) {
+        let view = lamp.view();
+        if let Some(snapshot) = view.snapshot {
+            self.light.complete(Ok(snapshot));
+        }
+        self.message = view.error.or(view.pending.then_some("正在同步…"));
+        if !view.online {
+            self.light
+                .complete(Err(view.error.unwrap_or("灯具暂时离线")));
+        }
+    }
+
+    fn send_detail_value(&self, name: &str, value: u32) -> bool {
+        use crate::lighting::controls::Change;
+        let Some(lamp) = self.detail_lamp() else {
+            return false;
+        };
+        let change = match name {
+            "brightness" => Change::Brightness(value),
+            "color-temperature" => Change::Temperature(value),
+            "color" => Change::Color(value),
+            "mode" => Change::Mode(value),
+            _ => return false,
+        };
+        lamp.change(change);
+        true
+    }
+
     fn write_light(&mut self, name: &'static str, value: serde_json::Value) {
+        if let Some(n) = value.as_u64().and_then(|v| u32::try_from(v).ok())
+            && self.send_detail_value(name, n)
+        {
+            if let Some(lamp) = self.detail_lamp() {
+                self.sync_detail(&lamp);
+            }
+            return;
+        }
         if self.task.is_some() {
             return;
         }
         if let Some((client, snapshot)) = self.light.operation() {
-            crate::lighting::recipes::stop();
+            if snapshot.writable(name).is_none() {
+                return;
+            }
+            crate::lighting::recipes::stop(&snapshot.device.id);
             self.message = Some("正在调节…");
             self.submit(move || {
                 Reply::Light(
@@ -1348,7 +1479,18 @@ impl Panel {
                 }
             }
         }
-        let mut changed = false;
+        let cards_visible = self.page == Page::Lighting && self.light.has_cards()
+            || self.page == Page::Overview
+                && self.light.devices.len() == 2
+                && self.modules & self.available_modules & LIGHTING_MODULE != 0;
+        let mut changed = cards_visible && self.light.cards.poll(false);
+        if changed
+            && self.user_drag.is_none()
+            && self.task.is_none()
+            && let Some(lamp) = self.detail_lamp()
+        {
+            self.sync_detail(&lamp);
+        }
         if self.hover.is_some() && self.user_drag.is_none() && self.volume_drag.is_none() {
             let mut cursor = POINT::default();
             if unsafe { GetCursorPos(&mut cursor) }.is_ok() && self.window.local(cursor).is_none() {
@@ -1546,7 +1688,25 @@ impl Panel {
                             }
                         }
                         Reply::LightList(result) => {
+                            if let Ok(saved) = &result {
+                                if self
+                                    .light
+                                    .snapshot
+                                    .as_ref()
+                                    .is_none_or(|lamp| lamp.device.id != saved.snapshot.device.id)
+                                {
+                                    self.requested_power = None;
+                                    self.verify_power_at = None;
+                                    self.clear_input();
+                                }
+                            }
+                            let focused = self.light.cards.focused();
                             self.message = self.light.complete_discovery(result);
+                            if focused.is_some() && self.light.cards.focused().is_none() {
+                                self.light.details = false;
+                                self.light.editor = None;
+                                self.page = Page::Overview;
+                            }
                             self.resize()?;
                             if !matches!(self.page, Page::Lighting | Page::Overview) {
                                 self.scan();
@@ -1585,6 +1745,8 @@ impl Panel {
             if self.page == Page::Overview && self.task.is_none() {
                 self.scan();
             } else if self.page == Page::Lighting
+                && self.light.devices.len() <= 1
+                && self.light.cards.focused().is_none()
                 && self.task.is_none()
                 && self
                     .light
@@ -1609,14 +1771,16 @@ impl Panel {
         match page {
             Page::Overview => {
                 self.read_sensors();
-                if self.modules & self.available_modules & LIGHTING_MODULE != 0 && self.light.needs_refresh() {
+                if self.modules & self.available_modules & LIGHTING_MODULE != 0
+                    && self.light.devices.len() <= 1
+                    && self.light.needs_refresh()
+                {
                     self.read_light_in_background();
                 }
             }
             Page::Lighting
-                if self.light.snapshot.is_none()
-                    && crate::lighting::directory()
-                        .is_some_and(|path| path.join("account.dat").is_file()) =>
+                if crate::lighting::directory()
+                    .is_some_and(|path| path.join("account.dat").is_file()) =>
             {
                 self.discover_lights()
             }
@@ -1694,10 +1858,18 @@ impl Panel {
     }
 
     fn discover_lights(&mut self) {
+        if self.light.cards.focused().is_some() {
+            self.light.cards.poll(true);
+            return;
+        }
         if self.task.is_some() {
             return;
         }
         if let Some(client) = self.light.client.clone() {
+            if self.light.grouped() {
+                self.light.cards.poll(true);
+            }
+            self.overview_light = None;
             let previous = self.light.snapshot.clone();
             self.submit(move || {
                 Reply::LightList(
@@ -1756,14 +1928,17 @@ impl Panel {
 
     fn paint(&mut self) -> Result<()> {
         self.areas.clear();
-        self.window.surface()?;
         if self.window.is_embedded() {
+            let (page, card) = crate::app_window::lighting_surfaces(self.window.light);
+            let backdrop = if self.light_snapshot().is_some() { card } else { page };
+            self.window.canvas.begin(None, crate::graphics::rgba_color(backdrop))?;
             let p = &self.window;
             let input = self.input_focus.is_some().then_some(self.input.as_slice());
             self.light.paint(
                 p,
                 &self.fonts,
                 &self.center_font,
+                &self.right_font,
                 &mut self.areas,
                 self.hover,
                 self.task.is_some(),
@@ -1774,6 +1949,7 @@ impl Panel {
             p.canvas.finish()?;
             return self.window.show();
         }
+        self.window.surface()?;
         // Pre-seed switch animations before borrowing self.window / self.fonts.
         let mut anim_values = HashMap::new();
         for (key, enabled) in [
@@ -1809,12 +1985,15 @@ impl Panel {
             _ => None,
         };
         let title_top = if detail_radio.is_some() { 9. } else { 11. };
-        p.text(
-            self.page.title(),
-            [title_left, title_top, RIGHT - 75., title_top + 24.],
-            normal,
-            &self.header_font,
-        );
+        let lamp_list_back = self.page == Page::Lighting && self.light.can_return_to_list();
+        if !lamp_list_back {
+            p.text(
+                self.page.title(),
+                [title_left, title_top, RIGHT - 75., title_top + 24.],
+                normal,
+                &self.header_font,
+            );
+        }
         if self.page == Page::Overview || self.page == Page::Editor {
             let next_page = if self.page == Page::Overview {
                 Page::Editor
@@ -1859,15 +2038,17 @@ impl Panel {
             area(&mut self.areas, edit_rect, edit_hit);
         } else {
             let header_y = if detail_radio.is_some() { 27. } else { 23. };
-            let back_rect = [12., header_y - 14., 40., header_y + 14.];
-            icon_button(
-                p,
-                back_rect,
-                self.hover == Some(Hit::Page(Page::Overview)),
-                self.pressed == Some(Hit::Page(Page::Overview)),
-            );
-            glyph(&self.icons, "Back", p, [26., header_y], 9.5, normal);
-            area(&mut self.areas, back_rect, Hit::Page(Page::Overview));
+            if !lamp_list_back {
+                let back_rect = [12., header_y - 14., 40., header_y + 14.];
+                icon_button(
+                    p,
+                    back_rect,
+                    self.hover == Some(Hit::Page(Page::Overview)),
+                    self.pressed == Some(Hit::Page(Page::Overview)),
+                );
+                glyph(&self.icons, "Back", p, [26., header_y], 9.5, normal);
+                area(&mut self.areas, back_rect, Hit::Page(Page::Overview));
+            }
             if self.page != Page::Dock {
                 let action = if self.page == Page::Lighting {
                     Hit::Light(lighting_page::Hit::Refresh)
@@ -1921,15 +2102,20 @@ impl Panel {
         match self.page {
             Page::Overview | Page::Editor => {
                 let edited = self.page == Page::Editor;
-                let toggle_modules: Vec<Module> = MODULES
+                let toggle_modules: Vec<_> = MODULES
                     .into_iter()
                     .filter(|module| {
                         self.available_modules & module.flag != 0
                             && (edited || (self.modules & module.flag != 0 && module.flag != 64))
                     })
+                    .flat_map(|module| {
+                        let pair = !edited
+                            && module.flag == LIGHTING_MODULE
+                            && self.light.devices.len() == 2;
+                        (0..if pair { 2 } else { 1 }).map(move |i| (module, pair.then_some(i)))
+                    })
                     .collect();
-                let show_volume =
-                    !edited && (self.available_modules & self.modules & 64 != 0);
+                let show_volume = !edited && (self.available_modules & self.modules & 64 != 0);
                 let mut y = 44.;
                 if !toggle_modules.is_empty() {
                     let row_h = if edited { 42. } else { 52. };
@@ -1937,15 +2123,26 @@ impl Panel {
                     card(p, [LEFT, y, RIGHT, y + card_h]);
                     let mut row_y = y + 4.;
                     let count = toggle_modules.len();
-                    for (idx, &module) in toggle_modules.iter().enumerate() {
+                    for (idx, &(module, lamp_index)) in toggle_modules.iter().enumerate() {
+                        let lamp = lamp_index
+                            .and_then(|i| self.light.cards.by_device(&self.light.devices[i].id));
+                        let lamp_view = lamp.as_ref().map(|lamp| lamp.view());
                         let row = [LEFT + 4., row_y + 2., RIGHT - 4., row_y + row_h - 2.];
-                        let page_hit = module.page.map(Hit::Page);
+                        let page_hit = lamp.as_ref().map(|lamp| Hit::OpenLamp(lamp.key))
+                            .or_else(|| module.page.map(Hit::Page));
                         let toggle = if edited {
                             Some(Hit::Edit(module.flag))
+                        } else if let Some(lamp) = &lamp {
+                            Some(Hit::Light(lighting_page::Hit::Card(
+                                lamp.key,
+                                lamp_cards::Action::Power,
+                            )))
                         } else {
                             match module.flag {
                                 1 | 2 => Some(Hit::Radio(module.flag)),
-                                LIGHTING_MODULE => Some(Hit::Light(lighting_page::Hit::Power)),
+                                LIGHTING_MODULE if self.light.devices.len() <= 1 => {
+                                    Some(Hit::Light(lighting_page::Hit::Power))
+                                }
                                 8 => Some(Hit::Night),
                                 _ => None,
                             }
@@ -1963,6 +2160,23 @@ impl Panel {
                         let center = row_y + row_h / 2.;
                         let (subtitle, on) = if edited {
                             ("".to_string(), Some(self.modules & module.flag != 0))
+                        } else if let Some(view) = &lamp_view {
+                            let power = view.snapshot.as_ref().and_then(|s| s.power());
+                            let label = if let Some(error) = view.error {
+                                error.to_string()
+                            } else if view.pending {
+                                "正在同步…".into()
+                            } else if !view.online {
+                                "正在读取…".into()
+                            } else if power == Some(true) {
+                                view.snapshot
+                                    .as_ref()
+                                    .and_then(|s| s.number("brightness"))
+                                    .map_or_else(|| "已开启".into(), |n| format!("亮度 {n}%"))
+                            } else {
+                                "已关闭".into()
+                            };
+                            (label, power)
                         } else {
                             match module.flag {
                                 1 | 2 | 8 if !self.state.loaded => ("读取中…".into(), None),
@@ -1981,7 +2195,10 @@ impl Panel {
                         };
                         badge(p, &self.icons, module.glyph, center, on.unwrap_or(false));
                         let cut = if edited { center - 11. } else { center - 17.5 };
-                        p.text(module.name, [64., cut, 224., cut + 22.], normal, primary);
+                        let name = lamp
+                            .as_ref()
+                            .map_or(module.name, |lamp| lamp.device.display_name());
+                        p.text(name, [64., cut, RIGHT - 80., cut + 22.], normal, primary);
                         if !subtitle.is_empty() {
                             p.text(
                                 &subtitle,
@@ -2007,7 +2224,11 @@ impl Panel {
                         } else {
                             module.flag
                         };
-                        let anim = anim_values.get(&anim_key).copied().unwrap_or(0.);
+                        let anim = if lamp.is_some() {
+                            f32::from(on == Some(true))
+                        } else {
+                            anim_values.get(&anim_key).copied().unwrap_or(0.)
+                        };
                         if let Some(action) = toggle {
                             switch_animated(
                                 p,
@@ -2021,7 +2242,9 @@ impl Panel {
                             if on.is_some()
                                 && (edited
                                     || module.flag != LIGHTING_MODULE
-                                    || self.light.can_toggle())
+                                    || lamp_view
+                                        .as_ref()
+                                        .map_or_else(|| self.light.can_toggle(), |v| v.online))
                             {
                                 let target = if edited {
                                     row
@@ -2030,8 +2253,6 @@ impl Panel {
                                 };
                                 area(&mut self.areas, target, action);
                             }
-                        } else if module.flag == LIGHTING_MODULE && !edited {
-                            switch_animated(p, sw_x, center, None, anim, false, false);
                         }
                         if idx + 1 < count {
                             p.tile(
@@ -2076,9 +2297,9 @@ impl Panel {
                 card(p, [LEFT, 44., RIGHT, 208.]);
                 for (index, (label, value, progress)) in [
                     (
-                        "图标大小",
-                        format!("{:.0} px", self.controls.icon_size),
-                        (self.controls.icon_size - 16.) / 32.,
+                        "Dock 大小",
+                        format!("{:.0}%", self.controls.dock_scale * 100.),
+                        self.controls.dock_scale - 0.5,
                     ),
                     (
                         "悬停放大",
@@ -2155,6 +2376,7 @@ impl Panel {
                     p,
                     &self.fonts,
                     &self.center_font,
+                    &self.right_font,
                     &mut self.areas,
                     self.hover,
                     self.task.is_some(),
@@ -2495,6 +2717,21 @@ fn accent_hi(light: bool) -> [u8; 4] {
     } else {
         [52, 211, 153, 255]
     }
+}
+
+fn panel_text_formats(scale: f32) -> Result<([IDWriteTextFormat; 3], IDWriteTextFormat, IDWriteTextFormat)> {
+    let fonts = [
+        popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?,
+        popup::font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+        popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+    ];
+    let center = popup::font(12., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+    let right = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+    unsafe {
+        center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+    }
+    Ok((fonts, center, right))
 }
 
 fn card(p: &Popup, bounds: [f32; 4]) {

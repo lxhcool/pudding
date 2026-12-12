@@ -474,7 +474,7 @@ pub struct Tile {
 }
 
 impl Tile {
-    fn new(app: App) -> Self {
+    pub(crate) fn new(app: App) -> Self {
         Self {
             app,
             windows: Vec::new(),
@@ -743,6 +743,10 @@ fn wegame_webhelper_host(image: &str) -> Option<String> {
     }
     let client = folder.parent()?.join("wegame.exe");
     client.is_file().then(|| client.to_string_lossy().into_owned())
+}
+
+pub(crate) fn is_wegame(image: &str) -> bool {
+    file_name(image).is_some_and(|name| name.eq_ignore_ascii_case("wegame.exe"))
 }
 
 fn steam_webhelper_host(image: &str) -> Option<String> {
@@ -1050,6 +1054,9 @@ fn background_apps(registered: &[App]) -> Vec<App> {
     pin_catalog::background_entries(registered, &running)
 }
 
+// Keep enough source pixels for the Dock at high DPI and its largest hover size.
+const DOCK_ICON_SOURCE_PX: i32 = 256;
+
 pub struct Icon(pub HICON);
 
 impl Drop for Icon {
@@ -1064,25 +1071,33 @@ pub fn icon(tile: &Tile) -> Icon {
     if tile.app.id == RECYCLE_ID {
         return recycle_icon();
     }
-    let registered = tile.app.launch_item.starts_with("shell:AppsFolder\\");
-    let packaged = registered
-        && tile
-            .app
-            .id
-            .split_once('!')
-            .is_some_and(|(family, _)| family.contains('_'));
-    if registered
-        && let Ok(item) = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(
-            &HSTRING::from(&tile.app.launch_item), None::<&windows::Win32::System::Com::IBindCtx>) }
-        && let Some(source) = if packaged { pin_catalog::package_logo(&item) } else { pin_catalog::best_shortcut(&item) }
-        && let Some(icon) = launcher_icon(&source, &tile.app.launch_item, tile.app.image_path.as_deref())
+    let packaged = tile.app.id.split_once('!').is_some_and(|(family, _)| family.contains('_'));
+    let explorer = tile.app.id.eq_ignore_ascii_case("Microsoft.Windows.Explorer");
+    if explorer
+        && let Some(path) = system_command_image("explorer.exe")
+        && let Some(icon) = path.to_str().and_then(file_icon)
     {
         return icon;
     }
-    if packaged && let Some(icon) = file_icon(&tile.app.launch_item) {
+    // The default pins (including previously saved copies) launch by command name.
+    // Their actual artwork belongs to the registered application.
+    let registered = if tile.app.launch_item.starts_with("shell:AppsFolder\\") {
+        Some(tile.app.launch_item.clone())
+    } else {
+        (packaged || explorer).then(|| format!("shell:AppsFolder\\{}", tile.app.id))
+    };
+    if let Some(path) = &registered
+        && let Ok(item) = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem2>(
+            &HSTRING::from(path), None::<&windows::Win32::System::Com::IBindCtx>) }
+        && let Some(source) = if packaged { pin_catalog::package_logo(&item) } else { pin_catalog::best_shortcut(&item) }
+        && let Some(icon) = launcher_icon(&source, path, tile.app.image_path.as_deref())
+    {
         return icon;
     }
-    if registered
+    if (packaged || explorer) && let Some(icon) = registered.as_deref().and_then(file_icon) {
+        return icon;
+    }
+    if registered.is_some()
         && let Some(icon) = tile
             .windows
             .iter()
@@ -1091,8 +1106,17 @@ pub fn icon(tile: &Tile) -> Icon {
     {
         return icon;
     }
+    let launch = executable_launch_path(&tile.app.launch_item);
+    if Path::new(launch).extension().is_some_and(|ext|
+        ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
+        && let Some(icon) = launcher_icon(launch, launch, tile.app.image_path.as_deref())
+    {
+        return icon;
+    }
+    let system_image = system_command_image(launch);
     for source in [
-        Some(tile.app.launch_item.as_str()),
+        system_image.as_ref().and_then(|path| path.to_str()),
+        Some(launch),
         tile.app.image_path.as_deref(),
     ]
     .into_iter()
@@ -1103,22 +1127,53 @@ pub fn icon(tile: &Tile) -> Icon {
             return icon;
         }
     }
-    Icon(tile.windows.first().map_or(HICON::default(), |window| {
-        desktop::window_icon(window.handle)
-    }))
+    tile.windows.iter().filter(|win| win.valid())
+        .map(|win| Icon(desktop::window_icon(win.handle)))
+        .find(|icon| crate::graphics::has_icon_artwork(icon.0))
+        .unwrap_or(Icon(HICON::default()))
+}
+
+fn system_command_image(command: &str) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+    let path = Path::new(command);
+    if path.file_name()? != command || !path.extension()?.eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let mut dir = [0u16; 260];
+    let len = unsafe {
+        if command.eq_ignore_ascii_case("explorer.exe") {
+            GetWindowsDirectoryW(Some(&mut dir))
+        } else {
+            GetSystemDirectoryW(Some(&mut dir))
+        }
+    } as usize;
+    if len == 0 || len >= dir.len() { return None; }
+    let path = Path::new(&String::from_utf16_lossy(&dir[..len])).join(command);
+    path.is_file().then_some(path)
 }
 
 pub fn file_icon(source: &str) -> Option<Icon> {
-    let source: Vec<u16> = source.encode_utf16().chain([0]).collect();
-    let path = PCWSTR(source.as_ptr());
-    if let Some(icon) = item_icon(path) {
+    let extension = Path::new(source).extension().and_then(|ext| ext.to_str()).unwrap_or("");
+    if extension.eq_ignore_ascii_case("ico")
+        && let Some(icon) = resource_icon(source, 0).filter(|icon| crate::graphics::has_icon_artwork(icon.0))
+    {
+        return Some(icon);
+    }
+    let wide = HSTRING::from(source);
+    let path = PCWSTR(wide.as_ptr());
+    if let Some(icon) = item_icon(path).filter(|icon| crate::graphics::has_icon_artwork(icon.0)) {
+        return Some(icon);
+    }
+    if extension.eq_ignore_ascii_case("exe")
+        && let Some(icon) = resource_icon(source, 0).filter(|icon| crate::graphics::has_icon_artwork(icon.0))
+    {
         return Some(icon);
     }
     let mut info = SHFILEINFOW::default();
     let icon_flags = SHGFI_ICON | SHGFI_LARGEICON;
     unsafe {
         let mut item = std::ptr::null_mut();
-        let used = if SHParseDisplayName(PCWSTR(source.as_ptr()), None, &mut item, 0, None).is_ok()
+        let used = if SHParseDisplayName(path, None, &mut item, 0, None).is_ok()
         {
             let used = SHGetFileInfoW(
                 PCWSTR(item.cast()),
@@ -1131,7 +1186,7 @@ pub fn file_icon(source: &str) -> Option<Icon> {
             used
         } else {
             SHGetFileInfoW(
-                PCWSTR(source.as_ptr()),
+                path,
                 FILE_FLAGS_AND_ATTRIBUTES(0),
                 Some(&mut info),
                 size_of::<SHFILEINFOW>() as u32,
@@ -1139,6 +1194,7 @@ pub fn file_icon(source: &str) -> Option<Icon> {
             )
         };
         (used != 0 && !info.hIcon.is_invalid()).then_some(Icon(info.hIcon))
+            .filter(|icon| crate::graphics::has_icon_artwork(icon.0))
     }
 }
 
@@ -1148,8 +1204,8 @@ pub fn launcher_icon(source: &str, launch: &str, image: Option<&str>) -> Option<
     if ext.eq_ignore_ascii_case("png") {
         return std::fs::read(source).ok()
             .filter(|data| data.starts_with(b"\x89PNG\r\n\x1a\n"))
-            .and_then(|data| unsafe { CreateIconFromResourceEx(&data, true, 0x30000, 64, 64, LR_DEFAULTCOLOR) }.ok())
-            .map(Icon).filter(visible).or_else(|| file_icon(launch).filter(visible));
+            .and_then(|data| unsafe { CreateIconFromResourceEx(&data, true, 0x30000, 0, 0, LR_DEFAULTCOLOR) }.ok())
+            .map(Icon).filter(visible).or_else(|| file_icon(launch));
     }
     if ext.eq_ignore_ascii_case("url") {
         use windows::Win32::System::WindowsProgramming::{GetPrivateProfileIntW, GetPrivateProfileStringW};
@@ -1162,7 +1218,7 @@ pub fn launcher_icon(source: &str, launch: &str, image: Option<&str>) -> Option<
         if let Some(icon) = resource_icon(&location, index as i32).filter(visible) {
             return Some(icon);
         }
-        return image.and_then(file_icon).filter(visible);
+        return image.and_then(file_icon);
     }
     if ext.eq_ignore_ascii_case("lnk") {
         let mut info = SHFILEINFOW::default();
@@ -1173,16 +1229,19 @@ pub fn launcher_icon(source: &str, launch: &str, image: Option<&str>) -> Option<
             return Some(icon);
         }
     }
-    file_icon(source).filter(visible)
-        .or_else(|| image.filter(|p| *p != source).and_then(file_icon).filter(visible))
-        .or_else(|| (launch != source).then(|| file_icon(launch)).flatten().filter(visible))
+    file_icon(source)
+        .or_else(|| image.filter(|p| *p != source).and_then(file_icon))
+        .or_else(|| (launch != source).then(|| file_icon(launch)).flatten())
 }
 
 fn resource_icon(location: &str, index: i32) -> Option<Icon> {
     let path = Path::new(location);
     if !path.is_absolute() || !path.is_file() { return None }
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ico")) {
-        let handle = unsafe { LoadImageW(None, &HSTRING::from(location), IMAGE_ICON, 64, 64, LR_LOADFROMFILE) }.ok()?;
+        let handle = unsafe { LoadImageW(
+                None, &HSTRING::from(location), IMAGE_ICON, DOCK_ICON_SOURCE_PX, DOCK_ICON_SOURCE_PX,
+                LR_LOADFROMFILE,
+            ) }.ok()?;
         Some(Icon(HICON(handle.0)))
     } else {
         shortcut_icon(location, index)
@@ -1192,7 +1251,11 @@ fn resource_icon(location: &str, index: i32) -> Option<Icon> {
 pub fn shortcut_icon(source: &str, index: i32) -> Option<Icon> {
     let source: Vec<_> = source.encode_utf16().chain([0]).collect();
     let mut icon = HICON::default();
-    let count = unsafe { ExtractIconExW(PCWSTR(source.as_ptr()), index, None, Some(&mut icon), 1) };
+    let path = PCWSTR(source.as_ptr());
+    if unsafe { SHDefExtractIconW(path, index, 0, Some(&mut icon), None, DOCK_ICON_SOURCE_PX as u32) }.is_ok() && !icon.is_invalid() {
+        return Some(Icon(icon));
+    }
+    let count = unsafe { ExtractIconExW(path, index, Some(&mut icon), None, 1) };
     (count == 1 && !icon.is_invalid()).then_some(Icon(icon))
 }
 
@@ -1231,7 +1294,7 @@ fn item_icon(path: PCWSTR) -> Option<Icon> {
         let factory: IShellItemImageFactory = SHCreateItemFromParsingName(path, None).ok()?;
         let bitmap = factory
             .GetImage(
-                SIZE { cx: 96, cy: 96 },
+                SIZE { cx: DOCK_ICON_SOURCE_PX, cy: DOCK_ICON_SOURCE_PX },
                 SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0),
             )
             .ok()?;
@@ -1281,6 +1344,12 @@ pub fn recycle_icon() -> Icon {
     } else {
         SIID_RECYCLERFULL
     };
+    if unsafe { SHGetStockIconInfo(kind, SHGSI_ICONLOCATION, &mut info) }.is_ok()
+        && let Some(icon) = resource_icon(&string(&info.szPath), info.iIcon)
+            .filter(|icon| crate::graphics::has_icon_artwork(icon.0))
+    {
+        return icon;
+    }
     Icon(
         unsafe { SHGetStockIconInfo(kind, SHGSI_ICON | SHGSI_LARGEICON, &mut info) }
             .map_or(HICON::default(), |()| info.hIcon),
@@ -1373,7 +1442,42 @@ pub fn chat_tray_labels(app: &App) -> Option<&'static [&'static str]> {
     }
 }
 
-pub fn activate_running(tile: &Tile, toggle: bool) -> bool {
+fn wechat_main_class(class: &str, title: &str) -> bool {
+    matches!(class, "WeChatMainWndForPC" | "WeixinMainWndForPC")
+        || (class.strip_prefix("Qt").and_then(|rest| rest.strip_suffix("QWindowIcon"))
+            .is_some_and(|version| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+            && ["微信", "WeChat", "Weixin"].iter().any(|name| title.eq_ignore_ascii_case(name)))
+}
+
+fn wechat_image(app: &App) -> Option<&str> {
+    resident::image(app).filter(|path| file_name(path).is_some_and(|exe|
+        exe.eq_ignore_ascii_case("Weixin.exe") || exe.eq_ignore_ascii_case("WeChat.exe")))
+}
+
+fn wechat_main(window: &OpenWindow, image: &str) -> bool {
+    if !same(window.image.as_deref(), Some(image)) || !window.valid()
+        || unsafe { GetWindow(window.handle, GW_OWNER) }.is_ok() {
+        return false;
+    }
+    let mut class = [0u16; 96];
+    unsafe { GetClassNameW(window.handle, &mut class) };
+    wechat_main_class(&string(&class), &window.title)
+}
+
+fn restore_wechat(app: &App) -> bool {
+    let Some(image) = wechat_image(app) else { return false };
+    let windows = snapshot(true, false);
+    let mut candidates = windows.iter().filter(|window| wechat_main(window, image));
+    let Some(main) = candidates.next() else { return false };
+    if candidates.next().is_some() { return false; }
+    if main.visible() {
+        focus_main_window(main.handle, main.owner)
+    } else {
+        reveal_main_window(main.handle, main.owner)
+    }
+}
+
+pub fn activate_running(tile: &Tile, toggle: bool, launches: &mut Launches) -> bool {
     let foreground = unsafe { GetForegroundWindow() };
     let mut windows = tile.windows.iter().filter(|window| window.visible());
     if let Some(active) = windows.clone().find(|window| {
@@ -1384,7 +1488,10 @@ pub fn activate_running(tile: &Tile, toggle: bool) -> bool {
         }
         return true;
     }
-    windows.next().is_some_and(|window| desktop::activate(window.handle))
+    if let Some(image) = wechat_image(&tile.app) {
+        return windows.find(|window| wechat_main(window, image)).is_some_and(|window| launches.focus(window));
+    }
+    windows.next().is_some_and(|window| launches.focus(window))
 }
 
 #[derive(Default)]
@@ -1405,8 +1512,9 @@ fn confirm_reopened_window(app: &App) -> windows::core::Result<AppLaunch> {
     // Tray invocation and Steam's open command acknowledge dispatch before their UI is ready.
     for delay in [0, 80, 160, 320, 640, 800] {
         thread::sleep(std::time::Duration::from_millis(delay));
-        if snapshot(false, true).iter().any(|w| matches_window(app, w)
-            && w.visible() && !unsafe { IsIconic(w.handle).as_bool() })
+        let windows = snapshot(false, true);
+        if let Some(window) = windows.iter().find(|w| matches_window(app, w) && w.visible())
+            && focus_main_window(window.handle, window.owner)
         {
             return Ok(AppLaunch::default());
         }
@@ -1414,17 +1522,60 @@ fn confirm_reopened_window(app: &App) -> windows::core::Result<AppLaunch> {
     Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "应用尚未显示窗口"))
 }
 
-fn reveal_main_window(window: &OpenWindow) -> bool {
-    if !window.valid() || !unsafe { ShowWindowAsync(window.handle, SW_SHOW) }.as_bool() {
-        return false;
-    }
-    for delay in [0, 20, 50, 100] {
+fn focus_main_window(hwnd: HWND, pid: u32) -> bool {
+    let previous = unsafe { GetForegroundWindow() };
+    for delay in [0, 20, 50, 100, 150] {
         thread::sleep(std::time::Duration::from_millis(delay));
-        if window.visible() && desktop::activate(window.handle) {
+        if owner(hwnd) != pid {
+            return false;
+        }
+        if desktop::is_foreground(hwnd) {
             return true;
         }
+        let foreground = unsafe { GetForegroundWindow() };
+        if !foreground.0.is_null() && foreground != previous && owner(foreground) != pid {
+            return false;
+        }
+        desktop::activate(hwnd);
     }
-    false
+    owner(hwnd) == pid && desktop::is_foreground(hwnd)
+}
+
+fn reveal_main_window(hwnd: HWND, pid: u32) -> bool {
+    if owner(hwnd) != pid {
+        return false;
+    }
+    // Restore visibility on the owning UI thread, then activate the actual
+    // window (or its modal dialog) once it is ready to receive focus.
+    unsafe { let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE); }
+    focus_main_window(hwnd, pid)
+}
+
+fn reopen_wegame(app: &App, client: &str) -> windows::core::Result<AppLaunch> {
+    let windows = snapshot(false, true);
+    if let Some(window) = windows.iter().find(|w| matches_window(app, w) && w.visible()) {
+        if focus_main_window(window.handle, window.owner) {
+            return Ok(AppLaunch::default());
+        }
+    } else {
+        // A hidden Chromium host can display a black surface until WeGame
+        // reopens its interface. Let the registered tray command do that.
+        if let Some(native) = snapshot(true, false).into_iter()
+            .find(|w| same(w.image.as_deref(), Some(client)) && w.valid())
+        {
+            let _ = unsafe { AllowSetForegroundWindow(native.owner) };
+        }
+        if crate::tray_overflow::invoke_registered_app(app)
+            && let Ok(reopened) = confirm_reopened_window(app)
+        {
+            return Ok(reopened);
+        }
+    }
+    // WeGame's launcher hands the request to its existing instance. Use it
+    // when the tray icon is missing or its callback did not restore the UI.
+    let launched = launch_app(app)?;
+    confirm_reopened_window(app)?;
+    Ok(launched)
 }
 
 fn reopen_steam(app: &App, client: &str) -> windows::core::Result<AppLaunch> {
@@ -1435,7 +1586,7 @@ fn reopen_steam(app: &App, client: &str) -> windows::core::Result<AppLaunch> {
     });
     if let Some(library) = library
         && !library.visible()
-        && reveal_main_window(&library)
+        && reveal_main_window(library.handle, library.owner)
     {
         return Ok(AppLaunch::default());
     }
@@ -1451,6 +1602,24 @@ fn reopen_steam(app: &App, client: &str) -> windows::core::Result<AppLaunch> {
 }
 
 pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<AppLaunch> {
+    if (reopen_background || app.id.starts_with(crate::tray_overflow::PIN_PREFIX)) && restore_wechat(app) {
+        return Ok(AppLaunch::default());
+    }
+    if reopen_background && !app.launch_item.starts_with(crate::tray_overflow::PIN_PREFIX)
+        && let Some(client) = resident::image(app).filter(|path| is_wegame(path))
+    {
+        return reopen_wegame(app, client);
+    }
+    if (reopen_background || app.id.starts_with(crate::tray_overflow::PIN_PREFIX))
+        && !app.launch_item.starts_with(crate::tray_overflow::PIN_PREFIX)
+        && let Some(path) = resident::image(app).filter(|p| crate::media_control::is_netease(p))
+        && let Some((window, pid)) = desktop::player()
+        && process_image(pid).is_some_and(|image| image.eq_ignore_ascii_case(path))
+    {
+        if desktop::activate(window) || reveal_main_window(window, pid) {
+            return Ok(AppLaunch::default());
+        }
+    }
     if app.id.starts_with(crate::tray_overflow::PIN_PREFIX) {
         match crate::tray_overflow::invoke_pinned(app) {
             Some(true) => return Ok(AppLaunch::default()),
@@ -1465,7 +1634,7 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
     }
     let windows = snapshot(false, true);
     let existing = windows.iter().find(|w| matches_window(app, w) && w.visible());
-    if existing.is_some_and(|window| desktop::activate(window.handle)) {
+    if existing.is_some_and(|window| focus_main_window(window.handle, window.owner)) {
         return Ok(AppLaunch::default());
     }
     if let Some(client) = resident::image(app)
@@ -1484,7 +1653,7 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
             return confirm_reopened_window(app);
         }
         if let Some(window) = snapshot(false, true).iter().find(|window| matches_window(app, window) && window.visible())
-            && desktop::activate(window.handle)
+            && focus_main_window(window.handle, window.owner)
         {
             return Ok(AppLaunch::default());
         }
@@ -1498,11 +1667,11 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
         }
         return launch_app(app);
     }
-    if crate::tray_overflow::invoke_registered_app(app) {
-        return Ok(AppLaunch::default());
-    }
     if existing.is_some_and(OpenWindow::visible) {
         return Err(windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "窗口未能切换到前台"));
+    }
+    if crate::tray_overflow::invoke_registered_app(app) {
+        return Ok(AppLaunch::default());
     }
     // Some clients have no tray command. Require one unowned application window
     // with a normal frame; helpers may share its process and caption.
@@ -1520,7 +1689,7 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
             && unsafe { GetWindow(w.handle, GW_OWNER) }.is_err()
     });
     if let Some(window) = candidates.next() && candidates.next().is_none() {
-        return reveal_main_window(window).then(AppLaunch::default).ok_or_else(|| {
+        return reveal_main_window(window.handle, window.owner).then(AppLaunch::default).ok_or_else(|| {
             windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "窗口未能切换到前台")
         });
     }
@@ -1531,6 +1700,23 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
 pub struct Launches(HashMap<String, Receiver<Option<AppLaunch>>>);
 
 impl Launches {
+    pub fn focus(&mut self, window: &OpenWindow) -> bool {
+        if !window.visible() {
+            return false;
+        }
+        // Use the user's click immediately. If restoration is asynchronous,
+        // confirm the same window instead of launching or toggling the app again.
+        desktop::activate(window.handle);
+        if desktop::is_foreground(window.handle) {
+            return true;
+        }
+        let handle = window.handle.0 as usize;
+        let pid = window.owner;
+        self.submit(format!("focus:{pid}:{handle}"), move || {
+            focus_main_window(HWND(handle as *mut _), pid)
+        })
+    }
+
     pub fn submit(&mut self, key: String, open: impl FnOnce() -> bool + Send + 'static) -> bool {
         self.submit_app(key, move || open().then(AppLaunch::default))
     }
@@ -1600,6 +1786,7 @@ pub fn launch(
             .GetItemObject(SVGIO_BACKGROUND)?;
         let folder: IShellFolderViewDual = dispatch.cast()?;
         let application: IShellDispatch2 = folder.Application()?.cast()?;
+        let _ = CoAllowSetForegroundWindow(&application, None);
         application.ShellExecute(
             &BSTR::from(item),
             &VARIANT::from(args),
@@ -1657,6 +1844,58 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
 mod launch_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn default_system_pins_have_visible_artwork_without_an_open_window() {
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        for (id, name, command) in [
+            ("Microsoft.Windows.Explorer", "文件资源管理器", "explorer.exe"),
+            ("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", "记事本", "notepad.exe"),
+            ("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", "计算器", "calc.exe"),
+        ] {
+            let actual = icon(&Tile::new(App::new(id, name, command)));
+            assert!(crate::graphics::has_icon_artwork(actual.0), "{command}");
+        }
+        unsafe { RoUninitialize() };
+    }
+
+    #[test]
+    fn shortcut_resources_supply_large_artwork_for_scaled_dock_tiles() {
+        // File icon extraction uses Shell COM services, as on the native Dock thread.
+        unsafe { RoInitialize(RO_INIT_SINGLETHREADED) }.unwrap();
+        let _apartment = crate::Apartment;
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/Pudding.ico").canonicalize().unwrap();
+        let explorer = system_command_image("explorer.exe").unwrap();
+        for icon in [
+            shortcut_icon(file.to_str().unwrap(), 0).expect("Pudding icon resource"),
+            file_icon(explorer.to_str().unwrap()).expect("File Explorer executable artwork"),
+            recycle_icon(),
+        ] {
+            assert!(crate::graphics::has_icon_artwork(icon.0));
+            assert_icon_source_size(icon);
+        }
+    }
+
+    fn assert_icon_source_size(icon: Icon) {
+        let mut info = ICONINFO::default();
+        unsafe {
+            GetIconInfo(icon.0, &mut info).unwrap();
+            let mut bitmap = BITMAP::default();
+            let size = GetObjectW(info.hbmColor.into(), size_of::<BITMAP>() as i32,
+                Some((&mut bitmap as *mut BITMAP).cast()));
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DeleteObject(info.hbmColor.into());
+            assert!(size > 0 && bitmap.bmWidth >= 128 && bitmap.bmHeight >= 128, "{:?}x{:?}", bitmap.bmWidth, bitmap.bmHeight);
+        }
+    }
+
+    #[test]
+    fn wechat_restore_distinguishes_main_windows_from_tray_and_auxiliary_windows() {
+        assert!(wechat_main_class("WeChatMainWndForPC", "WeChat"));
+        assert!(wechat_main_class("Qt51514QWindowIcon", "微信"));
+        assert!(!wechat_main_class("Qt51514WxTrayIconMessageWindowClass", "微信"));
+        assert!(!wechat_main_class("Qt51514QWindowIcon", "聊天记录"));
+    }
 
     #[test]
     fn catalog_artwork_uses_the_logo_and_the_url_shortcuts_declared_icon() {

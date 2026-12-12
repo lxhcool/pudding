@@ -1,0 +1,82 @@
+[
+  {
+    "version": "0.1.319",
+    "date": "2026-12-12",
+    "notes": ["搜索移到开始按钮旁。点击放大镜或使用全局快捷键可直接输入，支持按应用、设置和文件筛选。可在快捷工具设置中隐藏图标。"],
+    "notes_en": ["Search now sits beside Start. Click the magnifier or use your hotkey to search apps, settings and files. Hide the button under Quick Tools."]
+  },
+  {
+    "version": "0.1.318",
+    "date": "2026-12-12",
+    "notes": [
+      "新增可选的 Dock 模块、全局搜索快捷键、Everything 搜索和多屏设置。",
+      "加入场景、文件暂存、剪贴板工具、桌面信息组件、主题分享和配置备份。",
+      "首次打开可选择保留任务栏。快捷工具收在同一个弹窗内，Dock 上的四格按钮可以隐藏。"
+    ],
+    "notes_en": [
+      "Added optional Dock modules, search hotkeys, Everything search and monitor settings.",
+      "Added scenes, file shelf, clipboard tools, desktop widgets, theme sharing and backups.",
+      "New users can keep the Windows taskbar. Quick tools share one flyout with a single optional Dock button."
+    ]
+  },
+  {
+    "version": "0.1.317",
+    "date": "2026-12-11",
+    "notes": ["修复「版本与更新」的日志停留在旧版本的问题。每次检查更新时同步官网日志，离线时仍可查看随程序附带的记录。"],
+    "notes_en": ["Fixed stale release notes in Version & Updates. Checking for updates now refreshes the notes from the website, and bundled notes remain available offline."]
+  },
+  {
+    "version": "0.1.316",
+    "date": "2026-12-11",
+    "notes": ["修复 WeGame 收起到后台后，托盘唤醒失败时点击 Dock 图标无法恢复原窗口的问题。"],
+    "notes_en": ["WeGame can reopen its existing window from the Dock when tray activation fails."]
+  },
+  {
+    "version": "0.1.314",
+    "date": "2026-12-10",
+    "notes": ["优化 Dock 点击应用图标后的窗口恢复与前台切换。", "更新原生开始面板及应用搜索。"],
+    "notes_en": ["Improved how the Dock restores and activates application windows.", "Updated the native Start panel and app search."]
+  },
+  {
+    "version": "0.1.312",
+    "date": "2026-12-10",
+    "notes": ["隐藏 Windows 任务栏时，Pudding 可直接打开托盘应用的原生菜单。", "修复网易云音乐托盘菜单弹出后位置跳动，以及网易云音乐、QQ 等应用的菜单在点击空白处后未关闭的问题。"],
+    "notes_en": ["Open native tray app menus directly from Pudding while the Windows taskbar is hidden.", "Fixed NetEase Cloud Music moving its tray menu after opening, and fixed tray menus in apps such as NetEase Cloud Music and QQ staying open after an outside click."]
+  },
+  {
+    "version": "0.1.289",
+    "date": "2026-12-06",
+    "notes": ["Pudding 会在后台检查新版。发现更新时会发送一次静音通知，点击可查看更新日志，再决定是否下载。"],
+    "notes_en": ["Pudding now checks for updates in the background. A silent notification opens the release notes so you can decide when to download."]
+  },
+  {
+    "version": "0.1.288",
+    "date": "2026-12-06",
+    "notes": ["在快捷面板分别点击床头灯或显示器挂灯，会直接打开所选灯具的独立控制页。", "在线更新时，下载进度条会显示百分比、已下载大小和总大小。下载完成后会提示正在校验并安装。"],
+    "notes_en": ["Selecting the bedside lamp or monitor light in Quick Controls now opens that lamp’s own controls.", "Online updates now show a download progress bar with the percentage, bytes downloaded and total size. The status changes when verification and installation begin."]
+  },
+  {
+    "version": "0.1.287",
+    "date": "2026-12-06",
+    "notes": ["优化 Dock 的窗口切换。点击最小化的应用时，优先恢复并激活原窗口。", "WeGame 收起到托盘后，由它自己的托盘命令恢复界面，避免打开黑色窗口。"],
+    "notes_en": ["Improved Dock window switching. Clicking a minimized app restores its existing window before requesting focus.", "Reopening WeGame from the tray now uses its own tray command to avoid displaying a black window."]
+  },
+  {
+    "version": "0.1.286",
+    "date": "2026-12-06",
+    "notes": ["修复 WeGame 在后台运行时，点击 Dock 图标或「更多」后客户端窗口无法回到前台的问题。"],
+    "notes_en": ["Bring the existing WeGame client to the foreground from its Dock icon or the overflow menu when it is running in the background."]
+  },
+  {
+    "version": "0.1.285",
+    "date": "2026-12-06",
+    "notes": ["主界面新增版本与更新页，可查看更新日志、检查官网新版并下载安装。"],
+    "notes_en": ["Open Version & Updates to read release notes, check for updates and install a new version."]
+  },
+  {
+    "version": "0.1.284",
+    "date": "2026-12-06",
+    "notes": ["打开开始菜单时保留图标的悬停放大，菜单随 Windows 入场动画直接出现。", "网易云音乐退到后台后，可在 Dock 的「更多」中通过应用图标和名称打开原窗口。"],
+    "notes_en": ["The Start icon stays enlarged as the native menu opens.", "Reopen NetEase Cloud Music from its named icon in the Dock overflow while it runs in the background."]
+  }
+]

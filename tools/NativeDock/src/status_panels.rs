@@ -1,6 +1,6 @@
 use crate::{
     popup::{self, Popup},
-    shell, shell_actions,
+    shell,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -47,26 +47,35 @@ const NOTICE_CARD_GAP: f32 = 6.;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
+    Tools,
     Calendar,
     Notices,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
+    Tool(crate::workspace::Tool),
+    Module(crate::workspace::Module),
     BackMonth,
     ForwardMonth,
     Today,
     Notices,
-    SystemNotices,
+    Tools,
     Consent,
     Remove(usize),
 }
 
 pub enum Change {
+    Tool(crate::workspace::Tool),
+    Module(crate::workspace::Module),
+    Tools,
     Notices,
 }
 
+pub(crate) mod tools;
 pub struct Panel {
+    content:tools::Content,
+    symbols:Option<tools::Symbols>,
     popup: Popup,
     anchor: POINT,
     work: RECT,
@@ -208,17 +217,19 @@ impl Panel {
         anchor: POINT,
         work: RECT,
         scale: f32,
-        light: bool,
         tint: [u8; 4],
         snapshot: NoticeStatus,
+        content:tools::Content,
     ) -> Result<Self> {
         let today = unsafe { GetLocalTime() };
         let (width, height, title) = match kind {
+            Kind::Tools => (328., content.height(), w!("Pudding Quick Tools")),
             Kind::Calendar => (328., 371., w!("Pudding Rust Calendar")),
             Kind::Notices => (328., 96., w!("Pudding Rust Notifications")),
         };
         let scale = scale.min(((work.right - work.left) as f32 - 16. * scale) / width);
-        let mut popup = Popup::new(instance, title, width, height, scale, light, Some(tint))?;
+        let scale=if kind==Kind::Tools{scale.min(((anchor.y-work.top-8) as f32/height).max(0.25))}else{scale};
+        let mut popup = Popup::new(instance, title, width, height, scale, Some(tint))?;
         popup.place_above(anchor, work, true);
         let center = |size, weight| -> Result<IDWriteTextFormat> {
             let format = popup::font(size, scale, weight)?;
@@ -228,6 +239,7 @@ impl Panel {
             Ok(format)
         };
         let mut panel = Self {
+            symbols:if kind==Kind::Tools {Some(tools::Symbols::new(&popup)?)}else{None},content,
             popup,
             anchor,
             work,
@@ -292,6 +304,7 @@ impl Panel {
 
     pub fn poll(&mut self, now: Instant) -> Result<()> {
         self.popup.tick(now)?;
+        if self.kind==Kind::Tools{return Ok(())}
         if self.kind == Kind::Calendar {
             let today = unsafe { GetLocalTime() };
             if (self.today.wYear, self.today.wMonth, self.today.wDay)
@@ -566,6 +579,9 @@ impl Panel {
             return Ok(None);
         };
         match hit {
+            Hit::Tool(t)=>return Ok(Some(Change::Tool(t))),
+            Hit::Module(m)=>return Ok(Some(Change::Module(m))),
+            Hit::Tools=>return Ok(Some(Change::Tools)),
             Hit::BackMonth | Hit::ForwardMonth => {
                 let (year, month) = self.month;
                 let at = i32::from(year) * 12 + i32::from(month - 1);
@@ -575,9 +591,6 @@ impl Panel {
             }
             Hit::Today => self.month = (self.today.wYear, self.today.wMonth),
             Hit::Notices => return Ok(Some(Change::Notices)),
-            Hit::SystemNotices => {
-                shell_actions::windows_shortcut(b'N'.into());
-            }
             Hit::Consent if self.snapshot.access == Some(Access::Denied) => {
                 let _ = shell::launch(
                     "ms-settings:privacy-notifications",
@@ -623,6 +636,7 @@ impl Panel {
     fn paint(&mut self) -> Result<()> {
         self.rows.clear();
         self.popup.surface()?;
+        if self.kind==Kind::Tools{return self.paint_tools()}
         let p = &self.popup;
         let button = |hit, bounds, filled| {
             let alpha = if self.pressed == Some(hit) {
@@ -700,6 +714,10 @@ impl Panel {
             p.tile([18., y, 309., y + 1.], 0., [shade, shade, shade, 24]);
             let today = [15., y + 7., 62., y + 34.];
             let notices = [266., y + 7., 313., y + 34.];
+            if self.content.config.has_tools(){
+                let b=[126.,y+7.,202.,y+34.];
+                button(Hit::Tools,b,false);p.text("快捷工具",b,p.ink(),number);self.rows.push((b,Hit::Tools));
+            }
             button(Hit::Today, today, false);
             button(Hit::Notices, notices, false);
             p.text("今天", today, p.ink(), number);
@@ -709,15 +727,6 @@ impl Panel {
         } else {
             let right = p.width - 13.;
             p.text("通知", [17., 14., 188., 43.], p.ink(), title);
-            let system = [right - 92., 15., right, 43.];
-            button(Hit::SystemNotices, system, false);
-            p.text(
-                "系统通知中心",
-                [right - 80., 15., right - 1., 43.],
-                p.ink(),
-                text,
-            );
-            self.rows.push((system, Hit::SystemNotices));
             if self.snapshot.rows.is_empty() {
                 let state = if !self.snapshot.loaded {
                     "正在读取通知…"

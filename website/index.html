@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pudding — 让 Windows 桌面，优雅一点</title>
+  <meta
+    name="description"
+    content="Pudding 是一款轻量、原生的 Rust Windows 桌面 Dock 与快速设置工具。集四季氛围粒子、8 种音乐频谱律动、悬停放大、毛玻璃快捷设置、点阵桌面时钟与可选米家灯光于一体。"
+  />
+  <link rel="canonical" href="https://pudding.lxhcoool.cn/" />
+  <link rel="icon" href="assets/favicon.ico" type="image/x-icon" />
+  <link rel="stylesheet" href="styles.css?v=0.1.289" />
+</head>
+<body>
+  <!-- Ambient Background -->
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="ambient-orb ambient-orb-1"></div>
+    <div class="ambient-orb ambient-orb-2"></div>
+    <div class="ambient-grid"></div>
+  </div>
+
+  <!-- Navigation -->
+  <header class="navbar" id="navbar">
+    <div class="container nav-inner">
+      <a href="#top" class="brand" aria-label="Pudding Home">
+        <img src="assets/logo.png" alt="Pudding Logo" class="brand-logo" width="30" height="30" />
+        <span class="brand-name">Pudding</span>
+        <span class="brand-badge">Preview</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a class="nav-home" href="https://lxhcoool.cn/">
+          <span data-i18n="nav.home">首页</span><span aria-hidden="true">↗</span>
+        </a>
+        <a href="#features" data-i18n="nav.features">特性</a>
+        <a href="#interface" data-i18n="nav.interface">界面与设置</a>
+        <a href="#lighting" data-i18n="nav.lighting">米家灯光</a>
+        <a href="#architecture" data-i18n="nav.native">原生架构</a>
+        <a href="#faq" data-i18n="nav.faq">常见问题</a>
+      </nav>
+
+      <div class="nav-actions">
+        <button
+          type="button"
+          class="lang-toggle"
+          id="langToggle"
+          aria-label="Switch Language"
+          title="切换语言 / Switch Language"
+        >
+          <span class="lang-opt" data-lang-opt="zh">中</span>
+          <span class="lang-sep">/</span>
+          <span class="lang-opt" data-lang-opt="en">EN</span>
+        </button>
+
+        <a class="btn btn-primary btn-sm" href="downloads/Pudding-Rust-0.1.289-win-x64.zip" data-support-download download>
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span data-i18n="nav.download">下载预览版</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero Section -->
+    <section class="hero">
+      <div class="container hero-content">
+        <a class="hero-pill reveal" href="#updates">
+          <span class="pulse-dot"></span>
+          <span data-i18n="hero.badge">Windows 10 / 11 · Rust 原生渲染 · v0.1.289 Preview</span>
+        </a>
+
+        <h1 class="hero-title reveal">
+          <span data-i18n="hero.title1">让 Windows 桌面，</span><br />
+          <span class="title-accent" data-i18n="hero.title2">优雅一点。</span>
+        </h1>
+
+        <p class="hero-subtitle reveal" data-i18n="hero.subtitle">
+          悬浮玻璃 Dock、快捷设置、音乐频谱与桌面时钟，让 Windows 桌面安静而顺手。
+        </p>
+
+        <div class="hero-cta reveal">
+          <a class="btn btn-primary btn-lg" href="downloads/Pudding-Rust-0.1.289-win-x64.zip" data-support-download download>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+            <span data-i18n="hero.ctaPrimary">下载 Windows 预览版</span>
+          </a>
+          <a href="#features" class="btn btn-ghost btn-lg">
+            <span data-i18n="hero.ctaSecondary">探索全部特性</span>
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12" />
+              <polyline points="12 5 19 12 12 19" />
+            </svg>
+          </a>
+        </div>
+
+        <div class="hero-meta reveal">
+          <span data-i18n="hero.meta1">Rust + Direct2D 原生渲染</span>
+          <span class="meta-dot">·</span>
+          <span data-i18n="hero.meta2">轻量低占用</span>
+          <span class="meta-dot">·</span>
+          <span data-i18n="hero.meta3">随时恢复原生任务栏</span>
+        </div>
+
+        <!-- 100% Real Screenshot Desktop Stage -->
+        <div class="stage-wrapper reveal" id="demo">
+          <div class="stage-switcher" role="tablist" aria-label="Real Pudding States">
+            <button type="button" class="stage-tab is-active" role="tab" aria-selected="true" data-stage="music"
+                    data-clip="assets/dock-music-live.mp4" data-poster="assets/dock-music-clean.png">
+              <span data-i18n="stage.tabMusic">音乐频谱</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage="hover"
+                    data-clip="assets/dock-hover.mp4" data-poster="assets/dock-hover-clean.png">
+              <span data-i18n="stage.tabHover">悬停放大</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage="notice"
+                    data-clip="assets/notification-reminder.mp4" data-poster="assets/notification-reminder.png">
+              <span data-i18n="stage.tabNotice">通知提醒</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage="panel">
+              <span data-i18n="stage.tabPanel">快捷设置</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage="calendar">
+              <span data-i18n="stage.tabCalendar">公历农历日历</span>
+            </button>
+            <button type="button" class="stage-tab" role="tab" aria-selected="false" data-stage="lighting"
+                    data-clip="assets/lighting-controls.mp4" data-poster="assets/lighting-board.png">
+              <span data-i18n="stage.tabLighting">灯光调节</span>
+            </button>
+          </div>
+
+          <div class="desktop-stage" id="desktopStage" data-active-stage="music">
+            <video class="stage-capture" id="stageVideo" muted playsinline loop preload="none"
+                   poster="assets/dock-music-clean.png" aria-labelledby="stageCaption"></video>
+            <picture class="stage-capture" data-stage-media="panel" hidden>
+              <source media="(max-width: 600px)" srcset="assets/panel-wifi.png" />
+              <img src="assets/stage-quick.webp" alt="Dock 快捷设置，两盏灯各有独立开关" />
+            </picture>
+            <picture class="stage-capture" data-stage-media="calendar" hidden>
+              <source media="(max-width: 600px)" srcset="assets/calendar.png" />
+              <img src="assets/stage-calendar.webp" alt="Dock 时钟打开的公历与农历日历" />
+            </picture>
+          </div>
+
+          <div class="stage-footer">
+            <p class="stage-caption" id="stageCaption" data-i18n="stage.capMusic">音乐响起，频谱随节拍在 Dock 上沿起伏。</p>
+            <button type="button" class="demo-toggle" id="demoToggle" aria-controls="stageVideo" data-i18n="stage.play">播放演示</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features Bento Grid -->
+    <section class="section" id="features">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="section-eyebrow" data-i18n="features.eyebrow">核心体验</span>
+          <h2 class="section-title" data-i18n="features.title">每一处交互，恰到好处。</h2>
+          <p class="section-desc" data-i18n="features.desc">
+            把常用操作收进手边，少一步寻找，多一点秩序。
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Card 1: Hover Magnification & Floating Dock -->
+          <article class="bento-card bento-span-7 reveal">
+            <div class="bento-body">
+              <span class="card-tag" data-i18n="f1.tag">01 · 悬浮玻璃 Dock</span>
+              <h3 class="card-title" data-i18n="f1.title">悬停放大，一眼找到要的</h3>
+              <p class="card-desc" data-i18n="f1.desc">
+                图标连续放大、多窗口实时预览与一键关闭，支持自动隐藏与托盘应用直达唤醒。
+              </p>
+              <ul class="pill-list">
+                <li data-i18n="f1.p1">自动隐藏 Dock</li>
+                <li data-i18n="f1.p2">多窗口预览 &amp; 一键关闭</li>
+                <li data-i18n="f1.p3">Ctrl + Alt + Shift + F10 随时恢复任务栏</li>
+              </ul>
+            </div>
+            <div class="bento-visual visual-dock-clean">
+              <img class="feature-preview" src="assets/window-preview.png" alt="Pudding 的原生窗口缩略图" loading="lazy" />
+              <a class="demo-link" href="#demo" data-demo-link="hover" data-i18n="stage.viewHover">查看悬停演示</a>
+            </div>
+          </article>
+
+          <!-- Card 2: Quick Controls & Sub-panels -->
+          <article class="bento-card bento-span-5 reveal">
+            <div class="bento-body">
+              <span class="card-tag" data-i18n="f2.tag">02 · 毛玻璃快捷设置</span>
+              <h3 class="card-title" data-i18n="f2.title">网络、音频、Dock，一触即达</h3>
+              <p class="card-desc" data-i18n="f2.desc">
+                Wi-Fi、蓝牙、声音输出、夜间模式与 Dock 尺寸滑块，收进同一块毛玻璃面板。
+              </p>
+              <div class="mini-switcher" role="tablist" aria-label="Quick Panel Real Captures">
+                <button type="button" class="mini-tab is-active" data-quick-tab="wifi" data-i18n="f2.t1">快捷总览</button>
+                <button type="button" class="mini-tab" data-quick-tab="audio" data-i18n="f2.t2">声音输出</button>
+                <button type="button" class="mini-tab" data-quick-tab="dock" data-i18n="f2.t3">Dock 调节</button>
+              </div>
+            </div>
+            <div class="bento-visual visual-panel">
+              <img src="assets/panel-wifi.png" alt="Pudding Quick Controls Panel" class="quick-panel-img is-active" data-quick-img="wifi" loading="lazy" />
+              <img src="assets/real-audio-quick.png" alt="Pudding Audio Output Switcher" class="quick-panel-img" data-quick-img="audio" loading="lazy" />
+              <img src="assets/real-quick-dock.png" alt="Pudding Quick Dock Size Sliders" class="quick-panel-img" data-quick-img="dock" loading="lazy" />
+            </div>
+          </article>
+
+          <!-- Card 3: Music Follow & Live Lyrics -->
+          <article class="bento-card bento-span-7 reveal">
+            <div class="bento-body">
+              <span class="card-tag" data-i18n="f3.tag">03 · 音乐与播放控制</span>
+              <h3 class="card-title" data-i18n="f3.title">随音乐起伏的 Dock 频谱</h3>
+              <p class="card-desc" data-i18n="f3.desc">
+                8 种实时音频频谱随节拍起伏，内置网易云歌词与通用媒体控制。
+              </p>
+              <ul class="pill-list">
+                <li data-i18n="f3.p1">网易云音乐实时歌词</li>
+                <li data-i18n="f3.p2">Windows SMTC 通用回退</li>
+                <li data-i18n="f3.p3">8 种实时频谱样式</li>
+              </ul>
+            </div>
+            <div class="bento-visual visual-dock-clean">
+              <img class="feature-preview" src="assets/music-preview.png" alt="播放器的原生媒体浮窗" loading="lazy" />
+              <a class="demo-link" href="#demo" data-demo-link="music" data-i18n="stage.viewMusic">查看音乐频谱</a>
+            </div>
+          </article>
+
+          <!-- Card 4: Calendar & Notifications -->
+          <article class="bento-card bento-span-5 reveal">
+            <div class="bento-body">
+              <span class="card-tag" data-i18n="f4.tag">04 · 日历与通知</span>
+              <h3 class="card-title" data-i18n="f4.title">公历农历，一目了然</h3>
+              <p class="card-desc" data-i18n="f4.desc">
+                公历农历日历与轻盈通知面板，重要日程和消息一眼看清。
+              </p>
+            </div>
+            <div class="bento-visual visual-calendar">
+              <img src="assets/calendar.png" alt="Pudding Calendar popup real screenshot" loading="lazy" />
+              <a class="demo-link" href="#demo" data-demo-link="notice" data-i18n="stage.viewNotice">查看通知提醒</a>
+            </div>
+          </article>
+
+          <!-- Card 5: Compact Desktop Details -->
+          <article class="bento-card bento-span-12 bento-compact-row reveal">
+            <div class="compact-feature">
+              <div class="compact-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6L5.6 18.4" />
+                </svg>
+              </div>
+              <div>
+                <h4 data-i18n="f5.t1">四季氛围 &amp; 桌面组件</h4>
+                <p data-i18n="f5.d1">支持春夏秋冬自动四季粒子、点阵像素桌面时钟与微信等应用未读红点提醒。</p>
+              </div>
+            </div>
+
+            <div class="compact-feature">
+              <div class="compact-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="14" rx="2" />
+                  <path d="M7 14l3-3 3 2 4-4" />
+                  <line x1="8" y1="21" x2="16" y2="21" />
+                </svg>
+              </div>
+              <div>
+                <h4 data-i18n="f5.t2">Wallpaper Engine 联动</h4>
+                <p data-i18n="f5.d2">运行时自动出现在 Dock 中，右键即可快速切换壁纸、暂停或继续动态播放。</p>
+              </div>
+            </div>
+
+            <div class="compact-feature">
+              <div class="compact-icon">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+                  <line x1="12" y1="2" x2="12" y2="12" />
+                </svg>
+              </div>
+              <div>
+                <h4 data-i18n="f5.t3">更懂应用生命周期</h4>
+                <p data-i18n="f5.d3">区分「关闭窗口」与「退出应用」：干净清理后台子进程的同时，完整保留未保存文件的提示框。</p>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Interface & Theme Showcase -->
+    <section class="section" id="interface">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="section-eyebrow" data-i18n="ui.eyebrow">一个窗口</span>
+          <h2 class="section-title" data-i18n="ui.title">外观、动效、应用、主题，都在这里。</h2>
+          <p class="section-desc" data-i18n="ui.desc">
+            Dock 尺寸、悬停动效、频谱样式与深浅主题，一个窗口全部掌控。
+          </p>
+        </div>
+
+        <div class="theme-showcase reveal" id="themeShowcase" data-mode="dark">
+          <div class="showcase-tabs" role="tablist" aria-label="Pudding Interface Real Screenshots">
+            <button type="button" class="showcase-tab is-active" role="tab" aria-selected="true" data-view="appearance" data-mode="dark">
+              <span data-i18n="ui.tab1">外观与动效</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-view="overview" data-mode="dark">
+              <span data-i18n="ui.tab2">概览 · 黑夜</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-view="dock" data-mode="dark">
+              <span data-i18n="ui.tab3">Dock 常规设置</span>
+            </button>
+            <button type="button" class="showcase-tab" role="tab" aria-selected="false" data-view="light" data-mode="light">
+              <span data-i18n="ui.tab4">概览 · 白天主题</span>
+            </button>
+          </div>
+
+          <div class="showcase-frame">
+            <img
+              src="assets/real-appearance.png"
+              alt="Pudding Appearance and Animations real screenshot"
+              class="showcase-img is-active"
+              data-view-img="appearance"
+              loading="lazy"
+            />
+            <img
+              src="assets/main-overview.png"
+              alt="Pudding Main Window Overview Dark Theme"
+              class="showcase-img"
+              data-view-img="overview"
+              loading="lazy"
+            />
+            <img
+              src="assets/main-dock.png"
+              alt="Pudding Dock General Settings"
+              class="showcase-img"
+              data-view-img="dock"
+              loading="lazy"
+            />
+            <img
+              src="assets/main-light.png"
+              alt="Pudding Main Window Light Theme"
+              class="showcase-img"
+              data-view-img="light"
+              loading="lazy"
+            />
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Optional Module: Smart Lighting -->
+    <section class="section" id="lighting">
+      <div class="container">
+        <div class="lighting-banner reveal">
+          <div class="lighting-banner-head">
+            <span class="section-eyebrow" data-i18n="light.eyebrow">可选模块 · 智能灯光</span>
+            <h2 class="lighting-title" data-i18n="light.title">需要时，也可以接上米家灯光。</h2>
+            <p class="lighting-desc" data-i18n="light.desc">
+              桌面照明直接接入快捷设置，深度适配米家床头灯 3 与 LYMAX M6 显示器挂灯，兼容标准米家灯具。
+            </p>
+          </div>
+
+          <div class="lighting-capture">
+            <img src="assets/lamp-cards.png" width="1048" height="388" alt="米家床头灯 3 与 LYMAX M6 的独立控制卡片" loading="lazy" />
+          </div>
+          <a class="demo-link" href="#demo" data-demo-link="lighting" data-i18n="stage.viewLighting">查看灯光操作</a>
+
+          <div class="lighting-devices">
+            <div class="device-card">
+              <div class="device-head">
+                <span class="device-badge" data-i18n="light.d1badge">局域网直连</span>
+                <span class="device-model">xiaomi.light.bed3</span>
+              </div>
+              <h3 data-i18n="light.d1t">米家床头灯 3</h3>
+              <p data-i18n="light.d1d">彩光、白光、亮度与色温实时调节，内置 9 种预设与自定义呼吸、渐变、循环灯效。</p>
+            </div>
+
+            <div class="device-card">
+              <div class="device-head">
+                <span class="device-badge" data-i18n="light.d2badge">米家 Mesh</span>
+                <span class="device-model">lymax.light.jfzndm</span>
+              </div>
+              <h3 data-i18n="light.d2t">LYMAX M6 显示器挂灯</h3>
+              <p data-i18n="light.d2d">屏幕挂灯开关、亮度与色温调节，支持入座感应开关控制。</p>
+            </div>
+          </div>
+
+          <div class="lighting-pillars">
+            <div class="spec-item">
+              <strong data-i18n="light.s1t">局域网优先直连</strong>
+              <span data-i18n="light.s1d">同局域网优先走 miIO 本地控制，低延迟响应，Mesh 与离线自动切云端。</span>
+            </div>
+            <div class="spec-item">
+              <strong data-i18n="light.s2t">多灯独立控制</strong>
+              <span data-i18n="light.s2d">每盏灯拥有独立卡片，开关、亮度、色温与彩光互不干扰。</span>
+            </div>
+            <div class="spec-item">
+              <strong data-i18n="light.s3t">本地加密存储</strong>
+              <span data-i18n="light.s3d">登录与局域网凭据通过 Windows DPAPI 加密保存在本机。</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Native Architecture Strip -->
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-header reveal">
+          <span class="section-eyebrow" data-i18n="arch.eyebrow">原生品质</span>
+          <h2 class="section-title" data-i18n="arch.title">轻巧、克制、零负担。</h2>
+        </div>
+
+        <div class="arch-grid reveal">
+          <div class="arch-card">
+            <div class="arch-metric">Rust</div>
+            <h3 data-i18n="arch.c1t">原生 Win32 &amp; Direct2D</h3>
+            <p data-i18n="arch.c1d">告别沉重的 WebView 与 Electron。直接调用 Windows Composition 与 Direct2D 硬件加速渲染。</p>
+          </div>
+
+          <div class="arch-card">
+            <div class="arch-metric">F10</div>
+            <h3 data-i18n="arch.c2t">安全可逆的任务栏接管</h3>
+            <p data-i18n="arch.c2d">任何时候按下 <code>Ctrl + Alt + Shift + F10</code> 或退出应用，立即恢复 Windows 原生任务栏。</p>
+          </div>
+
+          <div class="arch-card">
+            <div class="arch-metric">Local</div>
+            <h3 data-i18n="arch.c3t">数据全部留在本地</h3>
+            <p data-i18n="arch.c3d">外观、固定应用与偏好均以清晰 JSON 存于本机 <code>%LOCALAPPDATA%\Pudding</code>，无多余遥测。</p>
+          </div>
+
+          <div class="arch-card">
+            <div class="arch-metric">CLI</div>
+            <h3 data-i18n="arch.c4t">单实例与命令行友好</h3>
+            <p data-i18n="arch.c4d">支持 <code>--background</code>、<code>--quit</code>、<code>--restore-taskbar</code> 等参数，方便脚本化管理。</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- FAQ -->
+    <section class="section" id="faq">
+      <div class="container faq-container">
+        <div class="section-header reveal">
+          <span class="section-eyebrow">FAQ</span>
+          <h2 class="section-title" data-i18n="faq.title">常见问题</h2>
+        </div>
+
+        <div class="faq-list reveal">
+          <details class="faq-item" open>
+            <summary data-i18n="faq.q1">Pudding 支持哪些 Windows 系统版本？</summary>
+            <p data-i18n="faq.a1">适用于 Windows 10 和 Windows 11（x64）。下载后解压 ZIP，双击解压目录中的 Pudding.exe 即可启动。</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.q2">隐藏 Windows 原生任务栏安全吗？退出后会恢复吗？</summary>
+            <p data-i18n="faq.a2">完全安全。退出 Pudding 时会自动恢复原生任务栏；运行期间也可以随时右键 Dock 切换，或按下全局快捷键 Ctrl + Alt + Shift + F10 一键恢复。</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.q3">音乐条支持哪些播放器？</summary>
+            <p data-i18n="faq.a3">针对网易云音乐提供封面、实时滚动歌词与完整控制；同时内置 Windows SMTC 通用媒体控制回退，Spotify、Apple Music、浏览器等常见播放源均可正常显示和控制。</p>
+          </details>
+
+          <details class="faq-item">
+            <summary data-i18n="faq.q4">如果我没有米家灯具，会影响使用吗？</summary>
+            <p data-i18n="faq.a4">完全不会。灯光是完全可选的独立模块，你可以在快捷设置的「编辑」中隐藏它，不会在后台建立任何网络连接。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="updates">
+      <div class="container faq-container">
+        <div class="section-header reveal">
+          <h2 class="section-title" data-i18n="updates.title">版本与更新日志</h2>
+          <p data-i18n="updates.how">在 Pudding 主界面的「版本与更新」中检查和安装新版。</p>
+        </div>
+        <div class="faq-list">
+          <!-- release-notes:start -->
+          <details class="faq-item" open>
+            <summary>v0.1.289 · 2026-12-06</summary>
+            <p data-note-en="Pudding now checks for updates in the background. A silent notification opens the release notes so you can decide when to download.">Pudding 会在后台检查新版。发现更新时会发送一次静音通知，点击可查看更新日志，再决定是否下载。</p>
+          </details>
+          <details class="faq-item">
+            <summary>v0.1.288 · 2026-12-06</summary>
+            <p data-note-en="Selecting the bedside lamp or monitor light in Quick Controls now opens that lamp’s own controls.">在快捷面板分别点击床头灯或显示器挂灯，会直接打开所选灯具的独立控制页。</p>
+            <p data-note-en="Online updates now show a download progress bar with the percentage, bytes downloaded and total size. The status changes when verification and installation begin.">在线更新时，下载进度条会显示百分比、已下载大小和总大小。下载完成后会提示正在校验并安装。</p>
+          </details>
+          <details class="faq-item">
+            <summary>v0.1.287 · 2026-12-06</summary>
+            <p data-note-en="Improved Dock window switching. Clicking a minimized app restores its existing window before requesting focus.">优化 Dock 的窗口切换。点击最小化的应用时，优先恢复并激活原窗口。</p>
+            <p data-note-en="Reopening WeGame from the tray now uses its own tray command to avoid displaying a black window.">WeGame 收起到托盘后，由它自己的托盘命令恢复界面，避免打开黑色窗口。</p>
+          </details>
+          <details class="faq-item">
+            <summary>v0.1.286 · 2026-12-06</summary>
+            <p data-note-en="Bring the existing WeGame client to the foreground from its Dock icon or the overflow menu when it is running in the background.">修复 WeGame 在后台运行时，点击 Dock 图标或「更多」后客户端窗口无法回到前台的问题。</p>
+          </details>
+          <details class="faq-item">
+            <summary>v0.1.285 · 2026-12-06</summary>
+            <p data-note-en="Open Version &amp; Updates to read release notes, check for updates and install a new version.">主界面新增版本与更新页，可查看更新日志、检查官网新版并下载安装。</p>
+          </details>
+          <details class="faq-item">
+            <summary>v0.1.284 · 2026-12-06</summary>
+            <p data-note-en="The Start icon stays enlarged as the native menu opens.">打开开始菜单时保留图标的悬停放大，菜单随 Windows 入场动画直接出现。</p>
+            <p data-note-en="Reopen NetEase Cloud Music from its named icon in the Dock overflow while it runs in the background.">网易云音乐退到后台后，可在 Dock 的「更多」中通过应用图标和名称打开原窗口。</p>
+          </details>
+          <!-- release-notes:end -->
+        </div>
+      </div>
+    </section>
+
+    <!-- Final CTA -->
+    <section class="section cta-section">
+      <div class="container">
+        <div class="cta-box reveal">
+          <div class="cta-rings" aria-hidden="true">
+            <span></span><span></span>
+          </div>
+          <img src="assets/logo.png" alt="Pudding Icon" class="cta-logo" width="64" height="64" loading="lazy" />
+          <h2 class="cta-title" data-i18n="cta.title">让 Windows 桌面，优雅一点。</h2>
+          <p class="cta-sub" data-i18n="cta.sub">Windows 10 / 11 · Rust 原生渲染 · v0.1.289 Preview</p>
+          <div class="cta-actions">
+            <a class="btn btn-primary btn-lg" href="downloads/Pudding-Rust-0.1.289-win-x64.zip" data-support-download download>
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="7 10 12 15 17 10" />
+                <line x1="12" y1="15" x2="12" y2="3" />
+              </svg>
+              <span data-i18n="cta.button">获取 Pudding 预览版</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Footer -->
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/logo.png" alt="Pudding" width="22" height="22" />
+        <span>Pudding</span>
+        <span class="footer-sep">·</span>
+        <span data-i18n="footer.tagline">Windows 桌面 Dock 与快速设置工具</span>
+      </div>
+      <div class="footer-meta">
+        <span>© 2026 Pudding</span>
+      </div>
+    </div>
+  </footer>
+
+  <dialog class="coffee-dialog" id="coffeeDialog" aria-labelledby="coffeeTitle" aria-describedby="coffeeIntro">
+    <div class="coffee-content">
+      <form method="dialog">
+        <button class="coffee-close" type="submit" aria-label="关闭">×</button>
+      </form>
+      <header class="coffee-header">
+        <img class="coffee-icon" src="assets/pudding-coffee-icon.png" width="64" height="64" alt="" />
+        <div>
+          <h2 id="coffeeTitle" data-i18n="coffee.title">请我喝杯咖啡？</h2>
+          <p id="coffeeIntro" data-i18n="coffee.intro">如果 Pudding 让你的桌面顺手了一点，欢迎给开发者续杯，支持下一次更新。</p>
+        </div>
+      </header>
+
+      <fieldset class="coffee-choices">
+        <legend data-i18n="coffee.choose">今天请哪杯？</legend>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="3.90" data-qr-src="assets/alipay-3-90.jpg" />
+          <span class="coffee-option-card"><span data-i18n="coffee.sugar">给布丁撒点糖</span><strong>¥3.90</strong></span>
+        </label>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="9.90" data-qr-src="assets/alipay-9-90.jpg" checked />
+          <span class="coffee-option-card"><span data-i18n="coffee.luckin">一杯瑞幸</span><strong>¥9.90</strong></span>
+        </label>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="15.90" data-qr-src="assets/alipay-15-90.jpg" />
+          <span class="coffee-option-card"><span data-i18n="coffee.espresso">冰美式加浓</span><strong>¥15.90</strong></span>
+        </label>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="22.90" data-qr-src="assets/alipay-22-90.jpg" />
+          <span class="coffee-option-card"><span data-i18n="coffee.latte">燕麦拿铁</span><strong>¥22.90</strong></span>
+        </label>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="29.90" data-qr-src="assets/alipay-29-90.jpg" />
+          <span class="coffee-option-card"><span data-i18n="coffee.starbucks">一杯星巴克</span><strong>¥29.90</strong></span>
+        </label>
+        <label class="coffee-option">
+          <input type="radio" name="coffeeAmount" value="49.90" data-qr-src="assets/alipay-49-90.jpg" />
+          <span class="coffee-option-card"><span data-i18n="coffee.pudding">咖啡加布丁</span><strong>¥49.90</strong></span>
+        </label>
+        <div class="coffee-custom">
+          <label>
+            <input id="coffeeCustomChoice" type="radio" name="coffeeAmount" value="custom" data-qr-src="assets/alipay-custom.jpg" />
+            <span data-i18n="coffee.custom">自定义金额</span>
+          </label>
+          <div class="coffee-amount">
+            <span aria-hidden="true">¥</span>
+            <input id="coffeeCustomAmount" type="number" inputmode="decimal" min="0.01" step="0.01" placeholder="0.00" aria-label="自定义支持金额（元）" />
+          </div>
+        </div>
+      </fieldset>
+
+    </div>
+    <div class="coffee-payment">
+      <div class="coffee-qr-frame" id="coffeeQr" hidden></div>
+      <div>
+        <strong data-i18n="coffee.alipay">支付宝扫码支持</strong>
+        <p id="coffeePaymentMessage" role="status"></p>
+      </div>
+    </div>
+    <div class="coffee-actions">
+      <a class="btn btn-ghost btn-lg" id="coffeeSkip" href="downloads/Pudding-Rust-0.1.289-win-x64.zip" download data-i18n="coffee.skip">下次一定，直接下载</a>
+    </div>
+  </dialog>
+
+  <script src="app.js?v=0.1.289"></script>
+</body>
+</html>

@@ -46,6 +46,7 @@ pub enum Action {
     Jump(jump_list::Entry),
     Wallpaper(String, String),
     HideWallpaper,
+    OpenStart,
     OpenTrayIcon(crate::tray_overflow::TrayTarget, RECT),
     ExitTrayApp(String),
     WindowsShortcut(u8),
@@ -198,7 +199,7 @@ pub fn start_links() -> Vec<Item> {
             "",
             "",
         ),
-        plain("搜索", Action::WindowsShortcut(b'S')),
+        plain("搜索", Action::OpenStart),
         plain("运行", Action::WindowsShortcut(b'R')),
         Item::Separator,
         submenu(
@@ -556,7 +557,6 @@ impl Menu {
         instance: HINSTANCE,
         rows: Vec<Item>,
         scale: f32,
-        light: bool,
         work: RECT,
         anchor: POINT,
         simple: bool,
@@ -613,7 +613,6 @@ impl Menu {
             width,
             height,
             scale,
-            light,
             None,
         )?;
         if let Some(r) = bounds {

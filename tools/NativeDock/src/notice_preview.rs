@@ -110,7 +110,6 @@ impl NoticePreview {
         anchor: POINT,
         work: RECT,
         scale: f64,
-        light: bool,
         tile: &Tile,
         icon: Option<HICON>,
         unread: Attention<'_>,
@@ -129,7 +128,6 @@ impl NoticePreview {
             WIDTH,
             HEIGHT,
             scale,
-            light,
             None,
         )?;
         popup.place_above(origin, work, false);
@@ -138,12 +136,7 @@ impl NoticePreview {
                 .canvas
                 .cropped_icon_bitmap(icon)
                 .map(|image| image.bitmap)
-                .or_else(|_| {
-                    popup
-                        .canvas
-                        .bitmap_from_icon_classified(icon)
-                        .map(|(image, _)| image)
-                })
+                .or_else(|_| popup.canvas.bitmap_from_icon(icon))
                 .ok()
         });
         let action_font = popup::font(11., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
