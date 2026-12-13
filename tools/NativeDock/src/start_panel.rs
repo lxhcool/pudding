@@ -28,8 +28,10 @@ use windows::{
         Graphics::{
             Direct2D::ID2D1Bitmap,
             DirectWrite::{
-                DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, IDWriteTextFormat,
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_HIT_TEST_METRICS,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_WRAP, DWriteCreateFactory,
+                IDWriteFactory, IDWriteTextFormat,
             },
         },
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
@@ -54,6 +56,14 @@ const LIST_PAGE: usize = 8;
 const CONTENT_TOP: f32 = 114.;
 const SEARCH: [f32; 4] = [PAD, 24., WIDTH - PAD, 62.];
 const CLEAR: [f32; 4] = [WIDTH - PAD - 32., 31., WIDTH - PAD - 8., 55.];
+const SPOTLIGHT_BAR_HEIGHT: f32 = 64.;
+const SPOTLIGHT_LIST_TOP: f32 = 74.;
+const SPOTLIGHT_ROW_STEP: f32 = 46.;
+const SPOTLIGHT_PAGE: usize = 7;
+const SPOTLIGHT_MAX_HEIGHT: f32 = SPOTLIGHT_LIST_TOP + SPOTLIGHT_PAGE as f32 * SPOTLIGHT_ROW_STEP + 14.;
+const SPOTLIGHT_SEARCH: [f32; 4] = [0., 0., WIDTH, SPOTLIGHT_BAR_HEIGHT];
+const SPOTLIGHT_CLEAR: [f32; 4] = [WIDTH - 46., 20., WIDTH - 22., 44.];
+const SPOTLIGHT_FILTER_CHIP: [f32; 4] = [WIDTH - 104., 20., WIDTH - 54., 44.];
 const SCOPE: [f32; 4] = [WIDTH - PAD - 90., 78., WIDTH - PAD, 102.];
 const FOOTER: f32 = 466.;
 const FOOTER_EXPLORER: [f32; 4] = [WIDTH - PAD - 126., FOOTER + 13., WIDTH - PAD - 88., FOOTER + 51.];
@@ -416,6 +426,13 @@ pub struct Panel {
     can_sleep: bool,
     glyphs: Icons,
     fonts: [IDWriteTextFormat; 6],
+    dwrite: IDWriteFactory,
+    spotlight_font: IDWriteTextFormat,
+    spotlight_selection_y: Option<f32>,
+    last_poll: Instant,
+    caret_origin: Instant,
+    last_sel: (usize, usize),
+    last_caret_alpha: u8,
 }
 
 impl Panel {
@@ -427,12 +444,20 @@ impl Panel {
         settings: &crate::appearance::Settings,
         search_only: bool,
     ) -> Result<Self> {
-        let height = if search_only { FOOTER + 36. } else { HEIGHT };
-        let scale = dpi
-            .min((anchor.y - work.top - 5).max(1) as f32 / height)
-            .min((work.right - work.left).max(1) as f32 / WIDTH);
+        let height = if search_only { SPOTLIGHT_BAR_HEIGHT } else { HEIGHT };
+        let scale = if search_only {
+            dpi.min(((work.bottom - work.top) as f32 * 0.72).max(1.) / SPOTLIGHT_MAX_HEIGHT)
+                .min(((work.right - work.left) as f32 * 0.92).max(1.) / WIDTH)
+        } else {
+            dpi.min((anchor.y - work.top - 5).max(1) as f32 / height)
+                .min((work.right - work.left).max(1) as f32 / WIDTH)
+        };
         let light = false;
-        let tint = popup::DARK_SURFACE_TINT;
+        let tint = if search_only {
+            popup::SPOTLIGHT_SURFACE_TINT
+        } else {
+            popup::DARK_SURFACE_TINT
+        };
         let mut window = Popup::new(
             instance,
             if search_only { w!("Pudding Search") } else { w!("Pudding Start") },
@@ -442,8 +467,22 @@ impl Panel {
             Some(tint),
         )?;
         window.light = light;
-        window.place_above(anchor, work, false);
-        let edit = SearchEdit::new(instance, window.hwnd(), scale, light)?;
+        if search_only {
+            let popup_w = (WIDTH * scale).round() as i32;
+            let max_h = (SPOTLIGHT_MAX_HEIGHT * scale).round() as i32;
+            let origin = POINT {
+                x: (work.left + ((work.right - work.left - popup_w) / 2))
+                    .clamp(work.left, (work.right - popup_w).max(work.left)),
+                y: (work.top + ((work.bottom - work.top) as f32 * 0.22).round() as i32)
+                    .clamp(work.top, (work.bottom - max_h).max(work.top)),
+            };
+            window.place_spotlight(origin, 18.)?;
+        } else {
+            window.place_above(anchor, work, false);
+        }
+        let edit = SearchEdit::new(instance, window.hwnd(), scale, light, search_only)?;
+        let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let spotlight_font = popup::font(21.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let (icon_requests, icon_results) = spawn_icon_loader();
         let center = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let label = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
@@ -527,11 +566,18 @@ impl Panel {
                 label,
                 badge,
             ],
+            dwrite,
+            spotlight_font,
+            spotlight_selection_y: None,
+            last_poll: Instant::now(),
+            caret_origin: Instant::now(),
+            last_sel: (0, 0),
+            last_caret_alpha: 255,
         };
         panel.filter(false);
         panel.paint()?;
         panel.edit.cue(true);
-        panel.edit.place(panel.window.hwnd(), panel.window.scale)?;
+        panel.edit.place(panel.window.hwnd(), panel.window.scale, panel.search_only)?;
         panel.edit.focus();
         Ok(panel)
     }
@@ -561,7 +607,45 @@ impl Panel {
     }
 
     pub fn poll(&mut self, now: Instant) -> Result<()> {
+        let dt = now
+            .saturating_duration_since(self.last_poll)
+            .as_secs_f32()
+            .clamp(0.001, 0.05);
+        self.last_poll = now;
         let mut repaint = self.sync_query(now);
+        if repaint {
+            self.caret_origin = now;
+        }
+        if self.search_only {
+            let sel = self.edit.selection();
+            if sel != self.last_sel {
+                self.last_sel = sel;
+                self.caret_origin = now;
+                repaint = true;
+            }
+            if let Some(target_y) = self.spotlight_target_y() {
+                let current = self.spotlight_selection_y.unwrap_or(target_y);
+                let next = current + (target_y - current) * (1. - (-26. * dt).exp());
+                if (target_y - next).abs() < 0.35 {
+                    if (current - target_y).abs() >= 0.01 {
+                        repaint = true;
+                    }
+                    self.spotlight_selection_y = Some(target_y);
+                } else {
+                    self.spotlight_selection_y = Some(next);
+                    repaint = true;
+                }
+            } else {
+                self.spotlight_selection_y = None;
+            }
+            if self.edit.focused() {
+                let alpha = self.spotlight_caret_alpha(now);
+                if alpha.abs_diff(self.last_caret_alpha) >= 8 {
+                    self.last_caret_alpha = alpha;
+                    repaint = true;
+                }
+            }
+        }
         for _ in 0..6 {
             let Ok((key, pixels)) = self.icon_results.try_recv() else {
                 break;
@@ -616,7 +700,7 @@ impl Panel {
             self.paint()?;
         }
         self.tick(now)?;
-        self.edit.place(self.hwnd(), self.window.scale)?;
+        self.edit.place(self.hwnd(), self.window.scale, self.search_only)?;
         Ok(())
     }
 
@@ -629,6 +713,52 @@ impl Panel {
     }
 
     pub fn search_only(&self) -> bool { self.search_only }
+
+    fn spotlight_compact(&self) -> bool {
+        self.search_only && self.query.trim().is_empty()
+    }
+
+    fn spotlight_height(&self) -> f32 {
+        if self.spotlight_compact() {
+            return SPOTLIGHT_BAR_HEIGHT;
+        }
+        let extra = if self.index_failed || self.fallback.is_some() { 20. } else { 0. };
+        if self.results.is_empty() {
+            SPOTLIGHT_LIST_TOP + 54. + extra
+        } else {
+            let visible = self.results.len().min(SPOTLIGHT_PAGE);
+            SPOTLIGHT_LIST_TOP + visible as f32 * SPOTLIGHT_ROW_STEP + 10. + extra
+        }
+    }
+
+    fn spotlight_target_y(&self) -> Option<f32> {
+        if !self.search_only || self.spotlight_compact() {
+            return None;
+        }
+        let sel = self.selection?;
+        if sel < self.offset || sel >= self.offset + self.page() || sel >= self.results.len() {
+            return None;
+        }
+        Some(SPOTLIGHT_LIST_TOP + (sel - self.offset) as f32 * SPOTLIGHT_ROW_STEP)
+    }
+
+    fn spotlight_caret_alpha(&self, now: Instant) -> u8 {
+        let elapsed = now.saturating_duration_since(self.caret_origin).as_secs_f32();
+        if elapsed < 0.45 {
+            255
+        } else {
+            let wave = (((elapsed - 0.45) * 5.2).cos() * 0.5 + 0.5).clamp(0., 1.);
+            (32. + wave * 218.).round() as u8
+        }
+    }
+
+    fn search_bounds(&self) -> [f32; 4] {
+        if self.search_only { SPOTLIGHT_SEARCH } else { SEARCH }
+    }
+
+    fn clear_bounds(&self) -> [f32; 4] {
+        if self.search_only { SPOTLIGHT_CLEAR } else { CLEAR }
+    }
 
     fn searching(&self) -> bool {
         self.search_only || !self.query.trim().is_empty()
@@ -646,6 +776,8 @@ impl Panel {
             } else {
                 COLS * FULL_ROWS
             }
+        } else if self.search_only {
+            SPOTLIGHT_PAGE
         } else {
             LIST_PAGE
         }
@@ -683,6 +815,12 @@ impl Panel {
             })
             .flatten();
         let term = self.query.trim().to_lowercase();
+        if self.search_only && term.is_empty() {
+            self.results.clear();
+            self.offset = 0;
+            self.selection = None;
+            return;
+        }
         let all = self
             .catalog
             .as_ref()
@@ -814,6 +952,9 @@ impl Panel {
             let x = PAD + (index % COLS) as f32 * 95.2;
             let y = CONTENT_TOP + (index / COLS) as f32 * 82.;
             [x, y, x + 92., y + 76.]
+        } else if self.search_only {
+            let y = SPOTLIGHT_LIST_TOP + index as f32 * SPOTLIGHT_ROW_STEP;
+            [12., y, WIDTH - 12., y + 42.]
         } else {
             let y = CONTENT_TOP + index as f32 * 42.;
             [PAD, y, WIDTH - PAD, y + 39.]
@@ -826,10 +967,16 @@ impl Panel {
             return None;
         }
         let ratio = (self.page() as f32 / self.results.len() as f32).clamp(0.08, 1.);
-        let track = SCROLL_TRACK_BOTTOM - SCROLL_TRACK_TOP;
+        let top = if self.search_only { SPOTLIGHT_LIST_TOP } else { SCROLL_TRACK_TOP };
+        let bottom = if self.search_only {
+            (self.window.height - 12.).max(top + 24.)
+        } else {
+            SCROLL_TRACK_BOTTOM
+        };
+        let track = bottom - top;
         let thumb = (ratio * track).max(24.);
-        let y = SCROLL_TRACK_TOP + (track - thumb) * self.offset as f32 / max_offset as f32;
-        Some([WIDTH - 14., y, WIDTH - 10., y + thumb])
+        let y = top + (track - thumb) * self.offset as f32 / max_offset as f32;
+        Some([WIDTH - 10., y, WIDTH - 6.5, y + thumb])
     }
 
     fn set_scroll_from_y(&mut self, y: f32, grab: f32) {
@@ -977,19 +1124,25 @@ impl Panel {
         if self.more.is_some() {
             return None;
         }
-        if !self.query.is_empty() && hit(CLEAR) {
+        if !self.query.is_empty() && hit(self.clear_bounds()) {
             return Some(Target::Clear);
         }
-        if hit(SEARCH) {
+        if self.search_only && self.search_filter != SearchFilter::All && hit(SPOTLIGHT_FILTER_CHIP) {
+            return Some(Target::Filter(self.search_filter.next()));
+        }
+        if hit(self.search_bounds()) {
             return Some(Target::Query);
         }
-        if self.searching() {
+        if self.spotlight_compact() {
+            return None;
+        }
+        if !self.search_only && self.searching() {
             for filter in SearchFilter::ALL {
                 if hit(filter.bounds()) {
                     return Some(Target::Filter(filter));
                 }
             }
-        } else if hit(SCOPE) {
+        } else if !self.search_only && hit(SCOPE) {
             return Some(if self.all {
                 Target::Pinned
             } else {
@@ -1037,6 +1190,9 @@ impl Panel {
     }
 
     fn paint(&mut self) -> Result<()> {
+        if self.search_only {
+            return self.paint_spotlight();
+        }
         self.request_visible_icons();
         self.window.surface()?;
         let p = &self.window;
@@ -1051,7 +1207,7 @@ impl Panel {
         // Search pill
         let search_bg = search_edit::bg(light);
         p.tile(SEARCH, 19., search_bg);
-        let search_active = self.search_only || !self.query.is_empty() || self.hover == Some(Target::Query);
+        let search_active = !self.query.is_empty() || self.hover == Some(Target::Query);
         let search_border = if search_active {
             [accent[0], accent[1], accent[2], if light { 96 } else { 78 }]
         } else {
@@ -1399,22 +1555,31 @@ impl Panel {
         }
 
         // Footer divider & index status
-        if self.search_only {
-            p.tile([PAD, FOOTER, WIDTH - PAD, FOOTER + 1.], 0., subtle_stroke);
-            p.text(
-                "↑↓ 选择  ·  Enter 打开  ·  Tab 切换分类  ·  Esc 关闭",
-                [PAD + 2., FOOTER + 5., WIDTH - PAD, FOOTER + 30.],
-                quiet,
-                small,
-            );
-        } else {
+        if !self.search_only {
             p.tile([PAD, FOOTER, WIDTH - PAD, FOOTER + 1.], 0., subtle_stroke);
         }
         if searching && (self.index_failed || self.fallback.is_some()) {
-            let note=if let Some(reason)=self.fallback {format!("{} · {}",reason,if self.index_failed {"索引也不可用"}else{"已回退到 Windows 索引"})}else{"文件索引不可用".to_string()};
+            let note = if let Some(reason) = self.fallback {
+                format!(
+                    "{} · {}",
+                    reason,
+                    if self.index_failed {
+                        "索引也不可用"
+                    } else {
+                        "已回退到 Windows 索引"
+                    }
+                )
+            } else {
+                "文件索引不可用".to_string()
+            };
+            let note_y = if self.search_only {
+                self.window.height - 22.
+            } else {
+                FOOTER - 17.
+            };
             p.text(
                 &note,
-                [PAD + 2., FOOTER - 17., WIDTH - PAD, FOOTER - 2.],
+                [PAD + 2., note_y, WIDTH - PAD, note_y + 15.],
                 quiet,
                 small,
             );
@@ -1794,8 +1959,332 @@ impl Panel {
         self.grid() && self.query.is_empty() && (key == VK_LEFT.0 || key == VK_RIGHT.0)
     }
 
+    fn paint_spotlight(&mut self) -> Result<()> {
+        let target_h = self.spotlight_height();
+        if (self.window.height - target_h).abs() > 0.5 {
+            self.window.resize(target_h)?;
+        }
+        self.request_visible_icons();
+        self.window.surface()?;
+        let p = &self.window;
+        let accent = [72, 148, 255, 255];
+        let [_, item_font, small, centered, _, badge_font] = &self.fonts;
+        let ink = [244, 247, 252, 255];
+        let quiet = [164, 174, 190, 220];
+        let subtle_fill = [255, 255, 255, 16];
+
+        // Subtle glass rim highlight & top sheen
+        p.stroke([0.5, 0.5, WIDTH - 0.5, p.height - 0.5], 18., [255, 255, 255, 32]);
+        p.tile([18., 0.5, WIDTH - 18., 1.5], 0., [255, 255, 255, 42]);
+
+        // Magnifying glass icon directly on translucent glass
+        let icon_color = if !self.query.is_empty() {
+            [118, 178, 255, 255]
+        } else {
+            [208, 216, 228, 225]
+        };
+        self.glyphs.search.draw(
+            &p.canvas,
+            p.point([32., 32.]),
+            p.pixel(21.),
+            graphics::rgba_color(icon_color),
+            p.pixel(1.85),
+        );
+
+        // Right-side controls: optional filter chip + clear or Esc badge
+        let has_chip = self.search_filter != SearchFilter::All;
+        let text_right = if has_chip {
+            SPOTLIGHT_FILTER_CHIP[0] - 10.
+        } else if !self.query.is_empty() {
+            SPOTLIGHT_CLEAR[0] - 10.
+        } else {
+            WIDTH - 64.
+        };
+        if has_chip {
+            let chip = SPOTLIGHT_FILTER_CHIP;
+            p.tile(chip, 11., [72, 148, 255, 42]);
+            p.stroke(chip, 11., [118, 178, 255, 86]);
+            p.text(self.search_filter.label(), chip, [176, 214, 255, 255], badge_font);
+        }
+        if !self.query.is_empty() {
+            let c = SPOTLIGHT_CLEAR;
+            p.tile(c, 12., subtle_fill);
+            let fb = self.feedback(Target::Clear, false);
+            if fb[3] > 0 {
+                p.tile(c, 12., fb);
+            }
+            self.glyphs.clear.draw(
+                &p.canvas,
+                p.point([c[0] + 12., c[1] + 12.]),
+                p.pixel(10.),
+                graphics::rgba_color(quiet),
+                p.pixel(1.45),
+            );
+        } else {
+            let esc = [WIDTH - 54., 21., WIDTH - 20., 43.];
+            p.tile(esc, 6., [255, 255, 255, 14]);
+            p.stroke(esc, 6., [255, 255, 255, 26]);
+            p.text("Esc", esc, [178, 188, 204, 200], badge_font);
+        }
+
+        // Direct2D seamless translucent text, selection highlight & breathing caret
+        let text_left = 58.;
+        let text_top = 12.;
+        let text_w = (text_right - text_left).max(40.);
+        let text_h = 40.;
+        let mut caret_x = text_left;
+        if self.query.is_empty() {
+            p.text(
+                "Spotlight 搜索",
+                [text_left, text_top, text_right, text_top + text_h],
+                [186, 196, 212, 138],
+                &self.spotlight_font,
+            );
+        } else {
+            let utf16: Vec<u16> = self.query.encode_utf16().collect();
+            let layout = unsafe {
+                self.dwrite.CreateTextLayout(
+                    &utf16,
+                    &self.spotlight_font,
+                    p.pixel(text_w),
+                    p.pixel(text_h),
+                )
+            };
+            if let Ok(layout) = layout {
+                let (s0, s1) = self.edit.selection();
+                let (sel_start, sel_end) = (s0.min(utf16.len()), s1.min(utf16.len()));
+                let measure_x = |pos: usize| -> f32 {
+                    let (mut px, mut py) = (0f32, 0f32);
+                    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+                    let ok = unsafe {
+                        layout.HitTestTextPosition(pos as u32, false, &mut px, &mut py, &mut metrics)
+                    };
+                    if ok.is_ok() {
+                        (px / p.scale).clamp(0., text_w)
+                    } else {
+                        0.
+                    }
+                };
+                let x0 = measure_x(sel_start);
+                let x1 = measure_x(sel_end);
+                if sel_start != sel_end {
+                    let (lo, hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+                    p.tile(
+                        [text_left + lo, 17., text_left + hi.max(lo + 2.), 47.],
+                        5.,
+                        [56, 132, 244, 120],
+                    );
+                }
+                caret_x = text_left + x1;
+                p.canvas.text_layout(
+                    p.point([text_left, text_top]),
+                    &layout,
+                    graphics::rgba_color(ink),
+                );
+            } else {
+                p.text(
+                    &self.query,
+                    [text_left, text_top, text_right, text_top + text_h],
+                    ink,
+                    &self.spotlight_font,
+                );
+            }
+        }
+        if self.edit.focused() {
+            let alpha = self.spotlight_caret_alpha(Instant::now());
+            self.last_caret_alpha = alpha;
+            p.tile(
+                [caret_x, 19., caret_x + 2., 45.],
+                1.,
+                [112, 178, 255, alpha],
+            );
+        }
+
+        if self.spotlight_compact() {
+            self.window.canvas.finish()?;
+            self.window.show()?;
+            self.edit.place(self.hwnd(), self.window.scale, true)?;
+            return Ok(());
+        }
+
+        // Hairline divider between search bar and results
+        p.tile([16., SPOTLIGHT_BAR_HEIGHT, WIDTH - 16., SPOTLIGHT_BAR_HEIGHT + 1.], 0., [255, 255, 255, 22]);
+
+        // Empty state
+        if self.results.is_empty() {
+            let label = if self.index_due.is_some() || self.index_job.is_some() {
+                if self.everything { "正在搜索 Everything…" } else { "正在搜索…" }
+            } else if self.index_failed {
+                self.fallback.unwrap_or("文件索引不可用")
+            } else {
+                "没有匹配的结果"
+            };
+            p.text(
+                label,
+                [22., SPOTLIGHT_LIST_TOP + 6., WIDTH - 22., SPOTLIGHT_LIST_TOP + 42.],
+                quiet,
+                item_font,
+            );
+        } else {
+            // Smoothly sliding macOS-style blue selection pill
+            if let Some(hl_y) = self.spotlight_selection_y.or_else(|| self.spotlight_target_y()) {
+                let pill = [12., hl_y, WIDTH - 12., hl_y + 42.];
+                p.tile(pill, 11., [46, 122, 240, 218]);
+                p.stroke(pill, 11., [140, 192, 255, 72]);
+                p.tile([24., hl_y + 0.5, WIDTH - 24., hl_y + 1.5], 0., [255, 255, 255, 48]);
+            }
+
+            // Result rows
+            for (i, row) in self
+                .results
+                .iter()
+                .skip(self.offset)
+                .take(self.page())
+                .enumerate()
+            {
+                let bounds = self.cell(i);
+                let item_index = self.offset + i;
+                let target = Target::Item(item_index);
+                let selected = self.selection == Some(item_index);
+                let hovered = self.hover == Some(target);
+                if !selected && hovered {
+                    p.tile(bounds, 11., [255, 255, 255, 16]);
+                }
+
+                let icon_x = bounds[0] + 12.;
+                let icon_y = bounds[1] + 8.;
+                let icon_size = 26.;
+                let key = (
+                    row.app.launch_item.clone(),
+                    p.pixel(icon_size).round().max(1.) as u32,
+                );
+                if let Some(Some(bitmap)) = self.icons.get(&key) {
+                    let size = unsafe { bitmap.GetPixelSize() };
+                    let [x, y] = p.point([icon_x, icon_y]);
+                    let width = size.width as f32;
+                    let height = size.height as f32;
+                    let left = (x + (p.pixel(icon_size) - width) * 0.5).round();
+                    let top = (y + (p.pixel(icon_size) - height) * 0.5).round();
+                    p.canvas.bitmap(bitmap, [left, top, left + width, top + height]);
+                } else {
+                    let center_pt = p.point([icon_x + icon_size * 0.5, icon_y + icon_size * 0.5]);
+                    match row.kind {
+                        Kind::Setting => {
+                            self.glyphs.settings.draw(
+                                &p.canvas,
+                                center_pt,
+                                p.pixel(18.),
+                                graphics::rgba_color(if selected { ink } else { accent }),
+                                p.pixel(1.45),
+                            );
+                        }
+                        Kind::File => {
+                            self.glyphs.file.draw(
+                                &p.canvas,
+                                center_pt,
+                                p.pixel(18.),
+                                graphics::rgba_color(if selected { ink } else { quiet }),
+                                p.pixel(1.45),
+                            );
+                        }
+                        Kind::App => {
+                            let letter = row.app.name.chars().next().unwrap_or('•').to_string();
+                            p.tile(
+                                [icon_x, icon_y, icon_x + icon_size, icon_y + icon_size],
+                                7.,
+                                if selected { [255, 255, 255, 42] } else { subtle_fill },
+                            );
+                            p.text(
+                                &letter,
+                                [icon_x, icon_y, icon_x + icon_size, icon_y + icon_size],
+                                if selected { ink } else { quiet },
+                                centered,
+                            );
+                        }
+                    }
+                }
+
+                let title_ink = if selected { [255, 255, 255, 255] } else { ink };
+                let sub_ink = if selected { [220, 236, 255, 228] } else { quiet };
+                let right_limit = bounds[2] - 74.;
+                if let Some(subtitle) = &row.subtitle {
+                    p.text(
+                        &row.app.name,
+                        [bounds[0] + 48., bounds[1] + 3., right_limit, bounds[1] + 22.],
+                        title_ink,
+                        item_font,
+                    );
+                    p.text(
+                        subtitle,
+                        [bounds[0] + 48., bounds[1] + 21., right_limit, bounds[3] - 3.],
+                        sub_ink,
+                        small,
+                    );
+                } else {
+                    p.text(
+                        &row.app.name,
+                        [bounds[0] + 48., bounds[1], right_limit, bounds[3]],
+                        title_ink,
+                        item_font,
+                    );
+                }
+
+                if selected {
+                    p.text(
+                        "↵",
+                        [bounds[2] - 34., bounds[1], bounds[2] - 12., bounds[3]],
+                        [235, 245, 255, 220],
+                        centered,
+                    );
+                } else {
+                    p.text(
+                        row.kind.label(),
+                        [bounds[2] - 58., bounds[1], bounds[2] - 12., bounds[3]],
+                        [quiet[0], quiet[1], quiet[2], 175],
+                        badge_font,
+                    );
+                }
+            }
+        }
+
+        // Minimal scrollbar
+        if let Some(thumb) = self.scrollbar_thumb() {
+            let color = if self.scroll_drag.is_some() || self.scroll_hover {
+                [140, 192, 255, 190]
+            } else {
+                [222, 229, 238, 64]
+            };
+            p.tile(thumb, 1.75, color);
+        }
+
+        if self.index_failed || self.fallback.is_some() {
+            let note = if let Some(reason) = self.fallback {
+                format!(
+                    "{} · {}",
+                    reason,
+                    if self.index_failed { "索引不可用" } else { "已回退到 Windows 索引" }
+                )
+            } else {
+                "文件索引不可用".to_string()
+            };
+            let note_y = self.window.height - 20.;
+            p.text(&note, [18., note_y, WIDTH - 18., note_y + 15.], quiet, small);
+        }
+
+        self.window.canvas.finish()?;
+        self.window.show()?;
+        self.edit.place(self.hwnd(), self.window.scale, true)?;
+        Ok(())
+    }
+
     fn request_visible_icons(&mut self) {
-        let size: f32 = if self.grid() { 34. } else { 22. };
+        let size: f32 = if self.grid() {
+            34.
+        } else if self.search_only {
+            26.
+        } else {
+            22.
+        };
         let size = self.window.pixel(size).round().max(1.) as u32;
         let requests: Vec<_> = self
             .results

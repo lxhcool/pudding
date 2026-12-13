@@ -1,5 +1,4 @@
 use crate::{
-    graphics::LayerBuffer,
     shell::{self, Tile},
     tray_overflow,
 };
@@ -16,13 +15,13 @@ use windows::Win32::{
             SetThreadDpiAwarenessContext,
         },
         WindowsAndMessaging::{
-            GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-            IsWindowVisible, WINDOWPLACEMENT,
+            GetForegroundWindow, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId,
+            IsIconic, IsWindowVisible, WINDOWPLACEMENT,
         },
     },
 };
 
-const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const POLL_INTERVAL: Duration = Duration::from_millis(5000);
 
 fn executable_matches(image: &str, names: &[&str]) -> bool {
     Path::new(image)
@@ -100,13 +99,9 @@ impl Worker {
                 let _ = unsafe {
                     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
                 };
-                let mut buffer = None;
                 while let Ok(request) = input.recv() {
-                    let value = inspect(request.target, &mut buffer)
-                        .map(Reading::Rail)
-                        .or_else(|| {
-                            tray_overflow::taskbar_attention(&request.app_id).map(Reading::Taskbar)
-                        })
+                    let value = tray_overflow::taskbar_attention(&request.app_id)
+                        .map(Reading::Taskbar)
                         .unwrap_or(Reading::Unavailable);
                     if output.send((request.target, value)).is_err() {
                         break;
@@ -259,20 +254,29 @@ impl WeChatBadge {
             {
                 self.app_id = app_id.to_owned();
             }
-            if let Some(target) = next.filter(|t| unsafe { IsWindowVisible(t.hwnd()).as_bool() }) {
-                if self.worker.is_none() {
-                    self.worker = Worker::start();
-                }
-                if let Some(worker) = &mut self.worker
-                    && !worker.pending
-                {
-                    worker.pending = worker
-                        .requests
-                        .send(Request {
-                            target,
-                            app_id: self.app_id.clone(),
-                        })
-                        .is_ok();
+            if let Some(target) = next {
+                if wechat_is_foreground(target.pid) {
+                    if self.latched_unread || self.unread == Some(true) {
+                        self.latched_unread = false;
+                        self.unread = Some(false);
+                    }
+                } else if unsafe { IsWindowVisible(target.hwnd()).as_bool() } {
+                    if self.worker.is_none() {
+                        self.worker = Worker::start();
+                    }
+                    if let Some(worker) = &mut self.worker
+                        && !worker.pending
+                    {
+                        worker.pending = worker
+                            .requests
+                            .send(Request {
+                                target,
+                                app_id: self.app_id.clone(),
+                            })
+                            .is_ok();
+                    }
+                } else if self.worker.as_ref().is_some_and(|worker| !worker.pending) {
+                    self.worker = None;
                 }
             } else if self.worker.as_ref().is_some_and(|worker| !worker.pending) {
                 self.worker = None;
@@ -297,36 +301,18 @@ fn normal_bounds(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-fn inspect(target: Target, scratch: &mut Option<LayerBuffer>) -> Option<bool> {
-    let hwnd = target.hwnd();
-    if !target.alive()
-        || !unsafe {
-            IsWindow(Some(hwnd)).as_bool()
-                && IsWindowVisible(hwnd).as_bool()
-                && !IsIconic(hwnd).as_bool()
+fn wechat_is_foreground(pid: u32) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
         }
-    {
-        return None;
+        let mut fg_pid = 0;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid)) != 0 && fg_pid == pid
     }
-    let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.;
-    if scale <= 0. {
-        return None;
-    }
-    // Capture only the navigation rail, without focusing any conversation.
-    let size = ((49. * scale).ceil() as i32, (131. * scale).ceil() as i32);
-    if scratch.as_ref().is_none_or(|buffer| buffer.size() != size) {
-        *scratch = Some(LayerBuffer::new(size).ok()?);
-    }
-    let buffer = scratch.as_mut()?;
-    if !buffer.capture_client_corner(hwnd) {
-        return None;
-    }
-    let pixels = buffer.pixels_mut();
-    let unread = read_rail(pixels, size.0 as usize, scale);
-    pixels.fill(0);
-    unread
 }
 
+#[cfg(test)]
 fn read_rail(pixels: &[u32], stride: usize, scale: f32) -> Option<bool> {
     let px = |dip: f32| (dip * scale).round() as usize;
     let rgb = |p: u32| [(p >> 16) as u8, (p >> 8) as u8, p as u8];

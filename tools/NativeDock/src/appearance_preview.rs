@@ -78,8 +78,20 @@ const TRAY_BUTTON_LEFT: f64 = 4.;
 const TRAY_WIDTH: f64 = 35.;
 const INPUT_BUTTON_LEFT: f64 = 3.;
 const INPUT_BUTTON_RIGHT: f64 = INPUT_BUTTON_LEFT + STATUS_BUTTON_SIZE;
+const INPUT_WIDTH: f64 = 38.;
+const QUICK_WIDTH: f64 = 62.;
+const CLOCK_GAP: f64 = 12.;
+const CLOCK_WIDTH: f64 = 86.;
+const DESKTOP_GAP: f64 = 8.;
 const SHOW_DESKTOP_WIDTH: f64 = 16.;
-const BASE_STRIP_WIDTH: f64 = 186. + TRAY_WIDTH + SHOW_DESKTOP_WIDTH;
+const BASE_STRIP_WIDTH: f64 = TRAY_WIDTH
+    + INPUT_WIDTH
+    + QUICK_WIDTH
+    + CLOCK_GAP
+    + CLOCK_WIDTH
+    + DESKTOP_GAP
+    + SHOW_DESKTOP_WIDTH
+    + 2.;
 const BELL_WIDTH: f64 = 34.;
 const HSHELL_RUDEAPPACTIVATED: u32 = 0x8004;
 const BACKDROP_SAMPLE_STOPS: [f32; 5] = [0.08, 0.29, 0.50, 0.71, 0.92];
@@ -105,6 +117,8 @@ struct Visuals {
 }
 
 struct DockFonts {
+    factory: IDWriteFactory,
+    tabular: IDWriteTypography,
     clock_font: IDWriteTextFormat,
     date_font: IDWriteTextFormat,
     title_font: IDWriteTextFormat,
@@ -142,12 +156,22 @@ impl DockFonts {
                 Ok(font)
             }
         };
+        let tabular = unsafe {
+            let typography = fonts.CreateTypography()?;
+            typography.AddFontFeature(DWRITE_FONT_FEATURE {
+                nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                parameter: 1,
+            })?;
+            typography
+        };
         Ok(Self {
-            clock_font: format(12.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
-            date_font: format(10.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
+            clock_font: format(14., true, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            date_font: format(11.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
             title_font: format(12., false, DWRITE_FONT_WEIGHT_NORMAL)?,
             artist_font: format(10., false, DWRITE_FONT_WEIGHT_NORMAL)?,
-            input_font: format(13.25, true, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            input_font: format(15., true, DWRITE_FONT_WEIGHT_MEDIUM)?,
+            factory: fonts,
+            tabular,
         })
     }
 }
@@ -3850,7 +3874,12 @@ impl Dock {
     }
 
     fn tools_button_hit(&self) -> bool {
-        let x = self.layout.strip_left + if self.has_music { MUSIC_WIDTH } else { 0. } + TRAY_WIDTH + 112.;
+        let x = self.layout.strip_left
+            + if self.has_music { MUSIC_WIDTH } else { 0. }
+            + TRAY_WIDTH
+            + INPUT_WIDTH
+            + QUICK_WIDTH
+            + 19.;
         let y = self.position.top + self.layout.content_center();
         self.control_at(POINT {
             x:self.position.origin.x + (x * self.scale).round() as i32,
@@ -3893,21 +3922,29 @@ impl Dock {
         ) {
             return Some(Control::Input);
         }
-        if hit(status + 38., status + 93., 15.) {
+        if hit(status + INPUT_WIDTH, status + INPUT_WIDTH + QUICK_WIDTH, 16.) {
             return Some(Control::Quick);
         }
-        let tools=self.settings.preferences.workspace.button_width();
-        if tools>0. && hit(status+97.,status+127.,15.) {return Some(Control::Tools);}
-        let status=status+tools;
+        let after_quick = status + INPUT_WIDTH + QUICK_WIDTH;
+        let tools = self.settings.preferences.workspace.button_width();
+        if tools > 0. && hit(after_quick + 4., after_quick + 34., 16.) {
+            return Some(Control::Tools);
+        }
+        let after_tools = after_quick + tools;
         let bell = self.settings.preferences.show_notification_bell;
-        if bell && hit(status + 97., status + 127., 15.) {
+        if bell && hit(after_tools + 4., after_tools + 34., 16.) {
             return Some(Control::Notices);
         }
-        let clock = status + if bell { 134. } else { 100. };
-        if hit(clock, clock + 76., 18.) {
+        let clock = after_tools + if bell { BELL_WIDTH } else { 0. } + CLOCK_GAP;
+        if hit(clock, clock + CLOCK_WIDTH, 18.5) {
             return Some(Control::Calendar);
         }
-        hit(clock + 84., clock + 100., 16.).then_some(Control::ShowDesktop)
+        hit(
+            clock + CLOCK_WIDTH + DESKTOP_GAP,
+            clock + CLOCK_WIDTH + DESKTOP_GAP + SHOW_DESKTOP_WIDTH,
+            16.,
+        )
+        .then_some(Control::ShowDesktop)
     }
 
     fn status_click(&mut self, point: POINT, media: &Media) -> Result<bool> {
@@ -4610,7 +4647,7 @@ impl Dock {
                     let base = self.layout.icon;
                     let cy = top + (self.layout.content_center() - base * 0.5).max(4.) + base * 0.5;
                     if let Some(feedback) = search_feedback {
-                        let half = base * 0.5;
+                        let half = base * 0.46;
                         canvas.tile(
                             [p(center - half), p(cy - half), p(center + half), p(cy + half)],
                             p(base * 0.26),
@@ -4622,9 +4659,9 @@ impl Dock {
                     self.visuals.search.draw(
                         canvas,
                         [p(center), p(cy)],
-                        p(if search_hover { 17. } else { 16. }),
+                        p(if search_hover { 19. } else { 17.5 }),
                         rgba_color(ink),
-                        p(1.7),
+                        p(1.8),
                     );
                 }
             } else {
@@ -4940,6 +4977,7 @@ impl Dock {
             let status = offset + TRAY_WIDTH;
             let bell = self.settings.preferences.show_notification_bell;
             let extra = self.settings.preferences.workspace.button_width();
+            let after_quick = status + INPUT_WIDTH + QUICK_WIDTH;
             let (left, right, height) = match control {
                 Control::Music(MusicCommand::Previous) => (142., 166., 15.),
                 Control::Music(MusicCommand::Toggle) => (166., 194., 15.),
@@ -4954,12 +4992,12 @@ impl Dock {
                     status + INPUT_BUTTON_RIGHT,
                     STATUS_BUTTON_SIZE / 2.,
                 ),
-                Control::Quick => (status + 38., status + 93., 15.),
-                Control::Tools => (status+97.,status+127.,15.),
-                Control::Notices => (status + extra + 97., status + extra + 127., 15.),
+                Control::Quick => (status + INPUT_WIDTH, after_quick, 16.),
+                Control::Tools => (after_quick + 4., after_quick + 34., 16.),
+                Control::Notices => (after_quick + extra + 4., after_quick + extra + 34., 16.),
                 Control::Calendar => {
-                    let start = status + extra + if bell { 134. } else { 100. };
-                    (start, start + 76., 18.)
+                    let start = after_quick + extra + if bell { BELL_WIDTH } else { 0. } + CLOCK_GAP;
+                    (start, start + CLOCK_WIDTH, 18.5)
                 }
                 Control::ShowDesktop | Control::Search => continue,
             };
@@ -5102,39 +5140,39 @@ impl Dock {
         divide(x)?;
         let cx = p(x + TRAY_BUTTON_LEFT + STATUS_BUTTON_SIZE / 2.);
         let cy = p(center_y);
-        canvas.line([cx - p(5.), cy + p(2.5)], [cx, cy - p(2.5)], p(1.4), ink);
-        canvas.line([cx, cy - p(2.5)], [cx + p(5.), cy + p(2.5)], p(1.4), ink);
+        canvas.line([cx - p(6.), cy + p(3.)], [cx, cy - p(3.)], p(1.65), ink);
+        canvas.line([cx, cy - p(3.)], [cx + p(6.), cy + p(3.)], p(1.65), ink);
         if tray_unread {
-            draw_attention_dot(canvas, [cx + p(7.), cy - p(6.)], p(3.2), p(1.), ink_light);
+            draw_attention_dot(canvas, [cx + p(8.), cy - p(7.)], p(3.2), p(1.), ink_light);
         }
         x += TRAY_WIDTH;
         let input_left = x + INPUT_BUTTON_LEFT;
         let input_right = x + INPUT_BUTTON_RIGHT;
         if self.status.input.is_empty() {
-            glyph(&visuals.input, (input_left + input_right) / 2., 14.75, 0.);
+            glyph(&visuals.input, (input_left + input_right) / 2., 17., 0.);
         } else {
             canvas.formatted_text(
                 &utf16(self.status.input),
                 [
                     p(input_left),
-                    p(center_y - 10.),
+                    p(center_y - 11.),
                     p(input_right),
-                    p(center_y + 10.),
+                    p(center_y + 11.),
                 ],
                 ink,
                 &visuals.fonts.input_font,
             );
         }
-        x += 38.;
+        x += INPUT_WIDTH;
         glyph(
             match self.status.network {
                 Network::Offline => &visuals.offline,
                 Network::Wifi => &visuals.wifi,
                 Network::Ethernet => &visuals.ethernet,
             },
-            x + 16.5,
-            14.75,
-            1.25,
+            x + 18.5,
+            17.5,
+            1.45,
         );
         glyph(
             if self.status.muted {
@@ -5142,24 +5180,33 @@ impl Dock {
             } else {
                 &visuals.volume
             },
-            x + 38.5,
-            14.75,
-            1.25,
+            x + 43.5,
+            17.5,
+            1.45,
         );
-        x += 55.;
+        x += QUICK_WIDTH;
         let tools=self.settings.preferences.workspace.button_width();
         if tools>0. {
-            for dx in [-6.5,1.] {for dy in [-6.5,1.] {
+            for dx in [-7.75,1.25] {for dy in [-7.75,1.25] {
                 let left=x+19.+dx;let top=center_y+dy;
-                canvas.stroke([p(left),p(top),p(left+5.5),p(top+5.5)],p(1.4),p(1.25),ink);
+                canvas.stroke([p(left),p(top),p(left+6.5),p(top+6.5)],p(1.6),p(1.45),ink);
             }}
             x+=tools;
         }
         if self.settings.preferences.show_notification_bell {
-            glyph(&visuals.bell, x + 19., 11., 1.25);
+            glyph(&visuals.bell, x + 19., 16., 1.45);
             x += BELL_WIDTH;
         }
-        x += 7.;
+        draw_feathered_divider(
+            canvas,
+            p(x + 4.),
+            p(center_y - 9.),
+            p(center_y + 9.),
+            p(1.),
+            ink_light,
+            34,
+        )?;
+        x += CLOCK_GAP;
         let time_ink = if ink_light {
             [24, 28, 36, 255]
         } else {
@@ -5170,25 +5217,46 @@ impl Dock {
         } else {
             [202, 206, 216, 235]
         };
-        canvas.formatted_text(
-            &utf16(&self.status.time),
-            [p(x), p(center_y - 14.5), p(x + 76.), p(center_y + 0.5)],
-            rgba_color(time_ink),
-            &visuals.fonts.clock_font,
-        );
+        let time_utf16 = utf16(&self.status.time);
+        let time_layout = unsafe {
+            visuals
+                .fonts
+                .factory
+                .CreateTextLayout(&time_utf16, &visuals.fonts.clock_font, p(CLOCK_WIDTH), p(17.))
+                .and_then(|layout| {
+                    layout.SetTypography(
+                        &visuals.fonts.tabular,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: 0,
+                            length: time_utf16.len() as u32,
+                        },
+                    )?;
+                    Ok(layout)
+                })
+        };
+        if let Ok(layout) = time_layout {
+            canvas.text_layout([p(x), p(center_y - 16.5)], &layout, rgba_color(time_ink));
+        } else {
+            canvas.formatted_text(
+                &time_utf16,
+                [p(x), p(center_y - 16.5), p(x + CLOCK_WIDTH), p(center_y + 0.5)],
+                rgba_color(time_ink),
+                &visuals.fonts.clock_font,
+            );
+        }
         canvas.formatted_text(
             &utf16(&self.status.date),
-            [p(x), p(center_y + 0.5), p(x + 76.), p(center_y + 14.5)],
+            [p(x), p(center_y + 0.5), p(x + CLOCK_WIDTH), p(center_y + 16.)],
             rgba_color(date_ink),
             &visuals.fonts.date_font,
         );
         // Far-right "Show Desktop" sliver hairline (Win+D): ultra-thin 1px feathered line.
-        let desktop_cx = x + 93.;
+        let desktop_cx = x + CLOCK_WIDTH + DESKTOP_GAP + 9.;
         draw_feathered_divider(
             canvas,
             p(desktop_cx),
-            p(center_y - 11.),
-            p(center_y + 11.),
+            p(center_y - 12.),
+            p(center_y + 12.),
             p(1.),
             ink_light,
             58,
@@ -5424,14 +5492,14 @@ fn draw_feathered_divider(
 fn draw_indicator(canvas: &Drawing, light: bool, indicator: Indicator, x: f32, y: f32, scale: f32) {
     let (width, height, color) = match (indicator, light) {
         (Indicator::Closed, _) => return,
-        (Indicator::Background, false) => (3., 3., [199, 219, 208, 155]),
-        (Indicator::Background, true) => (3., 3., [23, 32, 28, 155]),
-        (Indicator::Minimized, false) => (3.5, 3.5, [213, 236, 222, 170]),
-        (Indicator::Minimized, true) => (3.5, 3.5, [17, 26, 22, 180]),
-        (Indicator::Open, false) => (4., 4., [225, 246, 234, 235]),
-        (Indicator::Open, true) => (4., 4., [6, 17, 12, 240]),
-        (Indicator::Active, false) => (8., 3., [234, 251, 241, 255]),
-        (Indicator::Active, true) => (8., 3., [5, 16, 11, 255]),
+        (Indicator::Background, false) => (3.8, 3.8, [212, 232, 220, 205]),
+        (Indicator::Background, true) => (3.8, 3.8, [20, 30, 26, 195]),
+        (Indicator::Minimized, false) => (4.2, 4.2, [220, 242, 229, 220]),
+        (Indicator::Minimized, true) => (4.2, 4.2, [15, 24, 20, 215]),
+        (Indicator::Open, false) => (4.5, 4.5, [230, 248, 238, 245]),
+        (Indicator::Open, true) => (4.5, 4.5, [6, 17, 12, 245]),
+        (Indicator::Active, false) => (10., 3.2, [238, 252, 244, 255]),
+        (Indicator::Active, true) => (10., 3.2, [5, 16, 11, 255]),
     };
     let width = width * scale / 2.;
     let height = height * scale / 2.;

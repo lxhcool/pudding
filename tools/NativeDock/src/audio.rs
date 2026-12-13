@@ -134,3 +134,64 @@ fn capture(player: u32, state: &CaptureState) -> Result<(), WasapiError> {
     let _ = client.stop_stream();
     result
 }
+
+pub fn is_process_playing(target_pid: u32, matcher: impl Fn(&str) -> bool) -> bool {
+    use windows::{
+        Win32::{
+            Media::Audio::{
+                AudioSessionStateActive, Endpoints::IAudioMeterInformation, IAudioSessionControl2,
+                IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia,
+                eRender,
+            },
+            System::Com::{CLSCTX_ALL, CoCreateInstance},
+        },
+        core::Interface,
+    };
+    unsafe {
+        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(manager): windows::core::Result<IAudioSessionManager2> =
+            device.Activate(CLSCTX_ALL, None)
+        else {
+            return false;
+        };
+        let Ok(sessions) = manager.GetSessionEnumerator() else {
+            return false;
+        };
+        let Ok(count) = sessions.GetCount() else {
+            return false;
+        };
+        for i in 0..count {
+            let Ok(control) = sessions.GetSession(i) else {
+                continue;
+            };
+            if control.GetState().ok() != Some(AudioSessionStateActive) {
+                continue;
+            }
+            let Ok(control2) = control.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let Ok(pid) = control2.GetProcessId() else {
+                continue;
+            };
+            let matched = pid == target_pid
+                || (pid != 0
+                    && crate::shell::process_image(pid).is_some_and(|image| matcher(&image)));
+            if !matched {
+                continue;
+            }
+            if let Ok(meter) = control.cast::<IAudioMeterInformation>()
+                && meter.GetPeakValue().is_ok_and(|peak| peak > 0.0005)
+            {
+                return true;
+            }
+        }
+        false
+    }
+}

@@ -60,10 +60,10 @@ impl Default for Config {
         Self {
             slots: [Search, Load, Text, Clipboard, Shelf, Scene].map(|kind| Slot {
                 kind,
-                enabled: true,
+                enabled: kind != Search,
             }),
             button: true,
-            hotkey: 0,
+            hotkey: 0x0120,
             everything: false,
             text: 0,
             gpu: false,
@@ -247,9 +247,13 @@ mod tests {
                 Module::Scene
             ]
         );
-        c.change(Tool::SearchButton);
         assert_eq!(c.search_width(), 0.);
         assert_eq!(c.button_width(), 34.);
+        c.change(Tool::SearchButton);
+        assert_eq!(c.search_width(), 32.);
+        assert_eq!(c.button_width(), 34.);
+        c.change(Tool::SearchButton);
+        assert_eq!(c.search_width(), 0.);
         c.change(Tool::SearchButton);
         for (i, _) in old.popup_slots() {
             c.change(Tool::Toggle(i));
@@ -264,7 +268,7 @@ mod tests {
         assert_eq!(c.button_width(), 34.);
         c.change(Tool::Button);
         assert_eq!(c.button_width(), 0.);
-        assert!(c.contains(Module::Search));
+        assert!(!c.contains(Module::Search));
         c.change(Tool::Button);
         for i in 0..5 {
             c.change(Tool::Toggle(i));

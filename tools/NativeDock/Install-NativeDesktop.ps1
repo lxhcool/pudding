@@ -151,14 +151,22 @@ function Stop-PuddingRuntime($runtime) {
     }
 }
 
-$previous = Get-PuddingRuntime | Select-Object -First 1
-$previousPath = if ($previous) { $previous.Process.Path }
-if ($previous) {
-    $installPattern = '^' + [regex]::Escape($product) + '\\app-rust-\d+\.\d+\.\d+\\Pudding\.exe$'
+$installPattern = '^' + [regex]::Escape($product) + '\\app-rust-\d+\.\d+\.\d+\\Pudding\.exe$'
+$runtimes = @(Get-PuddingRuntime)
+foreach ($previous in $runtimes) {
+    $previousPath = $previous.Process.Path
     if (!$previousPath -or ($previousPath -ne $priorTarget -and $previousPath -notmatch $installPattern)) {
         throw "A different Pudding instance owns the runtime (PID $($previous.Process.Id), $previousPath)."
     }
     Stop-PuddingRuntime $previous
+}
+foreach ($leftover in @(Get-Process -Name Pudding -ErrorAction SilentlyContinue)) {
+    $leftoverPath = $null
+    try { $leftoverPath = $leftover.Path } catch {}
+    if ($leftoverPath -and ($leftoverPath -eq $priorTarget -or $leftoverPath -match $installPattern)) {
+        Stop-Process -Id $leftover.Id -Force -ErrorAction SilentlyContinue
+        [void]$leftover.WaitForExit(3000)
+    }
 }
 
 $dockExpected = $true

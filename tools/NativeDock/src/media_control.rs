@@ -386,13 +386,19 @@ fn read_player(
             let native = image
                 .as_deref()
                 .and_then(|image| netease.track(native_pid, image));
+            let netease_audible = !system_is_netease
+                && native.as_ref().and_then(|track| track.playing) != Some(true)
+                && crate::audio::is_process_playing(native_pid, is_netease);
             if system_is_netease
                 || system.is_none()
                 || native.as_ref().and_then(|track| track.playing) == Some(true)
+                || netease_audible
             {
                 let track = native
                     .map(|mut track| {
-                        if system_is_netease {
+                        if netease_audible {
+                            track.playing = Some(true);
+                        } else if system_is_netease {
                             track.playing = track
                                 .playing
                                 .or_else(|| system.as_ref().map(|(_, _, playing)| *playing));
@@ -400,9 +406,15 @@ fn read_player(
                         track
                     })
                     .or_else(|| {
-                        let (id, session, playing) =
-                            system.as_ref().filter(|_| system_is_netease)?;
-                        Some(read_track(session, id, *playing, last_cover))
+                        if let Some((id, session, playing)) =
+                            system.as_ref().filter(|_| system_is_netease)
+                        {
+                            return Some(read_track(session, id, *playing, last_cover));
+                        }
+                        netease_audible.then(|| Track {
+                            playing: Some(true),
+                            ..Default::default()
+                        })
                     });
                 return Some(Reading {
                     player: Player::NetEase(native_pid),

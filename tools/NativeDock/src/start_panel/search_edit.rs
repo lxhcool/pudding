@@ -40,7 +40,13 @@ pub struct SearchEdit {
 }
 
 impl SearchEdit {
-    pub fn new(instance: HINSTANCE, owner: HWND, scale: f32, light: bool) -> Result<Self> {
+    pub fn new(
+        instance: HINSTANCE,
+        owner: HWND,
+        scale: f32,
+        light: bool,
+        spotlight: bool,
+    ) -> Result<Self> {
         unsafe {
             static REGISTERED: OnceLock<bool> = OnceLock::new();
             REGISTERED.get_or_init(|| {
@@ -52,8 +58,13 @@ impl SearchEdit {
                     ..Default::default()
                 }) != 0
             });
+            let host_ex = if spotlight {
+                WS_EX_TOOLWINDOW | WS_EX_LAYERED
+            } else {
+                WS_EX_TOOLWINDOW
+            };
             let host = Window(CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                host_ex,
                 CLASS,
                 w!(""),
                 WS_POPUP | WS_CLIPCHILDREN,
@@ -66,6 +77,9 @@ impl SearchEdit {
                 Some(instance),
                 None,
             )?);
+            if spotlight {
+                let _ = SetLayeredWindowAttributes(host.0, COLORREF(0), 1, LWA_ALPHA);
+            }
             let _ = SetWindowLongPtrW(host.0, GWLP_USERDATA, isize::from(light));
             let edit = Window(CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -82,7 +96,7 @@ impl SearchEdit {
                 None,
             )?);
             let font = CreateFontW(
-                -(13.5 * scale).round().max(1.) as i32,
+                -((if spotlight { 21. } else { 13.5 }) * scale).round().max(1.) as i32,
                 0,
                 0,
                 0,
@@ -136,14 +150,19 @@ impl SearchEdit {
         hwnd == self.host.0 || hwnd == self.edit.0
     }
 
-    pub fn place(&mut self, owner: HWND, scale: f32) -> Result<()> {
+    pub fn place(&mut self, owner: HWND, scale: f32, spotlight: bool) -> Result<()> {
         let px = |value: f32| (value * scale).round() as i32;
         let mut owner_bounds = RECT::default();
         unsafe { GetWindowRect(owner, &mut owner_bounds)? };
-        let left = owner_bounds.left + px(64.);
-        let top = owner_bounds.top + px(34.);
-        let width = px(super::WIDTH - 64. - 62.).max(1);
-        let height = px(19.).max(1);
+        let (x, y, right_pad, h) = if spotlight {
+            (58., 16., 76., 32.)
+        } else {
+            (64., 34., 62., 19.)
+        };
+        let left = owner_bounds.left + px(x);
+        let top = owner_bounds.top + px(y);
+        let width = px(super::WIDTH - x - right_pad).max(1);
+        let height = px(h).max(1);
         let bounds = RECT {
             left,
             top,
@@ -222,6 +241,20 @@ impl SearchEdit {
 
     pub fn composing(&self) -> bool {
         !self.composition().is_empty()
+    }
+
+    pub fn selection(&self) -> (usize, usize) {
+        let mut start = 0u32;
+        let mut end = 0u32;
+        unsafe {
+            let _ = SendMessageW(
+                self.edit.0,
+                0x00b0, // EM_GETSEL
+                Some(WPARAM((&mut start as *mut u32) as usize)),
+                Some(LPARAM((&mut end as *mut u32) as isize)),
+            );
+        }
+        (start as usize, end as usize)
     }
 
     pub fn text(&self) -> String {

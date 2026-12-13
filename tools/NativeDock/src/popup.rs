@@ -18,6 +18,7 @@ use windows::{
 
 pub const POPUP_GAP: f64 = 8.;
 pub const DARK_SURFACE_TINT: [u8; 4] = [24, 26, 31, 208];
+pub const SPOTLIGHT_SURFACE_TINT: [u8; 4] = [24, 27, 35, 174];
 const MENU_TINT: [u8; 4] = DARK_SURFACE_TINT;
 pub const OPEN_DURATION: Duration = Duration::from_millis(185);
 pub const CLOSE_DURATION: Duration = Duration::from_millis(130);
@@ -61,7 +62,8 @@ pub struct Popup {
     pub light: bool,
     status_tint: Option<[u8; 4]>,
     embedded: bool,
-    slide_up: bool,
+    slide_factor: f32,
+    custom_radius: Option<f32>,
     motion: MotionPhase,
     shown: bool,
 }
@@ -101,7 +103,8 @@ impl Popup {
             light: false,
             status_tint,
             embedded: false,
-            slide_up: true,
+            slide_factor: 1.,
+            custom_radius: None,
             motion: MotionPhase::Unshown,
             shown: false,
         })
@@ -146,7 +149,8 @@ impl Popup {
             light,
             status_tint: None,
             embedded: true,
-            slide_up: true,
+            slide_factor: 1.,
+            custom_radius: None,
             motion: MotionPhase::Open,
             shown: true,
         })
@@ -154,7 +158,23 @@ impl Popup {
 
     pub fn fade_in_place(&mut self, origin: POINT) {
         self.origin = origin;
-        self.slide_up = false;
+        self.slide_factor = 0.;
+    }
+
+    pub fn place_spotlight(&mut self, origin: POINT, radius: f32) -> Result<()> {
+        self.origin = origin;
+        self.slide_factor = -0.65;
+        self.custom_radius = Some(radius);
+        if let Some(glass) = &self.glass {
+            let (w, h) = pixels(self.width, self.height, self.scale);
+            glass.update(
+                w,
+                h,
+                radius * self.scale,
+                self.status_tint.unwrap_or(MENU_TINT),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn bounds(&self) -> RECT {
@@ -180,7 +200,7 @@ impl Popup {
 
     pub fn resize(&mut self, height: f32) -> Result<()> {
         let (width, pixels_high) = pixels(self.width, height, self.scale);
-        let canvas = Drawing::new(width, pixels_high)?;
+        self.canvas.resize(width, pixels_high)?;
         if let Some(glass) = &self.glass {
             let radius = self.radius();
             glass.update(
@@ -190,7 +210,6 @@ impl Popup {
                 self.status_tint.unwrap_or(MENU_TINT),
             )?;
         }
-        self.canvas = canvas;
         self.height = height;
         Ok(())
     }
@@ -342,8 +361,8 @@ impl Popup {
             (offset, alpha)
         };
         let mut origin = self.origin;
-        if self.slide_up {
-            origin.y += (offset * self.scale).round() as i32;
+        if self.slide_factor != 0. {
+            origin.y += (offset * self.slide_factor * self.scale).round() as i32;
         }
         let alpha_byte = (alpha * 255.).round().clamp(1., 255.) as u8;
         let (width, height) = pixels(self.width, self.height, self.scale);
@@ -463,7 +482,8 @@ impl Popup {
     }
 
     fn radius(&self) -> f32 {
-        if self.status_tint.is_some() { 14. } else { 12. }
+        self.custom_radius
+            .unwrap_or(if self.status_tint.is_some() { 14. } else { 12. })
     }
 
     pub fn surface(&mut self) -> Result<()> {

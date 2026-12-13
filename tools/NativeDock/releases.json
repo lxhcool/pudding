@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.1.337",
+    "date": "2026-12-13",
+    "notes": [
+      "全新居中悬浮 Spotlight 精简搜索条：默认隐藏 Dock 搜索图标，按 Alt + 空格 随时呼出，支持透明大号输入、动态展开结果与平滑滑动高亮动效。",
+      "优化 Dock 右侧状态图标、时钟与日期比例，时钟启用等宽数字避免跳秒晃动，并增强运行指示点清晰度。",
+      "修复微信在前台或操作时因未读红点抓取导致偶发无法点击的问题，同时修复弹窗缩放渲染、网页视频暂停后网易云播放不切换及升级时旧进程残留。"
+    ],
+    "notes_en": [
+      "Added a centered macOS-style Spotlight search bar: Dock search icon is hidden by default and opens via Alt + Space with seamless glass typing, dynamic results, and smooth highlight motion.",
+      "Balanced Dock status icon, clock, and indicator proportions with tabular clock figures to prevent jitter.",
+      "Fixed WeChat click interference during active use, NetEase playback switching after pausing a browser video, popup resize rendering, and leftover process cleanup on upgrade."
+    ]
+  },
+  {
     "version": "0.1.319",
     "date": "2026-12-12",
     "notes": ["搜索移到开始按钮旁。点击放大镜或使用全局快捷键可直接输入，支持按应用、设置和文件筛选。可在快捷工具设置中隐藏图标。"],
