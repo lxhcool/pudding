@@ -1,4 +1,6 @@
 pub mod board;
+pub mod cards;
+pub mod layout;
 use crate::{
     desktop::Window,
     graphics::{Drawing, color},
@@ -36,11 +38,6 @@ impl Default for ClockConfig {
     }
 }
 
-impl ClockConfig {
-    fn unit(self) -> f32 {
-        [7.5, 10., 14.][usize::from(self.size.min(2))]
-    }
-}
 
 const DIGITS: [[u8; 7]; 10] = [
     [14, 17, 19, 21, 25, 17, 14],
@@ -201,8 +198,8 @@ pub fn draw(canvas: &Drawing, x: f32, y: f32, unit: f32, clock: SYSTEMTIME) -> R
     }
 
     // Mini dot-matrix date row: "MM.DD  DAY" centered under the time
-    let weekday = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
-        [usize::from(clock.wDayOfWeek.min(6))];
+    let weekday =
+        ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][usize::from(clock.wDayOfWeek.min(6))];
     let text = format!("{:02}.{:02} {}", clock.wMonth, clock.wDay, weekday);
     let total_cols = mini_text_cols(&text);
     let sub = unit * 0.56;
@@ -225,117 +222,6 @@ pub fn draw(canvas: &Drawing, x: f32, y: f32, unit: f32, clock: SYSTEMTIME) -> R
 
 pub const WIDTH: f32 = 29.;
 pub const HEIGHT: f32 = 16.;
-const EDGE_MARGIN_DIP: f32 = 32.;
-pub const POSITION_PRESETS: [(&str, (u16, u16)); 9] = [
-    ("左上", (0, 0)),
-    ("上方居中", (500, 0)),
-    ("右上", (1000, 0)),
-    ("左侧居中", (0, 500)),
-    ("屏幕居中", (500, 500)),
-    ("右侧居中", (1000, 500)),
-    ("左下", (0, 1000)),
-    ("下方居中", (500, 1000)),
-    ("右下", (1000, 1000)),
-];
-
-#[derive(Clone, Copy)]
-struct Axis {
-    first: f32,
-    middle: f32,
-    last: f32,
-}
-
-impl Axis {
-    fn new(first: f32, middle: f32, last: f32, margin: f32) -> Self {
-        let middle = middle.clamp(first, last.max(first));
-        Self {
-            first: (first + margin).min(middle),
-            middle,
-            last: (last - margin).max(middle),
-        }
-    }
-
-    fn at(self, value: u16) -> f32 {
-        if value <= 500 {
-            self.first + (self.middle - self.first) * f32::from(value) / 500.
-        } else {
-            self.middle + (self.last - self.middle) * f32::from(value.min(1000) - 500) / 500.
-        }
-    }
-
-    fn ratio(self, point: f32) -> u16 {
-        let (start, end, base) = if point < self.middle {
-            (self.first, self.middle, 0.)
-        } else {
-            (self.middle, self.last, 500.)
-        };
-        (base + 500. * ((point - start) / (end - start).max(f32::EPSILON)).clamp(0., 1.)).round()
-            as u16
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct ClockLayout {
-    pub unit: f32,
-    horizontal: Axis,
-    vertical: Axis,
-}
-
-impl ClockLayout {
-    // Map physical monitor pixels to either the desktop or its scaled preview.
-    // Inset the clock from the work area while keeping the physical screen center.
-    pub fn new(
-        (work, screen, dpi): (RECT, RECT, f64),
-        config: ClockConfig,
-        [x, y]: [f32; 2],
-        scale: f32,
-    ) -> Self {
-        let unit = (config.unit() * dpi as f32)
-            .min((work.right - work.left).max(1) as f32 / WIDTH)
-            .min((work.bottom - work.top).max(1) as f32 / HEIGHT)
-            * scale;
-        let margin = EDGE_MARGIN_DIP * dpi as f32 * scale;
-        Self {
-            unit,
-            horizontal: Axis::new(
-                x + (work.left - screen.left) as f32 * scale + WIDTH * unit / 2.,
-                x + (screen.right - screen.left) as f32 * scale / 2.,
-                x + (work.right - screen.left) as f32 * scale - WIDTH * unit / 2.,
-                margin,
-            ),
-            vertical: Axis::new(
-                y + (work.top - screen.top) as f32 * scale + HEIGHT * unit / 2.,
-                y + (screen.bottom - screen.top) as f32 * scale / 2.,
-                y + (work.bottom - screen.top) as f32 * scale - HEIGHT * unit / 2.,
-                margin,
-            ),
-        }
-    }
-
-    pub fn center(self, (x, y): (u16, u16)) -> [f32; 2] {
-        [self.horizontal.at(x), self.vertical.at(y)]
-    }
-
-    pub fn bounds(self, position: (u16, u16)) -> [f32; 4] {
-        let [x, y] = self.center(position);
-        let (w, h) = (WIDTH * self.unit / 2., HEIGHT * self.unit / 2.);
-        [x - w, y - h, x + w, y + h]
-    }
-
-    pub fn drag_to(self, x: f32, y: f32, previous: (u16, u16)) -> (u16, u16) {
-        let x = x.clamp(self.horizontal.first, self.horizontal.last);
-        let y = y.clamp(self.vertical.first, self.vertical.last);
-        for (_, anchor) in POSITION_PRESETS {
-            let [cx, cy] = self.center(anchor);
-            let radius = if previous == anchor { 16. } else { 12. };
-            if (x - cx).hypot(y - cy) <= radius {
-                return anchor;
-            }
-        }
-        (self.horizontal.ratio(x), self.vertical.ratio(y))
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 struct Host {
     parent: HWND,
@@ -345,95 +231,6 @@ struct Host {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preset_positions_match_the_desktop_at_each_size() {
-        let screen = RECT {
-            left: -1920,
-            top: 100,
-            right: 0,
-            bottom: 1180,
-        };
-        let work = RECT {
-            left: -1856,
-            top: 100,
-            right: 0,
-            bottom: 1100,
-        };
-        for size in 0..3 {
-            let config = ClockConfig {
-                size,
-                ..ClockConfig::default()
-            };
-            let desktop = ClockLayout::new((work, screen, 1.5), config, [-1920., 100.], 1.);
-            let preview = ClockLayout::new((work, screen, 1.5), config, [30., 80.], 0.2);
-            assert_eq!(desktop.center((config.x, config.y)), [-960., 640.]);
-            let margin = EDGE_MARGIN_DIP * 1.5;
-            assert_eq!(
-                desktop.bounds((0, 0))[..2],
-                [-1856. + margin, 100. + margin]
-            );
-            assert_eq!(desktop.bounds((1000, 1000))[2..], [-margin, 1100. - margin]);
-            assert_eq!(desktop.bounds((500, 0))[1], 100. + margin);
-            assert_eq!(desktop.center((500, 0))[0], -960.);
-            let presets = POSITION_PRESETS.map(|(_, point)| point);
-            for position in presets.into_iter().chain([(317, 682)]) {
-                let [x, y] = desktop.center(position);
-                let [px, py] = preview.center(position);
-                assert!((px - (30. + (x + 1920.) * 0.2)).abs() < 0.001);
-                assert!((py - (80. + (y - 100.) * 0.2)).abs() < 0.001);
-                assert_eq!(preview.drag_to(px, py, (317, 682)), position);
-            }
-        }
-    }
-
-    #[test]
-    fn margin_yields_to_the_clock_on_a_small_work_area() {
-        let screen = RECT {
-            left: 0,
-            top: 0,
-            right: 430,
-            bottom: 240,
-        };
-        let work = RECT {
-            bottom: 228,
-            ..screen
-        };
-        let config = ClockConfig {
-            size: 2,
-            ..ClockConfig::default()
-        };
-        let layout = ClockLayout::new((work, screen, 1.), config, [0., 0.], 1.);
-        let center = layout.center((500, 500));
-        assert_eq!(center, [215., 116.]);
-        for (_, position) in POSITION_PRESETS {
-            let [l, t, r, b] = layout.bounds(position);
-            assert!(l >= 0. && t >= 0. && r <= 430. && b <= 228.);
-        }
-    }
-
-    #[test]
-    fn dragging_snaps_near_each_point_and_releases_outside_it() {
-        let screen = RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1080,
-        };
-        let preview =
-            ClockLayout::new((screen, screen, 1.), ClockConfig::default(), [0., 0.], 0.25);
-        for (_, position) in POSITION_PRESETS {
-            let [x, y] = preview.center(position);
-            let dx = if position.0 == 1000 { -1. } else { 1. };
-            let dy = if position.1 == 1000 { -1. } else { 1. };
-            assert_eq!(
-                preview.drag_to(x + dx * 8., y + dy * 6., (300, 300)),
-                position
-            );
-            assert_eq!(preview.drag_to(x + dx * 15., y, position), position);
-            assert_ne!(preview.drag_to(x + dx * 18., y, position), position);
-        }
-    }
 
     #[test]
     fn previous_styles_keep_the_saved_size_and_position() {
@@ -522,152 +319,5 @@ fn desktop_host(shell_request: &mut HWND, screen: RECT) -> Option<Host> {
             parent: root,
             after: icons,
         })
-    }
-}
-
-#[derive(PartialEq)]
-struct Frame {
-    config: ClockConfig,
-    bounds: RECT,
-    minute: [u16; 5],
-}
-
-#[derive(Default)]
-pub struct DesktopClock {
-    window: Option<(Window, Host)>,
-    last: Option<Frame>,
-    next_check: Option<Instant>,
-    requested_shell: HWND,
-}
-
-impl DesktopClock {
-    pub fn poll(&mut self, instance: HINSTANCE, config: ClockConfig, now: Instant) {
-        if !config.enabled {
-            self.window = None;
-            self.last = None;
-            self.next_check = None;
-            return;
-        }
-        if self.next_check.is_some_and(|next| now < next)
-            && self
-                .last
-                .as_ref()
-                .is_none_or(|frame| frame.config == config)
-        {
-            return;
-        }
-        self.next_check = Some(now + Duration::from_secs(1));
-        if self.update(instance, config).is_err() {
-            self.window = None;
-            self.last = None;
-        }
-    }
-
-    fn update(&mut self, instance: HINSTANCE, config: ClockConfig) -> Result<()> {
-        let display = crate::appearance_preview::display_info();
-        let screen = display.1;
-        let Some(host) = desktop_host(&mut self.requested_shell, screen) else {
-            self.window = None;
-            self.last = None;
-            return Ok(());
-        };
-        if !self
-            .window
-            .as_ref()
-            .is_some_and(|(w, h)| *h == host && unsafe { IsWindow(Some(w.0)).as_bool() })
-        {
-            let window = Window::child_with_style(
-                instance,
-                host.parent,
-                w!("Pudding Desktop Clock"),
-                WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW,
-            )?;
-            self.window = Some((window, host));
-            self.last = None;
-        }
-        let hwnd = self.window.as_ref().unwrap().0.0;
-        let layout = ClockLayout::new(display, config, [screen.left as f32, screen.top as f32], 1.);
-        let unit = layout.unit;
-        let (width, height) = (
-            (WIDTH * unit).round() as i32,
-            (HEIGHT * unit).round() as i32,
-        );
-        let [left, top, _, _] = layout.bounds((config.x, config.y));
-        let mut origin = POINT {
-            x: left.round() as i32,
-            y: top.round() as i32,
-        };
-        unsafe { ScreenToClient(host.parent, &mut origin).ok()? };
-        let bounds = RECT {
-            left: origin.x,
-            top: origin.y,
-            right: origin.x + width,
-            bottom: origin.y + height,
-        };
-        let clock = unsafe { GetLocalTime() };
-        let frame = Frame {
-            config,
-            bounds,
-            minute: [
-                clock.wYear,
-                clock.wMonth,
-                clock.wDay,
-                clock.wHour,
-                clock.wMinute,
-            ],
-        };
-        if self.last.as_ref() == Some(&frame) {
-            return Ok(());
-        }
-        if self.last.as_ref().is_some_and(|old| {
-            old.minute == frame.minute
-                && old.config.size == frame.config.size
-                && old.bounds.right - old.bounds.left == width
-                && old.bounds.bottom - old.bounds.top == height
-        }) {
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    origin.x,
-                    origin.y,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
-                )?;
-            }
-            self.last = Some(frame);
-            return Ok(());
-        }
-
-        let mut canvas = Drawing::new(width, height)?;
-        canvas.begin(None, color(0, 0, 0, 0))?;
-        draw(&canvas, 0., 0., unit, clock)?;
-        canvas.finish()?;
-        canvas.show(hwnd, origin, None)?;
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|previous| previous.bounds != bounds)
-        {
-            let order = if self.last.is_some() {
-                SWP_NOZORDER
-            } else {
-                SWP_SHOWWINDOW
-            };
-            unsafe {
-                SetWindowPos(
-                    hwnd,
-                    Some(host.after),
-                    origin.x,
-                    origin.y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | order,
-                )?
-            };
-        }
-        self.last = Some(frame);
-        Ok(())
     }
 }

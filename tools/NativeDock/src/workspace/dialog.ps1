@@ -237,7 +237,8 @@ $winBg = if ($editing) { if ($light) { '#F5F7FA' } else { '#181A1F' } } else { $
       </StackPanel>
      </Grid>
     </Border>
-    <StackPanel Name="form" Visibility="Collapsed">
+    <ScrollViewer Name="form" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <StackPanel Margin="0,0,7,0">
      <TextBlock Text="待办事项" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
      <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg">
       <TextBox Name="task" MaxLength="120"/>
@@ -250,16 +251,43 @@ $winBg = if ($editing) { if ($light) { '#F5F7FA' } else { '#181A1F' } } else { $
      <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg">
       <TextBox Name="city" MaxLength="40"/>
      </Border>
+     <UniformGrid Columns="3" Margin="0,12,0,0">
+      <StackPanel Margin="0,0,6,0">
+       <TextBlock Text="上班 · HH:mm" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
+       <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="workStart" MaxLength="5"/></Border>
+      </StackPanel>
+      <StackPanel Margin="0,0,6,0">
+       <TextBlock Text="下班 · HH:mm" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
+       <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="workEnd" MaxLength="5"/></Border>
+      </StackPanel>
+      <StackPanel>
+       <TextBlock Text="发薪日 · 1–31" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
+       <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="payDay" MaxLength="2"/></Border>
+      </StackPanel>
+     </UniformGrid>
+     <UniformGrid Columns="2" Margin="0,12,0,0">
+      <StackPanel Margin="0,0,6,0">
+       <TextBlock Text="倒数日名称" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
+       <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="eventName" MaxLength="12"/></Border>
+      </StackPanel>
+      <StackPanel>
+       <TextBlock Text="日期 · yyyy-MM-dd" FontSize="12" Foreground="$muted" Margin="0,0,0,5"/>
+       <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="deadline" MaxLength="10"/></Border>
+      </StackPanel>
+     </UniformGrid>
+     <TextBlock Text="竖版贴纸 · 两个字" FontSize="12" Foreground="$muted" Margin="0,12,0,5"/>
+     <Border CornerRadius="8" BorderBrush="$stroke" BorderThickness="1" Background="$inputBg"><TextBox Name="sticker" MaxLength="2"/></Border>
      <TextBlock Text="场景音频输出" FontSize="12" Foreground="$muted" Margin="0,12,0,5"/>
      <ComboBox Name="output" Height="34"/>
     </StackPanel>
+    </ScrollViewer>
    </Grid>
   </DockPanel>
  </Border>
 </Window>
 "@
 $window = [Windows.Markup.XamlReader]::Load([Xml.XmlNodeReader]::new($markup))
-foreach ($name in 'heading','hint','cancel','aux','ok','headerAction','searchArea','query','queryPlaceholder','listArea','items','emptyState','emptyIcon','emptyTitle','emptySub','countPill','countText','footerHint','headerIcon','form','task','minutes','city','output') {
+foreach ($name in 'heading','hint','cancel','aux','ok','headerAction','searchArea','query','queryPlaceholder','listArea','items','emptyState','emptyIcon','emptyTitle','emptySub','countPill','countText','footerHint','headerIcon','form','task','minutes','city','output','eventName','deadline','sticker','workStart','workEnd','payDay') {
     Set-Variable -Name $name -Value ($window.FindName($name))
 }
 $rowBtnStyle = $window.FindResource('RowIconButton')
@@ -554,6 +582,7 @@ $query.Add_PreviewKeyDown({
 })
 if ($editing) {
     Set-Svg $headerIcon 'M 12,3 L 15,6 L 6,15 L 3,15 L 3,12 Z'
+    $window.Height = [Math]::Min(684, [Windows.SystemParameters]::WorkArea.Height)
     $heading.Text = '桌面信息'
     $hint.Text = '改动待办或时长会重新计时，留空可清除待办。'
     $footerHint.Text = 'Esc 取消'
@@ -563,6 +592,12 @@ if ($editing) {
     $task.Text = $data.task
     $minutes.Text = [string][int]$data.minutes
     $city.Text = $data.city
+    $workStart.Text = if ($data.work_start) { $data.work_start } else { '09:00' }
+    $workEnd.Text = if ($data.work_end) { $data.work_end } else { '18:00' }
+    $payDay.Text = if ($data.pay_day) { [string]$data.pay_day } else { '10' }
+    $eventName.Text = $data.event
+    $deadline.Text = $data.deadline
+    $sticker.Text = if ($data.sticker) { $data.sticker } else { '圆满' }
     [void]$output.Items.Add('保持当前输出')
     $output.SelectedIndex = 0
     $state.ids = @('')
@@ -578,9 +613,16 @@ if ($editing) {
     $ok.Content = '保存'
     $ok.Add_Click({
         if ($minutes.Text -notmatch '^\d{1,6}$') {$hint.Text='请输入 0 到 999999 之间的整数。';return}
+        $clockPattern='^([01][0-9]|2[0-3]):[0-5][0-9]$'
+        if ($workStart.Text -notmatch $clockPattern -or $workEnd.Text -notmatch $clockPattern -or $workEnd.Text -le $workStart.Text) {$hint.Text='请填写当天的上下班时间，例如 09:00 到 18:00。';return}
+        if ($payDay.Text -notmatch '^[0-9]{1,2}$' -or [int]$payDay.Text -lt 1 -or [int]$payDay.Text -gt 31) {$hint.Text='发薪日请输入 1 到 31。';return}
+        $parsedDate=[datetime]::MinValue
+        if ($deadline.Text -and ![datetime]::TryParseExact($deadline.Text,'yyyy-MM-dd',[Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$parsedDate)) {$hint.Text='请输入有效的日期，例如 2027-01-01。';return}
+        if ($eventName.Text.Trim() -and !$deadline.Text) {$hint.Text='请填写倒数日日期，留空名称和日期可恢复元旦倒数。';return}
+        if ($sticker.Text.Trim().Length -eq 1) {$hint.Text='贴纸请输入两个字，留空可恢复默认。';return}
         $start=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
         if (!$state.restart -and $data.started -and $task.Text -ceq $data.task -and [int]$minutes.Text -eq $data.minutes) {$start=$data.started}
-        Save-Data 'desktop-info.json' @{task=$task.Text.Trim();minutes=[int]$minutes.Text;started=$start;city=$city.Text.Trim();output=$state.ids[$output.SelectedIndex]}
+        Save-Data 'desktop-info.json' @{task=$task.Text.Trim();minutes=[int]$minutes.Text;started=$start;city=$city.Text.Trim();work_start=$workStart.Text;work_end=$workEnd.Text;pay_day=[int]$payDay.Text;event=$eventName.Text.Trim();deadline=$deadline.Text;sticker=$sticker.Text.Trim();output=$state.ids[$output.SelectedIndex]}
         $window.Close()
     })
 } else {

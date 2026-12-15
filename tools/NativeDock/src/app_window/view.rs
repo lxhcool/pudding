@@ -1,4 +1,5 @@
 mod tools;
+mod widgets;
 use super::{AppGroup, Area, Hit, Model, Section, State};
 use crate::{
     app_runtime::Feature,
@@ -38,8 +39,9 @@ pub struct Frame {
     pub canvas: Drawing,
     pub edit_pos: Cell<Option<Rect>>,
     pub stage: Cell<Option<Rect>>,
+    pub widget_stage: Cell<Option<Rect>>,
+    pub gallery_stage: Cell<Option<Rect>>,
     pub scroll_limit: Cell<f32>,
-    pub clock_layout: Cell<Option<crate::desktop_clock::ClockLayout>>,
     pub pin_scroll: Cell<Option<(f32, f32, f32, f32, usize)>>,
     pub pin_strip: Cell<(f32, usize)>,
     brand: ID2D1Bitmap,
@@ -105,8 +107,9 @@ impl Frame {
             canvas,
             edit_pos: Cell::new(None),
             stage: Cell::new(None),
+            widget_stage: Cell::new(None),
+            gallery_stage: Cell::new(None),
             scroll_limit: Cell::new(0.),
-            clock_layout: Cell::new(None),
             pin_scroll: Cell::new(None),
             pin_strip: Cell::new((0., 0)),
             brand,
@@ -139,8 +142,9 @@ impl Frame {
         }
         self.canvas.begin(None, rgba_color(palette.bg))?;
         self.stage.set(None);
+        self.widget_stage.set(None);
+        self.gallery_stage.set(None);
         self.scroll_limit.set(0.);
-        self.clock_layout.set(None);
         areas.clear();
         if cache.len() > 512 {
             cache.clear();
@@ -619,215 +623,6 @@ impl Paint<'_> {
             self.focus(hit, area);
             self.hit(hit, area, true);
         }
-    }
-
-    fn widgets(&mut self, model: &Model<'_>) -> Result<()> {
-        use crate::desktop_clock;
-        let config = model.settings.preferences.desktop_clock;
-        let (x, r) = (CONTENT, self.width - 28.);
-
-        // Page header matching Dock settings pages
-        self.text("桌面时钟", [x, 79., r - 185., 119.], 4, self.c.text);
-        self.card([r - 166., 79., r, 119.]);
-        self.dot(
-            r - 151.,
-            99.,
-            if config.enabled {
-                self.c.accent
-            } else {
-                self.c.muted
-            },
-        );
-        self.text(
-            if config.enabled {
-                "时钟已启用"
-            } else {
-                "时钟已关闭"
-            },
-            [r - 140., 81., r - 56., 116.],
-            0,
-            self.c.text,
-        );
-        self.switch(r - 54., 99., config.enabled, Hit::ClockEnabled, true);
-
-        let top = 135.;
-        let display = crate::appearance_preview::display_info();
-        let screen = display.1;
-        let width = (screen.right - screen.left).max(1) as f32;
-        let height = (screen.bottom - screen.top).max(1) as f32;
-        let stage_max_w = (r - x - 40.).max(120.);
-        let scale = (stage_max_w / width).min(198. / height);
-        let stage_w = width * scale;
-        let stage_h = height * scale;
-
-        let preview_h = 54. + stage_h + 20.;
-        let settings_h = 64. + 1. + 140.;
-        let total_bottom = top + preview_h + 16. + settings_h + 283.;
-        let scroll = self.page_scroll(total_bottom);
-
-        self.clip([x, top, r, self.height - 1.]);
-        let y = top - scroll;
-
-        // Card 1: Desktop live preview card
-        let preview_bottom = y + preview_h;
-        self.card([x, y, r, preview_bottom]);
-        self.box_(
-            [x + 18., y + 14., x + 82., y + 38.],
-            7.,
-            self.c.elevated,
-            self.c.border,
-        );
-        self.center("实时预览", [x + 18., y + 14., x + 82., y + 38.], 1, self.c.text);
-        self.text(
-            "拖动调整主屏位置",
-            [x + 92., y + 14., r - 130., y + 38.],
-            1,
-            self.c.quiet,
-        );
-
-        let position = self
-            .state
-            .clock_drag
-            .map_or((config.x, config.y), |drag| drag.position);
-        let preset_name = desktop_clock::POSITION_PRESETS
-            .iter()
-            .find(|&&(_, point)| point == position)
-            .map_or("自定义位置", |&(label, _)| label);
-        self.center(
-            preset_name,
-            [r - 106., y + 14., r - 18., y + 38.],
-            1,
-            self.c.muted,
-        );
-
-        let left = (x + r - stage_w) * 0.5;
-        let stage_top = y + 54.;
-        let stage = [left, stage_top, left + stage_w, stage_top + stage_h];
-        let stage_px = self.scale(stage);
-        let wallpaper = self.frame.canvas.gradient_between(
-            [stage_px[0], stage_px[1]],
-            [stage_px[2], stage_px[3]],
-            &[
-                (0., [22, 34, 31, 255]),
-                (0.55, [31, 46, 42, 255]),
-                (1., [17, 25, 24, 255]),
-            ],
-        )?;
-        self.frame
-            .canvas
-            .fill_gradient(stage_px, 10. * self.scale, &wallpaper);
-        self.frame.canvas.stroke(
-            stage_px,
-            10. * self.scale,
-            self.scale,
-            rgba_color(self.c.control_border),
-        );
-
-        // Subtle miniature Dock silhouette at bottom of preview for spatial context
-        let dock_w = (stage_w * 0.42).min(stage_w - 24.);
-        let dock_l = left + (stage_w - dock_w) * 0.5;
-        let dock_b = stage[3] - 7.;
-        self.tile(
-            [dock_l, dock_b - 5., dock_l + dock_w, dock_b],
-            2.5,
-            [255, 255, 255, 28],
-        );
-
-        self.focus(Hit::ClockPosition, stage);
-        self.hit(Hit::ClockPosition, stage, true);
-
-        let layout = desktop_clock::ClockLayout::new(display, config, [left, stage_top], scale);
-        self.frame.clock_layout.set(Some(layout));
-        let bounds = layout.bounds(position);
-        if self.state.clock_drag.is_some()
-            && desktop_clock::POSITION_PRESETS
-                .iter()
-                .any(|&(_, point)| point == position)
-        {
-            self.frame.canvas.stroke(
-                self.scale(bounds),
-                4. * self.scale,
-                self.scale,
-                rgba_color(self.c.accent),
-            );
-        }
-        desktop_clock::draw(
-            &self.frame.canvas,
-            bounds[0] * self.scale,
-            bounds[1] * self.scale,
-            layout.unit * self.scale,
-            unsafe { windows::Win32::System::SystemInformation::GetLocalTime() },
-        )?;
-
-        // Card 2: Size & Quick Position settings card
-        let card_top = preview_bottom + 16.;
-        let card_bottom = card_top + settings_h;
-        self.card([x, card_top, r, card_bottom]);
-
-        // Row 1: Clock Size
-        self.text("时钟大小", [x + 20., card_top, r - 230., card_top + 64.], 2, self.c.text);
-        self.box_(
-            [r - 196., card_top + 14., r - 20., card_top + 50.],
-            9.,
-            self.c.elevated,
-            self.c.border,
-        );
-        for (i, label) in ["小", "中", "大"].into_iter().enumerate() {
-            let l = r - 192. + (i as f32) * 56.;
-            self.segment(
-                label,
-                [l, card_top + 18., l + 56., card_top + 46.],
-                Hit::ClockSize(i as u8),
-                config.size.min(2) == i as u8,
-            );
-        }
-
-        // Divider
-        let div_y = card_top + 64.;
-        self.tile([x + 20., div_y, r - 20., div_y + 1.], 0., self.c.divider);
-
-        // Row 2: Quick Position 3x3 grid
-        let grid_top = div_y + 17.;
-        let cell_width = 84.;
-        let cell_height = 30.;
-        let gap = 4.;
-        let grid_left = r - 20. - 3. * cell_width - 4. * gap;
-        let grid_bottom = grid_top + 3. * cell_height + 4. * gap;
-        self.text("快捷位置", [x + 20., grid_top + 4., grid_left - 16., grid_top + 28.], 2, self.c.text);
-        self.text(
-            "快速对齐主屏九宫格",
-            [x + 20., grid_top + 32., grid_left - 16., grid_top + 52.],
-            1,
-            self.c.quiet,
-        );
-        self.box_(
-            [grid_left, grid_top, r - 20., grid_bottom],
-            10.,
-            self.c.elevated,
-            self.c.border,
-        );
-        for (index, (label, (px, py))) in desktop_clock::POSITION_PRESETS.into_iter().enumerate() {
-            let l = grid_left + gap + (index % 3) as f32 * (cell_width + gap);
-            let t = grid_top + gap + (index / 3) as f32 * (cell_height + gap);
-            self.segment(
-                label,
-                [l, t, l + cell_width, t + cell_height],
-                Hit::ClockPreset(px, py),
-                position == (px, py),
-            );
-        }
-
-        use crate::workspace::Tool;
-        let c=model.settings.preferences.workspace;
-        let v=card_top+settings_h+16.;
-        self.card([x,v,r,v+256.]);
-        self.setting_row(x,r,v+6.,"桌面月历",Tool::Calendar,c.calendar);
-        self.setting_row(x,r,v+54.,"待办与正倒计时",Tool::Task,c.task);
-        self.setting_row(x,r,v+102.,"天气 · Open-Meteo",Tool::Weather,c.weather);
-        self.text("开启天气后仅向 Open-Meteo 查询你填写的城市。",[x+20.,v+148.,r-16.,v+174.],1,self.c.quiet);
-        self.pair(x,r,v+188.,"桌面信息与场景设备",[("编辑内容",Tool::Edit),("场景设置",Tool::ShowScenes)]);
-        self.unclip();
-        Ok(())
     }
 
     fn updates(&mut self, updater: &crate::updates::Updater) -> Result<()> {

@@ -341,6 +341,7 @@ impl Settings {
         let mut changed = appearance != self.appearance;
         self.appearance = appearance;
         if let Some(mut preferences) = read::<Preferences>(&self.root.join("preferences.json")) {
+            preferences.workspace.migrate_cards();
             if !preferences.workspace.valid() {preferences.workspace=Default::default();}
             changed |= self.preferences != preferences;
             self.preferences = preferences;

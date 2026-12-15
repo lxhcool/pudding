@@ -2660,9 +2660,31 @@ impl Dock {
                 unsafe { PostQuitMessage(0) };
             }
             Action::Dock => self.set_enabled(!self.enabled)?,
-            Action::DesktopClock(config) => {
-                let saved = self.settings.set_preference("DesktopClock", serde_json::json!(config)).is_ok();
-                self.settings_message = (!saved).then_some(("未能保存桌面时钟设置。", true));
+            Action::WidgetLayout(layout) => {
+                let fields=layout.fields(&self.settings.preferences);
+                self.settings_message=self.settings.set_preferences(&fields).err().map(|_|("未能保存桌面组件设置。",true));
+            }
+            Action::Design(cmd)=>{
+                use crate::workspace::backup::design::{self,Command};
+                self.save_appearance()?;
+                if let Some(w)=&mut self.main_window {
+                    let result=design::run(&mut self.settings,w.hwnd(),cmd,w.pending_design());
+                    self.settings_message=match result{
+                        Ok(message)=>{
+                            if cmd==Command::Apply{
+                                self.light=light_theme(self.settings.preferences.theme);
+                                self.reflow()?;
+                                self.sample_backdrop();
+                            }
+                            message.map(|msg|(msg,false))
+                        }
+                        Err(_)=>Some((match cmd{
+                            Command::Import=>"无法读取搭配，请选择 Pudding 导出的桌面搭配 JSON 文件。",
+                            Command::Undo=>"上次搭配不可用，请检查备份文件。",
+                            _=>"保存失败，请检查文件及目录的写入权限。"
+                        },true))
+                    };
+                }
             }
             Action::LightingEnabled => {
                 let next = !self.settings.preferences.lighting_enabled;
@@ -2757,7 +2779,7 @@ impl Dock {
     fn sync_main(&mut self) {
         if let Some(window) = &mut self.main_window {
             let model = app_window::Model {
-                scene:self.scene.active,
+                info:&self.info,track:self.music_track.as_ref(),scene:self.scene.active,
                 update: &self.updater,
                 settings: &self.settings,
                 enabled: self.enabled,
@@ -4040,7 +4062,7 @@ impl Dock {
         if !open {
             if kind==StatusKind::Tools {
                 let mut config=self.settings.preferences.workspace;
-                if self.mirror.is_some() {config.task=false;config.weather=false;}
+                if self.mirror.is_some() {config.cards=crate::desktop_clock::layout::defaults();}
                 self.info.tick(&self.settings.root,config,self.music_track.as_ref(),Instant::now());
             }
             self.status_popup = Some(status_panels::Panel::open(
@@ -5621,7 +5643,6 @@ pub fn run(options: &Options) -> Result<String> {
     let mut next_main = start;
     let mut mirrors=screens::Mirrors::default();
     let mut board=crate::desktop_clock::board::Board::default();
-    let mut desktop_clock = crate::desktop_clock::DesktopClock::default();
     loop {
         let status = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
         if status < 0 {
@@ -5726,18 +5747,16 @@ pub fn run(options: &Options) -> Result<String> {
                 }
                 let tools_visible=dock.status_popup.as_ref().is_some_and(|p|p.kind()==StatusKind::Tools);
                 let mut visible=config;
-                if dock.mirror.is_some(){visible.weather=false;visible.task=false;}
+                if dock.mirror.is_some(){visible.cards=crate::desktop_clock::layout::defaults();}
                 if !tools_visible {for slot in &mut visible.slots {slot.enabled=false;}}
                 dock.info.tick(&dock.settings.root,visible,dock.music_track.as_ref(),now);
                 if tools_visible && let Some(p)=dock.status_popup.as_mut(){p.update_tools(status_panels::tools::Content::read(config,&dock.info,dock.scene.active))?;}
                 next_main = now + Duration::from_millis(120);
                 if options.native_app || options.data_dir.is_some() {
-                    let mut config = dock.settings.preferences.desktop_clock;
-                    if let Some(position) = dock.main_window.as_ref().and_then(AppWindow::dragged_clock_position) {
-                        (config.x, config.y) = position;
+                    if dock.mirror.is_none(){
+                        let layout=crate::desktop_clock::layout::Layout::current(&dock.settings.preferences);
+                        board.poll(dock.instance,layout,&dock.info,dock.music_track.as_ref(),now);
                     }
-                    desktop_clock.poll(dock.instance, config, now);
-                    board.poll(dock.instance,dock.settings.preferences.workspace,&dock.info,now);
                 }
                 let was_selected = dock.start_selected;
                 dock.poll_native_popup(now);
@@ -5763,7 +5782,7 @@ pub fn run(options: &Options) -> Result<String> {
                 }
                 if let Some(window) = &mut dock.main_window {
                     let model = app_window::Model {
-                        scene:dock.scene.active,
+                        info:&dock.info,track:dock.music_track.as_ref(),scene:dock.scene.active,
                         update: &dock.updater,
                         settings: &dock.settings,
                         enabled: dock.enabled,
@@ -5983,7 +6002,7 @@ pub fn run(options: &Options) -> Result<String> {
             .is_some_and(|app| message.hwnd == app.hwnd())
         {
             let model = app_window::Model {
-                scene:dock.scene.active,
+                info:&dock.info,track:dock.music_track.as_ref(),scene:dock.scene.active,
                 update: &dock.updater,
                 settings: &dock.settings,
                 enabled: dock.enabled,
@@ -6343,7 +6362,7 @@ pub fn run(options: &Options) -> Result<String> {
     }
     if options.appearance_preview && dock.fixture && let Some(path)=&options.capture {
         if let Some(w)=&mut dock.main_window {
-            w.capture(&app_window::Model{scene:dock.scene.active,update:&dock.updater,settings:&dock.settings,enabled:dock.enabled,taskbar:dock.taskbar_guard.is_some(),startup:dock.settings_startup, light:dock.light,saved:dock.settings_message},path)?;
+            w.capture(&app_window::Model{info:&dock.info,track:dock.music_track.as_ref(),scene:dock.scene.active,update:&dock.updater,settings:&dock.settings,enabled:dock.enabled,taskbar:dock.taskbar_guard.is_some(),startup:dock.settings_startup, light:dock.light,saved:dock.settings_message},path)?;
         }else if let Some(panel)=&dock.status_popup {panel.capture(path).map_err(Error::from)?;}
         else if let Some(panel)=&dock.start {panel.capture(path).map_err(Error::from)?;}
         else{dock.visuals.drawing.preview_bmp(path).map_err(Error::from)?;}

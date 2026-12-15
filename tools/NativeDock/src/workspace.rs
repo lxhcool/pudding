@@ -46,8 +46,15 @@ pub struct Config {
     pub gpu: bool,
     pub monitor: u32,
     pub mirrors: bool,
+    pub cards: crate::desktop_clock::layout::Cards,
+    pub arrangement: crate::desktop_clock::layout::Arrangement,
+    pub card_order: Option<crate::desktop_clock::layout::Order>,
+    // Accept the three switches from legacy workspace files.
+    #[serde(skip_serializing)]
     pub calendar: bool,
+    #[serde(skip_serializing)]
     pub task: bool,
+    #[serde(skip_serializing)]
     pub weather: bool,
     pub scene_audio: bool,
     pub scene_lights: bool,
@@ -69,6 +76,9 @@ impl Default for Config {
             gpu: false,
             monitor: 0,
             mirrors: false,
+            cards: crate::desktop_clock::layout::defaults(),
+            card_order: None,
+            arrangement: Default::default(),
             calendar: false,
             task: false,
             weather: false,
@@ -104,9 +114,6 @@ pub enum Tool {
     Lights,
     Wallpaper,
     Quiet,
-    Calendar,
-    Task,
-    Weather,
     Backup,
     Restore,
     ExportTheme,
@@ -148,8 +155,21 @@ pub fn key_label(key: u16) -> Option<String> {
 pub const TEXT: [&str; 3] = ["每日一言", "待办计时", "当前歌词"];
 pub const SCENE: [&str; 5] = ["默认", "工作", "游戏", "观影", "睡眠"];
 impl Config {
+    pub fn migrate_cards(&mut self) {
+        use crate::desktop_clock::layout::Widget::*;
+        for (kind, flag) in [
+            (Calendar, &mut self.calendar),
+            (Task, &mut self.task),
+            (Weather, &mut self.weather),
+        ] {
+            self.cards[kind as usize].enabled |= std::mem::take(flag);
+        }
+    }
     pub fn valid(&self) -> bool {
-        key_label(self.hotkey).is_some()
+        self.cards.iter().all(|c| c.valid())
+            && self.arrangement.valid()
+            && self.card_order.is_none_or(|o| o.valid())
+            && key_label(self.hotkey).is_some()
             && (self.text as usize) < TEXT.len()
             && self
                 .slots
@@ -211,9 +231,6 @@ impl Config {
                 self.mirrors ^= true;
                 self.monitor = 0;
             }
-            Calendar => self.calendar ^= true,
-            Task => self.task ^= true,
-            Weather => self.weather ^= true,
             Audio => self.scene_audio ^= true,
             Lights => self.scene_lights ^= true,
             Wallpaper => self.scene_wallpaper ^= true,

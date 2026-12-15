@@ -1,3 +1,4 @@
+pub mod design;
 use super::{Tool, info::Details};
 use crate::appearance::{App, Controls, Preferences, Settings};
 use crate::lighting::recipes::Recipe;
@@ -10,7 +11,7 @@ use windows::Win32::{
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Theme {
     controls: Controls,
@@ -86,15 +87,24 @@ fn confirm(owner: HWND, text: &str) -> bool {
         ) == IDYES
     }
 }
+impl Theme {
+    fn current(s: &Settings) -> Self {
+        let p = s.preferences;
+        Self {
+            controls: s.appearance.controls,
+            theme: p.theme,
+            season: p.dock_season(),
+            wave: p.wave_style,
+            cover: p.wave_color_from_cover,
+        }
+    }
+    fn valid(self) -> bool {
+        self.controls.valid() && self.wave <= 7 && self.theme <= 2
+    }
+}
 fn snapshot(s: &Settings, full: bool) -> io::Result<Bundle> {
+    let style = Theme::current(s);
     let p = s.preferences;
-    let style = Theme {
-        controls: s.appearance.controls,
-        theme: p.theme,
-        season: p.dock_season(),
-        wave: p.wave_style,
-        cover: p.wave_color_from_cover,
-    };
     let desktop = if full {
         let path = s.root.join("Lighting/recipes.json");
         let recipes = if path.exists() {
@@ -118,15 +128,11 @@ fn snapshot(s: &Settings, full: bool) -> io::Result<Bundle> {
     })
 }
 fn validate(mut b: Bundle, full: bool) -> io::Result<Bundle> {
-    if b.format != 1
-        || b.desktop.is_some() != full
-        || !b.style.controls.valid()
-        || b.style.wave > 7
-        || b.style.theme > 2
-    {
+    if b.format != 1 || b.desktop.is_some() != full || !b.style.valid() {
         return Err(invalid());
     }
     if let Some(d) = &mut b.desktop {
+        d.preferences.workspace.migrate_cards();
         if !d.preferences.workspace.valid()
             || d.pins.len() > 512
             || d.recipes.len() > 512

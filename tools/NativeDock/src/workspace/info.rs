@@ -16,6 +16,12 @@ pub struct Details {
     pub minutes: u32,
     pub city: String,
     pub output: String,
+    pub work_start: String,
+    pub work_end: String,
+    pub pay_day: u8,
+    pub deadline: String,
+    pub event: String,
+    pub sticker: String,
 }
 impl Details {
     pub fn load(root: &Path) -> Self {
@@ -26,7 +32,7 @@ impl Details {
     }
     pub fn line(&self, now: u64) -> String {
         if self.task.trim().is_empty() {
-            return "点击设置待办".into();
+            return "请在组件中编辑待办".into();
         }
         let elapsed = now.saturating_sub(self.started);
         let t = if self.minutes > 0 {
@@ -41,6 +47,17 @@ impl Details {
         };
         format!("{time}  {}", self.task)
     }
+}
+pub fn daily(day: u16) -> &'static str {
+    [
+        "留一点时间给自己",
+        "今天，先做最重要的事",
+        "慢慢来，也在向前",
+        "抬头看看窗外",
+        "专注当下的一小步",
+        "把好心情带回家",
+        "去走走，吹吹风",
+    ][day as usize % 7]
 }
 fn request(url: &str) -> Option<Value> {
     use std::os::windows::process::CommandExt;
@@ -152,18 +169,28 @@ pub struct Info {
 }
 impl Info {
     pub fn tick(&mut self, root: &Path, c: Config, track: Option<&Track>, now: Instant) {
-        let timer = c.task || c.contains(Module::Text);
-        if !timer && !c.weather && !c.contains(Module::Load) {
+        use crate::desktop_clock::layout::Widget::*;
+        let active = |kind| c.cards[kind as usize].enabled;
+        let task = active(Task);
+        let weather_on = active(Weather);
+        let load = active(Monitor) || c.contains(Module::Load);
+        let details = task || weather_on || active(Work) || active(Countdown) || active(Sticker);
+        let timer = task || c.contains(Module::Text);
+        if !timer && !details && !load {
             return;
         }
         if self.next.is_none_or(|t| t <= now) {
             self.next = Some(now + Duration::from_secs(1));
-            if (timer && (c.task || c.text == 1)) || c.weather {
+            if details || (timer && c.text == 1) {
                 self.details = Details::load(root);
             }
-            if c.contains(Module::Load) {
+            if load {
                 self.load = self.counters.sample();
-                if c.gpu && self.gpu_due.is_none_or(|t| t <= now) && self.gpu_job.is_none() {
+                if c.gpu
+                    && c.contains(Module::Load)
+                    && self.gpu_due.is_none_or(|t| t <= now)
+                    && self.gpu_job.is_none()
+                {
                     self.gpu_due = Some(now + Duration::from_secs(10));
                     self.gpu_job = Some(spawn(monitor::gpu));
                 }
@@ -180,7 +207,7 @@ impl Info {
                     .unwrap_or_default()
                     .as_secs(),
             );
-            if c.weather {
+            if weather_on {
                 if self.details.city != self.city {
                     self.city = self.details.city.clone();
                     self.forecast = None;
@@ -208,16 +235,7 @@ impl Info {
                 _ => {
                     let day = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }
                         .wDayOfWeek;
-                    [
-                        "留一点时间给自己",
-                        "今天，先做最重要的事",
-                        "慢慢来，也在向前",
-                        "抬头看看窗外",
-                        "专注当下的一小步",
-                        "把好心情带回家",
-                        "去走走，吹吹风",
-                    ][day as usize]
-                        .into()
+                    daily(day).into()
                 }
             };
         }
