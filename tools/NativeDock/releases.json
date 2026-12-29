@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.1.442",
+    "date": "2026-12-29",
+    "notes": [
+      "重构系统托盘、输入法切换与快速设置弹窗，统一为与 Dock 一致的冷黑水晶液态玻璃视觉与中英一致排版；托盘改为一体式纯图标网格与悬停名称提示，输入法改为顶部「中/英」分段胶囊与精简列表，快速设置新增外观模式切换、灯具亮度柔光氛围与独立静音按钮。",
+      "修复弹窗毛玻璃背景层 Z-Order 倒置导致开始菜单内容被遮挡的问题。",
+      "完善桌面组件编辑器、卡片排版与常规运行稳定性。"
+    ],
+    "notes_en": [
+      "Redesigned the tray overflow, input method switcher, and quick controls popups to match the Dock's cool crystal-glass material and unified CJK/Latin typography, with an icon-only tray grid and hover tooltip, a compact segmented input switcher, appearance mode toggle, ambient lamp glow, and a dedicated mute button.",
+      "Fixed a popup Z-order inversion where the blurred glass background covered the Start menu foreground content.",
+      "Improved the desktop widget editor, card layouts, and overall runtime stability."
+    ]
+  },
+  {
     "version": "0.1.418",
     "date": "2026-12-22",
     "notes": [
