@@ -1,5 +1,41 @@
 [
   {
+    "version": "0.1.418",
+    "date": "2026-12-22",
+    "notes": [
+      "降低 Dock 的常驻内存占用。图标按屏幕缩放比例缓存，添加应用时只加载当前可见的图标。",
+      "最小化设置窗口后释放绘图缓冲。窗口和音乐预览关闭 10 秒后自动清理缓存。"
+    ],
+    "notes_en": [
+      "Reduced Dock memory use by caching icon sizes for the current display and loading only visible icons in the app picker.",
+      "Minimizing Settings frees its drawing buffers. Window and music preview caches are released 10 seconds after closing."
+    ]
+  },
+  {
+    "version": "0.1.417",
+    "date": "2026-12-22",
+    "notes": [
+      "修复部分电脑添加组件后，桌面看不到组件却能右键编辑的问题。更新后会沿用已保存的组件和排版，无需重新添加。"
+    ],
+    "notes_en": [
+      "Fixed a display issue that left desktop widgets invisible but still clickable on some PCs. Your saved widgets and layout carry over automatically."
+    ]
+  },
+  {
+    "version": "0.1.416",
+    "date": "2026-12-21",
+    "notes": [
+      "桌面组件新增组件商店。按分类浏览或搜索，预览尺寸和字体，编辑内容后再添加到桌面。切换组件时，窗口会保留未保存的草稿。",
+      "直接在桌面勾选待办、编辑便签或切换歌曲。还可以把常用应用放到桌面，选中多个应用合并为文件夹。",
+      "桌面排版提供居中画廊、左侧专注、右侧边栏和左右双翼四种预设。可以拖动组件调整位置和大小，排好后连同 Dock 外观一起分享。导入搭配时可先预览，应用后可撤销。"
+    ],
+    "notes_en": [
+      "Browse the new widget gallery by category or search by name. Preview sizes and fonts, then edit the content before adding a widget. The window keeps your drafts as you switch between widgets.",
+      "Check off tasks, edit notes and change tracks right on your desktop. Add your favorite apps individually or group several into a folder.",
+      "Choose a centered gallery, a left or right sidebar, or a split layout. Drag widgets to move or resize them, then share your layout with its Dock appearance. Preview a layout before importing it and undo the change if needed."
+    ]
+  },
+  {
     "version": "0.1.337",
     "date": "2026-12-13",
     "notes": [

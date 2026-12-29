@@ -46,6 +46,7 @@ pub struct Config {
     pub gpu: bool,
     pub monitor: u32,
     pub mirrors: bool,
+    #[serde(deserialize_with = "crate::desktop_clock::layout::read_cards")]
     pub cards: crate::desktop_clock::layout::Cards,
     pub arrangement: crate::desktop_clock::layout::Arrangement,
     pub card_order: Option<crate::desktop_clock::layout::Order>,
@@ -103,7 +104,8 @@ pub enum Tool {
     Everything,
     Gpu,
     Text,
-    Edit,
+    Output,
+    Configure(crate::desktop_clock::layout::Widget),
     Toggle(usize),
     Button,
     Move(usize, usize),
@@ -164,6 +166,7 @@ impl Config {
         ] {
             self.cards[kind as usize].enabled |= std::mem::take(flag);
         }
+        self.arrangement.normalize_shapes();
     }
     pub fn valid(&self) -> bool {
         self.cards.iter().all(|c| c.valid())
@@ -200,11 +203,7 @@ impl Config {
         }
     }
     pub fn button_width(self) -> f64 {
-        if self.button && self.has_tools() {
-            34.
-        } else {
-            0.
-        }
+        0.
     }
     pub fn change(&mut self, action: Tool) -> bool {
         use Tool::*;
@@ -265,10 +264,10 @@ mod tests {
             ]
         );
         assert_eq!(c.search_width(), 0.);
-        assert_eq!(c.button_width(), 34.);
+        assert_eq!(c.button_width(), 0.);
         c.change(Tool::SearchButton);
         assert_eq!(c.search_width(), 32.);
-        assert_eq!(c.button_width(), 34.);
+        assert_eq!(c.button_width(), 0.);
         c.change(Tool::SearchButton);
         assert_eq!(c.search_width(), 0.);
         c.change(Tool::SearchButton);
@@ -282,14 +281,14 @@ mod tests {
     #[test]
     fn tools_share_one_button() {
         let mut c = Config::default();
-        assert_eq!(c.button_width(), 34.);
+        assert_eq!(c.button_width(), 0.);
         c.change(Tool::Button);
         assert_eq!(c.button_width(), 0.);
         assert!(!c.contains(Module::Search));
         c.change(Tool::Button);
         for i in 0..5 {
             c.change(Tool::Toggle(i));
-            assert_eq!(c.button_width(), 34.);
+            assert_eq!(c.button_width(), 0.);
         }
         c.change(Tool::Toggle(5));
         assert_eq!(c.button_width(), 0.);

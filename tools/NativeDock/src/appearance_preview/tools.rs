@@ -49,7 +49,7 @@ impl Dock {
             }
             Module::Clipboard => self.tool(Tool::Clipboard),
             Module::Shelf => self.tool(Tool::Shelf),
-            Module::Text if self.settings.preferences.workspace.text == 1 => self.tool(Tool::Edit),
+            Module::Text if self.settings.preferences.workspace.text == 1 => self.tool(Tool::Configure(crate::desktop_clock::layout::Widget::Task)),
             Module::Scene => self.tool(Tool::ShowScenes),
             Module::Text => self.tool(Tool::ShowModules),
         }
@@ -65,7 +65,7 @@ impl Dock {
     }
     pub(super) fn tool(&mut self, tool: Tool) -> Result<()> {
         if let Some(mirror) = &self.mirror
-            && !matches!(tool, Tool::Clipboard | Tool::Edit | Tool::Shelf)
+            && !matches!(tool, Tool::Clipboard | Tool::Output | Tool::Shelf)
         {
             mirror.send(screens::Request::Tool(tool));
             return Ok(());
@@ -126,11 +126,17 @@ impl Dock {
                 follow = false;
                 c.change(tool);
             }
-            Tool::Clipboard | Tool::Shelf | Tool::Edit => {
+            Tool::Configure(kind) => {
+                self.open_main(Feature::Widgets)?;
+                if let Some(window) = &mut self.main_window {
+                    window.edit_widget(kind);
+                }
+                return Ok(());
+            }
+            Tool::Clipboard | Tool::Shelf | Tool::Output => {
                 if crate::workspace::dialog::open(
                     tool,
                     &self.settings.root,
-                    self.light,
                     self.dock_anchor(),
                     self.work,
                     self.monitor_scale,

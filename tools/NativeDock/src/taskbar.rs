@@ -13,7 +13,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, WAIT_FAILED,
+            CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_FAILED,
             WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx},
@@ -24,6 +24,7 @@ use windows::{
                 MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
                 VK_F10,
             },
+            Shell::{ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage},
             WindowsAndMessaging::*,
         },
     },
@@ -361,14 +362,72 @@ fn file_id(path: &Path) -> Option<FILE_ID_INFO> {
 #[derive(Default)]
 struct Hidden {
     windows: HashSet<(isize, u32)>,
+    saved_state: Option<usize>,
+}
+
+pub fn set_taskbar_autohide(enable: bool) {
+    let Some(tray) = primary() else {
+        return;
+    };
+    let mut data = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: tray,
+        ..Default::default()
+    };
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };
+    let next = if enable {
+        state | ABS_AUTOHIDE as usize
+    } else {
+        state & !(ABS_AUTOHIDE as usize)
+    };
+    if next != state {
+        data.lParam = LPARAM(next as isize);
+        unsafe {
+            SHAppBarMessage(ABM_SETSTATE, &mut data);
+        }
+    }
 }
 
 impl Hidden {
+    fn record_state(&mut self) {
+        if self.saved_state.is_some() {
+            return;
+        }
+        let Some(tray) = primary() else {
+            return;
+        };
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: tray,
+            ..Default::default()
+        };
+        let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) };
+        self.saved_state = Some(state);
+    }
+
+    fn restore_autohide(&mut self) {
+        let Some(state) = self.saved_state.take() else {
+            return;
+        };
+        if let Some(tray) = primary() {
+            let mut data = APPBARDATA {
+                cbSize: size_of::<APPBARDATA>() as u32,
+                hWnd: tray,
+                lParam: LPARAM(state as isize),
+                ..Default::default()
+            };
+            unsafe {
+                SHAppBarMessage(ABM_SETSTATE, &mut data);
+            }
+        }
+    }
+
     fn hide(&mut self) -> std::result::Result<(), u8> {
         let bars = taskbars();
         if bars.is_empty() {
             return Err(14);
         }
+        self.record_state();
         for &(window, owner) in &bars {
             let visible = unsafe { IsWindowVisible(window).as_bool() };
             if visible && !is_masked(window) {
@@ -428,6 +487,7 @@ impl Hidden {
                     || unsafe { IsWindowVisible(*window).as_bool() }
             }) {
                 self.windows.clear();
+                self.restore_autohide();
                 return true;
             }
             thread::sleep(Duration::from_millis(50));

@@ -41,8 +41,10 @@ use windows::{
             DirectWrite::*,
             Dwm::{DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE},
             Gdi::{
-                ClientToScreen, GetDC, GetMonitorInfoW, GetPixel, MONITOR_DEFAULTTONEAREST,
-                MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC,
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CreateCompatibleDC,
+                CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
+                MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+                MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Media::Audio::{
@@ -55,6 +57,7 @@ use windows::{
             SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime},
         },
         UI::{
+            Controls::WM_MOUSELEAVE,
             HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_DOWN,
@@ -70,7 +73,7 @@ use windows_numerics::Vector2;
 
 const HEIGHT: f64 = 132.;
 const BACKDROP_BOTTOM: f64 = 130.;
-const MAXIMIZED_WINDOW_GAP_PX: i32 = 4;
+const MAXIMIZED_WINDOW_GAP_DIP: f64 = 12.;
 const MUSIC_WIDTH: f64 = 227.;
 const MUSIC_WAVE_HEIGHT: f64 = 24.;
 const STATUS_BUTTON_SIZE: f64 = 30.;
@@ -167,8 +170,8 @@ impl DockFonts {
         Ok(Self {
             clock_font: format(14., true, DWRITE_FONT_WEIGHT_MEDIUM)?,
             date_font: format(11.5, true, DWRITE_FONT_WEIGHT_NORMAL)?,
-            title_font: format(12., false, DWRITE_FONT_WEIGHT_NORMAL)?,
-            artist_font: format(10., false, DWRITE_FONT_WEIGHT_NORMAL)?,
+            title_font: format(14., false, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+            artist_font: format(11.5, false, DWRITE_FONT_WEIGHT_NORMAL)?,
             input_font: format(15., true, DWRITE_FONT_WEIGHT_MEDIUM)?,
             factory: fonts,
             tabular,
@@ -177,10 +180,10 @@ impl DockFonts {
 }
 
 impl Visuals {
-    fn new(size: (i32, i32), scale: f64) -> Result<Self> {
+    fn new(size: (i32, i32), scale: f64, monitor_scale: f64) -> Result<Self> {
         let drawing = Drawing::new(size.0, size.1)?;
         Ok(Self {
-            pudding: drawing.dock_brand()?,
+            pudding: drawing.dock_brand(monitor_scale)?,
             start_mark: start_mark(&drawing)?,
             search: Glyph::new(&drawing, glyphs::SEARCH)?,
             input: Glyph::new(&drawing, glyphs::INPUT_UNAVAILABLE)?,
@@ -613,6 +616,7 @@ enum ClosingOverlay {
     Quick(Panel),
     Status(status_panels::Panel),
     Tray(crate::tray_overflow::Panel),
+    Input(crate::input_method::Panel),
 }
 
 impl ClosingOverlay {
@@ -623,6 +627,7 @@ impl ClosingOverlay {
             Self::Quick(panel) => panel.tick(now),
             Self::Status(panel) => panel.tick(now),
             Self::Tray(panel) => panel.tick(now),
+            Self::Input(panel) => panel.tick(now),
         }
     }
 
@@ -633,6 +638,7 @@ impl ClosingOverlay {
             Self::Quick(panel) => panel.is_closed(),
             Self::Status(panel) => panel.is_closed(),
             Self::Tray(panel) => panel.is_closed(),
+            Self::Input(panel) => panel.is_closed(),
         }
     }
 }
@@ -682,6 +688,7 @@ mod foreground_tests {
 mod screens;
 pub(crate) use screens::Mirror;
 mod tools;
+mod station_actions;
 struct Dock {
     mirror:Option<Mirror>,
     info:crate::workspace::info::Info,
@@ -739,7 +746,7 @@ struct Dock {
     preview_suppressed_slot: Option<usize>,
     notice_preview: Option<NoticePreview>,
     media_preview: Option<(u32, MediaPreview)>,
-    cached_media_preview: Option<MediaPreview>,
+    cached_media_preview: Option<(Instant, MediaPreview)>,
     wave: [f32; BANDS],
     wave_smoothed: [f32; BANDS],
     wave_peaks: [f32; BANDS],
@@ -770,6 +777,7 @@ struct Dock {
     quick_prefetch: Option<Receiver<QuickSnapshot>>,
     status_popup: Option<status_panels::Panel>,
     tray_popup: Option<crate::tray_overflow::Panel>,
+    input_popup: Option<crate::input_method::Panel>,
     closing_overlays: Vec<ClosingOverlay>,
     notice_snapshot: status_panels::NoticeStatus,
     seen_notices: HashSet<NoticeKey>,
@@ -783,6 +791,7 @@ struct Dock {
     exiting: HashMap<String, Receiver<bool>>,
     active_tip: Option<(String, Instant)>,
     taskbar_guard: Option<taskbar::Guard>,
+    taskbar_autohide_applied: bool,
     taskbar_error: Option<String>,
     enabled: bool,
     native: bool,
@@ -818,6 +827,7 @@ struct WindowScan {
     started: Instant,
     pins: Vec<App>,
     wallpaper: bool,
+    recycle_bin: bool,
     tiles: Vec<Tile>,
     status: Status,
 }
@@ -1077,13 +1087,19 @@ impl Dock {
             .and_then(|data| serde_json::from_slice(&data).ok());
         let updater = crate::updates::Updater::new(last_notified, Instant::now());
         let settings = Settings::new(local, style);
+        let plain_surface = settings.preferences.plain_surface;
+        crate::popup::set_plain_mode(plain_surface);
         let mirror=options.mirror.clone();
         let (work, screen, monitor_scale) = screens::fixed(mirror.as_ref().map(|m|m.id).unwrap_or(if settings.preferences.workspace.mirrors {0}else{settings.preferences.workspace.monitor}));
         let light = light_theme(settings.preferences.theme);
         let enabled = !options.native_app || settings.preferences.dock_enabled;
-        let all_tiles = shell::tiles(&settings.pins, settings.preferences.show_wallpaper_engine);
+        let all_tiles = shell::tiles(
+            &settings.pins,
+            settings.preferences.show_wallpaper_engine,
+            settings.preferences.show_recycle_bin,
+        );
         let tiles: Vec<_> = all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned().collect();
-        let has_music = media.player.is_some();
+        let has_music = settings.preferences.show_music_player && media.player.is_some();
         let system = system_width(&settings,has_music);
         let width_px = f64::from(work.right - work.left);
         let capacity = Layout::slot_capacity(&settings.appearance, monitor_scale, width_px, system);
@@ -1118,7 +1134,7 @@ impl Dock {
             WS_EX_LAYERED | measuring,
         )?;
         let preview = Preview::new(instance, measuring)?;
-        let visuals = Visuals::new(position.size, scale)?;
+        let visuals = Visuals::new(position.size, scale, monitor_scale)?;
         let glass = Glass::styled(
             backdrop.0,
             (layout.width * scale).round() as i32,
@@ -1163,8 +1179,15 @@ impl Dock {
             work,
             screen,
             light,
-            surface_light: light,
-            backdrop_samples: [if light { [220; 3] } else { [40; 3] }; BACKDROP_SAMPLE_STOPS.len()],
+            surface_light: !plain_surface && light,
+            backdrop_samples: [
+                if !plain_surface && light {
+                    [220; 3]
+                } else {
+                    [28, 30, 37]
+                };
+                BACKDROP_SAMPLE_STOPS.len()
+            ],
             next_backdrop_sample: Instant::now(),
             auto_hide_offset: 0.,
             auto_hide_revealed: true,
@@ -1220,6 +1243,7 @@ impl Dock {
             quick_prefetch: (options.native_app && enabled).then(QuickSnapshot::read),
             status_popup: None,
             tray_popup: None,
+            input_popup: None,
             closing_overlays: Vec::new(),
             notice_snapshot: status_panels::NoticeStatus::default(),
             seen_notices,
@@ -1233,6 +1257,7 @@ impl Dock {
             exiting: HashMap::new(),
             active_tip: None,
             taskbar_guard: None,
+            taskbar_autohide_applied: false,
             taskbar_error: None,
             enabled,
             native: options.native_app || mirror.is_some(),
@@ -1282,6 +1307,12 @@ impl Dock {
     }
 
     fn place_backdrop(&self, origin: POINT, keep_z_order: bool) -> Result<()> {
+        if self.settings.preferences.plain_surface {
+            unsafe {
+                let _ = ShowWindow(self.backdrop.0, SW_HIDE);
+            }
+            return Ok(());
+        }
         if let Some(glass) = &self.glass {
             let (point, width, height) = self.backdrop_bounds(origin);
             glass.update(
@@ -1302,9 +1333,11 @@ impl Dock {
         }
         let origin = self.animated_origin();
         let keep_z_order = self.native && self.taskbar_guard.is_none();
+        let backdrop_was_visible = unsafe { IsWindowVisible(self.backdrop.0).as_bool() };
         self.place_backdrop(origin, keep_z_order)?;
+        let backdrop_shown = !backdrop_was_visible && unsafe { IsWindowVisible(self.backdrop.0).as_bool() };
         let (width, height) = self.position.size;
-        if keep_z_order && unsafe { IsWindowVisible(self.surface.0).as_bool() } {
+        if keep_z_order && !backdrop_shown && unsafe { IsWindowVisible(self.surface.0).as_bool() } {
             self.surface.move_to(origin, width, height)
         } else {
             self.surface.place(origin, width, height, HWND_TOPMOST)
@@ -1313,7 +1346,7 @@ impl Dock {
 
     fn place_motion(&self) -> Result<()> {
         let origin = self.animated_origin();
-        if self.glass.is_some() {
+        if self.glass.is_some() && !self.settings.preferences.plain_surface {
             let (point, width, height) = self.backdrop_bounds(origin);
             self.backdrop.move_to(point, width, height)?;
         }
@@ -1335,6 +1368,12 @@ impl Dock {
     fn reflow_on(&mut self, mut work: RECT, screen: RECT, new_scale: f64) -> Result<()> {
         if (new_scale - self.monitor_scale).abs() > 0.001 {
             self.dismiss_all_popups();
+            self.visuals.pudding = self.visuals.drawing.dock_brand(new_scale)?;
+            for entry in self.icons.values_mut() {
+                if let Ok(bitmap) = self.visuals.drawing.dock_artwork(entry.icon.0, new_scale) {
+                    entry.bitmap = Some(bitmap);
+                }
+            }
         }
         self.monitor_scale = new_scale;
         let system = system_width(&self.settings,self.has_music);
@@ -1344,6 +1383,13 @@ impl Dock {
             && !self.settings.preferences.smart_hide_dock
             && !self.settings.preferences.follow_cursor_monitor
         {
+            if self.taskbar_autohide_applied {
+                taskbar::set_taskbar_autohide(false);
+                self.taskbar_autohide_applied = false;
+                if let Some(bar) = &mut self.appbar {
+                    bar.invalidate();
+                }
+            }
             let appbar = self.appbar.get_or_insert_with(|| app_runtime::AppBar::new(self.surface.0));
             let mut appearance = self.settings.appearance.clone();
             if let Some(controls) = self.reservation_controls {
@@ -1355,14 +1401,25 @@ impl Dock {
             let reserved_scale = Layout::drawing_scale(&appearance, new_scale, width_px, system, count.min(capacity));
             let px = |dip: f64| (dip * reserved_scale).round() as i32;
             let reserved = (appearance.controls.bottom_gap * new_scale).round() as i32 + px(BACKDROP_BOTTOM)
-                - px(BACKDROP_BOTTOM - appearance.height()) + MAXIMIZED_WINDOW_GAP_PX;
+                - px(BACKDROP_BOTTOM - appearance.height())
+                + (MAXIMIZED_WINDOW_GAP_DIP * new_scale).round() as i32;
             if let Some(bounds) = appbar.reserve(screen, reserved) {
                 work.left = bounds.left;
                 work.right = bounds.right;
             }
-        } else if self.appbar.take().is_some() {
-            // Removing our AppBar changes rcWork. Use the shell's new edge immediately.
-            work = monitor_info_at(POINT { x: screen.left, y: screen.top }).0;
+        } else {
+            if self.appbar.take().is_some() {
+                // Removing our AppBar changes rcWork. Use the shell's new edge immediately.
+                work = monitor_info_at(POINT { x: screen.left, y: screen.top }).0;
+            }
+            if self.native && self.taskbar_guard.is_some() {
+                if !self.taskbar_autohide_applied {
+                    taskbar::set_taskbar_autohide(true);
+                    self.taskbar_autohide_applied = true;
+                }
+            } else {
+                self.taskbar_autohide_applied = false;
+            }
         }
         if self.taskbar_guard.is_some() {
             work.bottom = screen.bottom;
@@ -1402,45 +1459,103 @@ impl Dock {
     }
 
     fn sample_backdrop(&mut self) -> bool {
+        if self.settings.preferences.plain_surface {
+            let samples = [[28, 30, 37]; BACKDROP_SAMPLE_STOPS.len()];
+            let changed = self.surface_light || self.backdrop_samples != samples;
+            self.surface_light = false;
+            self.backdrop_samples = samples;
+            return changed;
+        }
         if self.entrance.is_some() || self.auto_hide_offset >= 2. * self.scale
             || !unsafe { IsWindowVisible(self.surface.0).as_bool() }
         {
             return false;
         }
         let bottom = self.animated_origin().y + (BACKDROP_BOTTOM * self.scale).round() as i32;
-        let dock_left = self.position.origin.x;
-        let dock_w = (self.layout.width * self.scale).round().max(1.) as i32;
+        let dock_left = self.position.origin.x.max(self.screen.left);
+        let dock_right = (self.position.origin.x + (self.layout.width * self.scale).round().max(1.) as i32)
+            .min(self.screen.right);
+        let dock_w = dock_right - dock_left;
+        if dock_w <= 0 {
+            return false;
+        }
+        let offsets = [2.75_f64, 3.5_f64];
+        let ys = offsets.map(|offset| {
+            (bottom - (offset * self.scale).round() as i32)
+                .clamp(self.screen.top, (self.screen.bottom - 1).max(self.screen.top))
+        });
+        let y_min = ys.into_iter().min().unwrap_or(bottom);
+        let y_max = ys.into_iter().max().unwrap_or(bottom);
+        let strip_h = (y_max - y_min + 1).max(1);
         let mut samples = self.backdrop_samples;
+        let started = Instant::now();
         unsafe {
             let dc = GetDC(None);
             if !dc.is_invalid() {
-                for (sample, frac) in samples.iter_mut().zip(BACKDROP_SAMPLE_STOPS) {
-                    let x = (dock_left + (dock_w as f32 * frac) as i32)
-                        .clamp(self.screen.left, (self.screen.right - 1).max(self.screen.left));
-                    let mut sum = [0u16; 3];
-                    let mut count = 0;
-                    // Read the composited glass inside the lower padding, below the indicator
-                    // row and above the rim. Pixels above the Dock can belong to a different app.
-                    for offset in [2.75, 3.5] {
-                        let y = bottom - (offset * self.scale).round() as i32;
-                        if self.native && self.editable && WindowFromPoint(POINT { x, y }) != self.surface.0 {
-                            continue;
+                let mem_dc = CreateCompatibleDC(Some(dc));
+                if !mem_dc.is_invalid() {
+                    let bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: dock_w,
+                            biHeight: -strip_h,
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bits = std::ptr::null_mut();
+                    if let Ok(bitmap) =
+                        CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        && !bits.is_null()
+                    {
+                        let previous = SelectObject(mem_dc, bitmap.into());
+                        if BitBlt(mem_dc, 0, 0, dock_w, strip_h, Some(dc), dock_left, y_min, SRCCOPY)
+                            .is_ok()
+                        {
+                            let pixels = std::slice::from_raw_parts(
+                                bits.cast::<u32>(),
+                                (dock_w * strip_h) as usize,
+                            );
+                            for (sample, frac) in samples.iter_mut().zip(BACKDROP_SAMPLE_STOPS) {
+                                let x = (self.position.origin.x
+                                    + ((self.layout.width * self.scale) as f32 * frac) as i32)
+                                    .clamp(dock_left, dock_right - 1);
+                                let local_x = (x - dock_left) as usize;
+                                let mut sum = [0u16; 3];
+                                let mut count = 0u16;
+                                for y in ys {
+                                    if self.native
+                                        && self.editable
+                                        && WindowFromPoint(POINT { x, y }) != self.surface.0
+                                    {
+                                        continue;
+                                    }
+                                    let row = (y - y_min) as usize;
+                                    let bgra = pixels[row * dock_w as usize + local_x];
+                                    let [b, g, r, _] = bgra.to_le_bytes();
+                                    sum[0] += u16::from(r);
+                                    sum[1] += u16::from(g);
+                                    sum[2] += u16::from(b);
+                                    count += 1;
+                                }
+                                if count != 0 {
+                                    *sample = sum.map(|channel| (channel / count) as u8);
+                                }
+                            }
                         }
-                        let pixel = GetPixel(dc, x, y).0;
-                        if pixel != 0xFFFF_FFFF {
-                            let [r, g, b, _] = pixel.to_le_bytes();
-                            sum[0] += u16::from(r);
-                            sum[1] += u16::from(g);
-                            sum[2] += u16::from(b);
-                            count += 1;
-                        }
+                        SelectObject(mem_dc, previous);
+                        let _ = DeleteObject(bitmap.into());
                     }
-                    if count != 0 {
-                        *sample = sum.map(|channel| (channel / count) as u8);
-                    }
+                    let _ = DeleteDC(mem_dc);
                 }
                 let _ = ReleaseDC(None, dc);
             }
+        }
+        if started.elapsed() >= Duration::from_millis(40) {
+            self.next_backdrop_sample = Instant::now() + Duration::from_secs(10);
         }
         let strip_left = self.layout.strip_left;
         let strip_center = (strip_left / self.layout.width + 1.) * 0.5;
@@ -1691,10 +1806,19 @@ impl Dock {
         } else {
             screens::fixed(self.mirror.as_ref().map(|m|m.id).unwrap_or(if self.settings.preferences.workspace.mirrors {0} else {self.settings.preferences.workspace.monitor}))
         };
+        let appbar_lost = self
+            .appbar
+            .as_ref()
+            .and_then(app_runtime::AppBar::top)
+            .is_some_and(|top| work.bottom > top);
         if (scale - self.monitor_scale).abs() > 0.001
             || screen != self.screen
+            || appbar_lost
             || (self.appbar.is_none() && work != self.work)
         {
+            if appbar_lost && let Some(bar) = &mut self.appbar {
+                bar.invalidate();
+            }
             self.reflow_on(work, screen, scale)?;
             return Ok(true);
         }
@@ -1745,15 +1869,18 @@ impl Dock {
         let max_tiles = capacity.saturating_sub(1);
         self.tiles.clear();
         self.tiles.extend(self.all_tiles.iter().filter(|tile| !tile.app.in_tray).cloned());
-        if self.tiles.len() <= max_tiles || self.tiles.len() <= 3 {
+        let has_recycle = self.tiles.last().is_some_and(|tile| tile.app.id == shell::RECYCLE_ID);
+        let min_fixed = if has_recycle { 3 } else { 2 };
+        if self.tiles.len() <= max_tiles || self.tiles.len() <= min_fixed {
             self.overflow_tiles.clear();
             return;
         }
         let first = self.tiles[0].clone();
-        let last = self.tiles[self.tiles.len() - 1].clone();
-        let middle = &self.tiles[1..self.tiles.len() - 1];
-        let keep_mid = max_tiles.saturating_sub(3);
-        let mut visible = Vec::with_capacity(keep_mid + 3);
+        let last = has_recycle.then(|| self.tiles[self.tiles.len() - 1].clone());
+        let middle_end = if has_recycle { self.tiles.len() - 1 } else { self.tiles.len() };
+        let middle = &self.tiles[1..middle_end];
+        let keep_mid = max_tiles.saturating_sub(min_fixed);
+        let mut visible = Vec::with_capacity(keep_mid + min_fixed);
         let mut hidden = Vec::new();
         visible.push(first);
         let mut kept_indices: Vec<usize> = (0..middle.len().min(keep_mid)).collect();
@@ -1801,7 +1928,9 @@ impl Dock {
             },
         };
         visible.push(overflow_tile);
-        visible.push(last);
+        if let Some(last) = last {
+            visible.push(last);
+        }
         self.tiles = visible;
         self.overflow_tiles = hidden;
     }
@@ -1833,7 +1962,7 @@ impl Dock {
                 .is_none_or(|entry| entry.source != source || entry.icon.0.is_invalid())
             {
                 let icon = shell::icon(tile);
-                let bitmap = self.visuals.drawing.dock_artwork(icon.0).ok();
+                let bitmap = self.visuals.drawing.dock_artwork(icon.0, self.monitor_scale).ok();
                 self.icons.insert(tile.app.id.clone(), TileIcon { source, icon, bitmap });
             }
         }
@@ -1845,6 +1974,7 @@ impl Dock {
         }
         let pins = self.settings.pins.clone();
         let wallpaper = self.settings.preferences.show_wallpaper_engine;
+        let recycle_bin = self.settings.preferences.show_recycle_bin;
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         self.window_scan = Some(receive);
         std::thread::spawn(move || {
@@ -1853,13 +1983,14 @@ impl Dock {
             };
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
                 let started = Instant::now();
-                let tiles = shell::tiles(&pins, wallpaper);
+                let tiles = shell::tiles(&pins, wallpaper, recycle_bin);
                 let status = Status::read(unsafe { GetLocalTime() });
                 unsafe { RoUninitialize() };
                 let _ = send.send(WindowScan {
                     started,
                     pins,
                     wallpaper,
+                    recycle_bin,
                     tiles,
                     status,
                 });
@@ -1897,6 +2028,7 @@ impl Dock {
         let (mut tiles, status) = if let Some(scan) = scan {
             if scan.pins != self.settings.pins
                 || scan.wallpaper != self.settings.preferences.show_wallpaper_engine
+                || scan.recycle_bin != self.settings.preferences.show_recycle_bin
             {
                 self.queue_window_scan();
                 return Ok(false);
@@ -1908,6 +2040,7 @@ impl Dock {
                 shell::tiles(
                     &self.settings.pins,
                     self.settings.preferences.show_wallpaper_engine,
+                    self.settings.preferences.show_recycle_bin,
                 ),
                 Status::read(unsafe { GetLocalTime() }),
             )
@@ -1978,9 +2111,12 @@ impl Dock {
             self.all_tiles = tiles;
         }
         let notices_changed = self.observe_notice_focus(unsafe { GetForegroundWindow() });
-        let has_music = media.player.is_some();
+        let has_music = self.settings.preferences.show_music_player && media.player.is_some();
         let music_changed = self.has_music != has_music;
         self.has_music = has_music;
+        if music_changed && !has_music {
+            self.clear_wave();
+        }
         let light = light_theme(self.settings.preferences.theme);
         let theme_changed = self.light != light;
         self.light = light;
@@ -2172,7 +2308,7 @@ impl Dock {
     fn park_media_preview(&mut self) {
         if let Some((_, mut panel)) = self.media_preview.take() {
             panel.hide();
-            self.cached_media_preview = Some(panel);
+            self.cached_media_preview = Some((Instant::now(), panel));
         }
     }
 
@@ -2259,7 +2395,7 @@ impl Dock {
         }
         if self.can_preview_media(index, media) {
             self.park_media_preview();
-            let cached = self.cached_media_preview.take();
+            let cached = self.cached_media_preview.take().map(|(_, panel)| panel);
             let mut anchor = self.preview_anchor(index);
             anchor.y -= (crate::popup::POPUP_GAP * self.scale).round() as i32;
             let caption = String::from_utf16_lossy(&media.title);
@@ -2454,16 +2590,27 @@ impl Dock {
         let cold_started_at = track.then(|| Arc::new(OnceLock::new()));
         let cold_signal = cold_started_at.clone();
         let previous_foreground = unsafe { GetForegroundWindow() };
+        let independent = shell::identity::independent_command(&app, &self.settings.pins);
         let launching = app.clone();
         if !self
             .launches
             .submit_app(format!("app:{}", app.id), move || {
-                let running = known_running || shell::app_is_running(&launching);
+                let running = !independent && (known_running || shell::app_is_running(&launching));
                 if let Some(signal) = cold_signal && !running {
                     let _ = signal.set(Instant::now());
                 }
                 let reopen = running && (!new_window || shell::chat_tray_labels(&launching).is_some());
-                shell::open_app(&launching, reopen).ok()
+                shell::open_app(&launching, reopen).map_err(|error| {
+                    let reason = error.message();
+                    let reason = reason.trim();
+                    if !reason.is_empty() && reason.chars().count() <= 12 && !reason.contains(['\r', '\n']) {
+                        reason.to_owned()
+                    } else if reopen {
+                        "无法唤回应用窗口".into()
+                    } else {
+                        "无法启动应用".into()
+                    }
+                })
             })
         {
             return false;
@@ -2526,13 +2673,16 @@ impl Dock {
     fn poll_launch_results(&mut self, now: Instant) -> bool {
         let mut failed = false;
         for (key, result) in self.launches.take_results() {
-            failed |= result.is_none();
+            if let Err(reason) = &result {
+                self.tip(reason);
+                failed = true;
+            }
             if let Some(bounce) = key
                 .strip_prefix("app:")
                 .and_then(|id| self.launch_bounces.get_mut(id))
             {
-                if result.is_some() && bounce.cold_started_at.get().is_some() {
-                    bounce.receipt = result;
+                if let Ok(receipt) = result && bounce.cold_started_at.get().is_some() {
+                    bounce.receipt = Some(receipt);
                 } else {
                     bounce.finish(now, false);
                 }
@@ -2645,7 +2795,27 @@ impl Dock {
         Ok(())
     }
 
-    fn main_action(&mut self, action: app_window::Action) -> Result<bool> {
+    fn open_desktop_app_editor(&mut self, kind: crate::desktop_clock::layout::Widget) -> Result<()> {
+        self.open_main(Feature::Widgets)?;
+        if let Some(window) = &mut self.main_window {
+            let model = app_window::Model {
+                info: &self.info,
+                track: self.music_track.as_ref(),
+                scene: self.scene.active,
+                update: &self.updater,
+                settings: &self.settings,
+                enabled: self.enabled,
+                taskbar: self.taskbar_guard.is_some(),
+                startup: self.settings_startup,
+                light: self.light,
+                saved: self.settings_message,
+            };
+            window.open_app_picker(kind, &model);
+        }
+        Ok(())
+    }
+
+    fn main_action(&mut self, action: app_window::Action, media: &Media) -> Result<bool> {
         use app_window::Action;
         match action {
             Action::Tool(tool)=> self.tool(tool)?,
@@ -2660,9 +2830,41 @@ impl Dock {
                 unsafe { PostQuitMessage(0) };
             }
             Action::Dock => self.set_enabled(!self.enabled)?,
+            Action::DesktopApps(layout, entries) => {
+                self.settings_message = self.info.launchers.save(&mut self.settings,layout,entries)
+                    .err().map(|_|("未能保存桌面应用。",true));
+            }
+            Action::NoWidgetSpace => self.settings_message=Some(("放不下这个尺寸，请先移开附近的组件。",true)),
             Action::WidgetLayout(layout) => {
                 let fields=layout.fields(&self.settings.preferences);
                 self.settings_message=self.settings.set_preferences(&fields).err().map(|_|("未能保存桌面组件设置。",true));
+            }
+            Action::RefreshWidget(kind) => self.info.refresh(kind),
+            Action::SaveWidget { kind, details, layout, translate } => {
+                use crate::desktop_clock::layout::{Layout, Widget};
+                let before = Layout::current(&self.settings.preferences);
+                let added = layout.is_some_and(|l| !before.get(kind).enabled && l.get(kind).enabled);
+                let mut error = None;
+                let details_saved = details.try_save(&self.settings.root).is_ok();
+                if !details_saved {
+                    error = Some("保存失败，请检查数据目录");
+                } else {
+                    if let Some(next) = layout
+                        && self.settings.set_preferences(&next.fields(&self.settings.preferences)).is_err()
+                    {
+                        error = Some("内容已保存，布局保存失败");
+                    }
+                    if self.info.details.player != details.player {
+                        self.info.selected_track = None;
+                    }
+                    self.info.details = *details;
+                    if translate || matches!(kind, Widget::Weather | Widget::Hotboard | Widget::Github) {
+                        self.info.refresh(kind);
+                    }
+                }
+                if let Some(window) = &mut self.main_window {
+                    window.widget_saved(kind, &self.info.details, added, details_saved, error);
+                }
             }
             Action::Design(cmd)=>{
                 use crate::workspace::backup::design::{self,Command};
@@ -2710,6 +2912,34 @@ impl Dock {
                 self.settings_message = (!saved).then_some(("未能保存通知图标设置。", true));
                 self.reflow()?;
             }
+            Action::RecycleBin => {
+                let enabled = !self.settings.preferences.show_recycle_bin;
+                let result = self
+                    .settings
+                    .set_preference("ShowRecycleBin", enabled.into());
+                let saved = result.is_ok();
+                self.settings_error = result.err().map(|error| error.to_string());
+                self.settings_message = (!saved).then_some(("未能保存回收站设置。", true));
+                self.refresh(media, None)?;
+            }
+            Action::MusicPlayer => {
+                let enabled = !self.settings.preferences.show_music_player;
+                let result = self
+                    .settings
+                    .set_preference("ShowMusicPlayer", enabled.into());
+                let saved = result.is_ok();
+                self.settings_error = result.err().map(|error| error.to_string());
+                self.settings_message = (!saved).then_some(("未能保存音乐播放器设置。", true));
+                let has_music = self.settings.preferences.show_music_player && media.player.is_some();
+                if self.has_music != has_music {
+                    self.has_music = has_music;
+                    if !has_music {
+                        self.clear_wave();
+                        self.dismiss_preview();
+                    }
+                    self.reflow()?;
+                }
+            }
             Action::Startup => {
                 let next = !self.settings_startup;
                 let saved = if self.fixture {
@@ -2728,6 +2958,17 @@ impl Dock {
                 self.light = light_theme(self.settings.preferences.theme);
                 self.sample_backdrop();
                 self.reflow()?;
+            }
+            Action::PlainSurface(plain) => {
+                let saved = self
+                    .settings
+                    .set_preference("PlainSurface", plain.into())
+                    .is_ok();
+                self.settings_message = (!saved).then_some(("未能保存背景样式设置。", true));
+                crate::popup::set_plain_mode(self.settings.preferences.plain_surface);
+                self.dismiss_all_popups();
+                self.sample_backdrop();
+                self.place()?;
             }
             Action::DockSeason(season) => {
                 let saved = self
@@ -2860,6 +3101,7 @@ impl Dock {
             self.quick = None;
             self.status_popup = None;
             self.tray_popup = None;
+            self.input_popup = None;
             self.closing_overlays.clear();
             self.preview.hide();
             self.dismiss_preview();
@@ -3008,6 +3250,13 @@ impl Dock {
         }
     }
 
+    fn dismiss_input(&mut self) {
+        if let Some(mut panel) = self.input_popup.take() {
+            panel.begin_close();
+            self.closing_overlays.push(ClosingOverlay::Input(panel));
+        }
+    }
+
     fn finish_tray_press(&mut self, point: POINT, right: bool, shift: bool, media: &Media) -> Result<()> {
         use crate::tray_overflow::Action;
         let Some(panel) = self.tray_popup.as_mut() else { return Ok(()) };
@@ -3133,6 +3382,7 @@ impl Dock {
         self.dismiss_quick();
         self.dismiss_status();
         self.dismiss_tray();
+        self.dismiss_input();
         self.dismiss_menu();
         self.dismiss_preview();
     }
@@ -3181,6 +3431,7 @@ impl Dock {
         }
         self.dismiss_status();
         self.dismiss_tray();
+        self.dismiss_input();
         self.dismiss_menu();
         self.dismiss_preview();
         let was_open = self
@@ -3189,12 +3440,14 @@ impl Dock {
             .is_some_and(|panel| panel.page() == page);
         self.dismiss_quick();
         if !was_open {
+            let mut anchor = self.dock_anchor();
+            anchor.x = self.position.origin.x + (self.layout.width * self.scale).round() as i32;
             self.quick = Some(Panel::open(
                 self.instance,
                 page,
                 self.monitor_scale as f32,
                 self.work,
-                self.dock_anchor(),
+                anchor,
                 &self.settings,
                 self.quick_snapshot.clone(),
             )?);
@@ -3208,6 +3461,7 @@ impl Dock {
         self.hide_caption();
         self.dismiss_status();
         self.dismiss_tray();
+        self.dismiss_input();
         self.dismiss_quick();
         self.dismiss_menu();
         self.dismiss_preview();
@@ -3524,6 +3778,17 @@ impl Dock {
                         .set_preference("ShowWallpaperEngine", false.into())
                         .is_ok()
             }
+            MenuAction::HideRecycleBin => {
+                let saved = self.editable
+                    && self
+                        .settings
+                        .set_preference("ShowRecycleBin", false.into())
+                        .is_ok();
+                if saved {
+                    self.sync_main();
+                }
+                saved
+            }
             MenuAction::OpenStart => self.toggle_start().is_ok(),
             MenuAction::OpenTrayIcon(target, cell) => {
                 self.dismiss_tray();
@@ -3610,7 +3875,7 @@ impl Dock {
             }
             QuickChange::Background(app, pin) => {
                 // Earlier versions saved background entries using the executable path as ID.
-                let id = self.settings.pins.iter().find(|p| p.id.eq_ignore_ascii_case(&app.id))
+                let id = self.settings.pins.iter().find(|p| shell::identity::same_app_pin(p, &app))
                     .or_else(|| self.settings.pins.iter().find(|p| p.background &&
                         app.image_path.as_deref().is_some_and(|path| p.id.eq_ignore_ascii_case(path))))
                     .map_or_else(|| app.id.clone(), |p| p.id.clone());
@@ -3806,13 +4071,17 @@ impl Dock {
         if let Some(panel) = &mut self.tray_popup {
             panel.tick(now)?;
         }
+        if let Some(panel) = &mut self.input_popup {
+            panel.tick(now)?;
+        }
         if automatic
             || (self.menu.is_none()
                 && self.tray_menu.is_none()
                 && self.start.is_none()
                 && self.quick.is_none()
                 && self.status_popup.is_none()
-                && self.tray_popup.is_none())
+                && self.tray_popup.is_none()
+                && self.input_popup.is_none())
         {
             return Ok(dirty);
         }
@@ -3856,7 +4125,11 @@ impl Dock {
             || self
                 .tray_popup
                 .as_ref()
-                .is_some_and(|panel| panel.contains(cursor) || panel.tracking_press());
+                .is_some_and(|panel| panel.contains(cursor) || panel.tracking_press())
+            || self
+                .input_popup
+                .as_ref()
+                .is_some_and(|panel| panel.contains(cursor));
         let (x, y) = self.position.point(cursor, self.scale);
         let in_dock = ((0. ..self.layout.width).contains(&x)
             && (0. ..self.layout.height).contains(&y))
@@ -3948,7 +4221,7 @@ impl Dock {
             return Some(Control::Quick);
         }
         let after_quick = status + INPUT_WIDTH + QUICK_WIDTH;
-        let tools = self.settings.preferences.workspace.button_width();
+        let tools = 0.;
         if tools > 0. && hit(after_quick + 4., after_quick + 34., 16.) {
             return Some(Control::Tools);
         }
@@ -3975,12 +4248,13 @@ impl Dock {
             Some(Control::Tray) => self.open_tray_overflow(media)?,
             Some(Control::Input) => {
                 self.hide_caption();
+                let was_open = self.input_popup.is_some();
                 self.dismiss_all_popups();
-                let rows = crate::input_method::Target::current()
-                    .map(menus::input_methods).unwrap_or_default();
-                if rows.is_empty() {
-                    self.tip("无法读取当前输入法");
-                } else {
+                if !was_open {
+                    let Some(target) = crate::input_method::Target::current() else {
+                        self.tip("无法读取当前输入法");
+                        return Ok(true);
+                    };
                     let music = if self.has_music { MUSIC_WIDTH } else { 0. };
                     let center = self.layout.strip_left + music + TRAY_WIDTH
                         + (INPUT_BUTTON_LEFT + INPUT_BUTTON_RIGHT) / 2.;
@@ -3988,10 +4262,17 @@ impl Dock {
                         x: self.position.origin.x + (center * self.scale).round() as i32,
                         y: self.dock_anchor().y,
                     };
-                    let mut menu = Menu::open(self.instance, rows, self.monitor_scale as f32,
-                        self.work, anchor, true, menus::Placement::AboveCenter)?;
-                    menu.paint(|_| None)?;
-                    self.menu = Some(menu);
+                    match crate::input_method::Panel::open(
+                        self.instance,
+                        target,
+                        anchor,
+                        self.work,
+                        self.monitor_scale as f32,
+                        self.settings.appearance.status_tint(),
+                    )? {
+                        Some(panel) => self.input_popup = Some(panel),
+                        None => self.tip("无法读取当前输入法"),
+                    }
                 }
             }
             Some(Control::Quick) => self.open_quick(QuickPage::Overview)?,
@@ -4013,6 +4294,7 @@ impl Dock {
         self.hide_caption();
         self.dismiss_quick();
         self.dismiss_status();
+        self.dismiss_input();
         self.dismiss_menu();
         self.dismiss_preview();
         if self.tray_popup.is_some() {
@@ -4025,10 +4307,10 @@ impl Dock {
     fn show_tray_overflow(&mut self, _media: &Media) -> Result<()> {
         let stored: Vec<_> = self.all_tiles.iter().filter(|tile| tile.app.in_tray).collect();
         let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
-        let left_x = self.position.origin.x
-            + ((self.layout.strip_left + offset + TRAY_BUTTON_LEFT) * self.scale).round() as i32;
+        let center_x = self.position.origin.x
+            + ((self.layout.strip_left + offset + TRAY_BUTTON_LEFT + STATUS_BUTTON_SIZE / 2.) * self.scale).round() as i32;
         let anchor = POINT {
-            x: left_x,
+            x: center_x,
             y: self.dock_anchor().y,
         };
         let panel = crate::tray_overflow::Panel::open(
@@ -4052,6 +4334,7 @@ impl Dock {
         }
         self.dismiss_quick();
         self.dismiss_tray();
+        self.dismiss_input();
         self.dismiss_menu();
         self.dismiss_preview();
         let open = self
@@ -4065,13 +4348,20 @@ impl Dock {
                 if self.mirror.is_some() {config.cards=crate::desktop_clock::layout::defaults();}
                 self.info.tick(&self.settings.root,config,self.music_track.as_ref(),Instant::now());
             }
+            let mut anchor = self.dock_anchor();
+            let tint = if kind == StatusKind::Tools {
+                anchor.x = self.position.origin.x + (self.layout.width * self.scale).round() as i32;
+                self.settings.appearance.tint(self.light)
+            } else {
+                self.settings.appearance.status_tint()
+            };
             self.status_popup = Some(status_panels::Panel::open(
                 kind,
                 self.instance,
-                self.dock_anchor(),
+                anchor,
                 self.work,
                 self.monitor_scale as f32,
-                self.settings.appearance.status_tint(),
+                tint,
                 self.notice_snapshot.clone(),
                 status_panels::tools::Content::read(self.settings.preferences.workspace,&self.info,self.scene.active),
             )?);
@@ -4130,7 +4420,11 @@ impl Dock {
             .and_then(media_control::Controller::receive)
         {
             match reply {
-                media_control::Reply::Read(reading) => {
+                media_control::Reply::Read(reading, players, source, selected) => {
+                    self.info.players = players;
+                    if self.info.details.player == source {
+                        self.info.selected_track = selected;
+                    }
                     let (player, track) = reading.map_or((None, None), |reading| {
                         (Some(reading.player), reading.track)
                     });
@@ -4199,7 +4493,8 @@ impl Dock {
             {
                 self.netease_window = desktop::player();
             }
-            worker.read(self.netease_window.map_or(0, |(_, pid)| pid));
+            let show_music = self.settings.preferences.workspace.cards[crate::desktop_clock::layout::Widget::Music as usize].enabled;
+            worker.read(self.netease_window.map_or(0, |(_, pid)| pid), if show_music { &self.info.details.player } else { "" });
             self.next_music_read = now
                 + Duration::from_millis(if worker.pending() || self.music_intent.is_some() {
                     125
@@ -4243,7 +4538,7 @@ impl Dock {
         media.player = player;
         media.set_window(source);
         let title_changed = media.refresh_title();
-        let has_music = media.player.is_some();
+        let has_music = self.settings.preferences.show_music_player && media.player.is_some();
         let layout_changed = self.has_music != has_music;
         if source_changed || old_pid != media.pid {
             self.clear_wave();
@@ -4486,6 +4781,31 @@ impl Dock {
         let mut local=POINT::default();
         let point = if unsafe {DragQueryPoint(drop,&mut local).as_bool() && ClientToScreen(self.surface.0,&mut local).as_bool()} {local} else {point};
         let files = pins::dropped_files(drop);
+        let (x, y) = self.position.point(point, self.scale);
+        let on_recycle = (0. ..self.layout.height).contains(&y)
+            && self.tiles.iter().enumerate().any(|(i, tile)| {
+                tile.app.id == shell::RECYCLE_ID
+                    && self.slots.get(i + 1).is_some_and(|slot| {
+                        let pad = 8.;
+                        x >= slot.left - pad && x <= slot.left + slot.size + pad
+                    })
+            });
+        if on_recycle {
+            if !files.is_empty() {
+                if shell::recycle_files(self.surface.0, &files) {
+                    self.icons.remove(shell::RECYCLE_ID);
+                    let msg = if files.len() == 1 {
+                        "已移入回收站".to_string()
+                    } else {
+                        format!("已将 {} 项移入回收站", files.len())
+                    };
+                    self.tip(&msg);
+                } else {
+                    self.tip("未能移入回收站");
+                }
+            }
+            return;
+        }
         if self.control_at(point)==Some(Control::Tools) && self.settings.preferences.workspace.contains(crate::workspace::Module::Shelf) {
             self.add_files(&files);return;
         }
@@ -4578,37 +4898,63 @@ impl Dock {
             .then(|| self.status_feedback(search_pressed, search_hover));
         let canvas = &mut self.visuals.drawing;
         canvas.begin(None, color(0, 0, 0, 0))?;
-        // Paint the tint over the live blur so the theme also applies to windows behind the Dock.
-        let tint = if self.glass.is_some() {
-            self.settings.appearance.tint(self.light)
-        } else {
-            self.settings.appearance.fallback(self.light)
-        };
+        let dock_light = !self.settings.preferences.plain_surface && self.light;
         let bounds = [0., plate_top, width as f32, plate_bottom];
-        canvas.tile(bounds, radius, rgba_color(tint));
-        let sheen_stops = if self.light {
-            [
-                (0., [240, 255, 248, 8]),
-                (0.32, [240, 255, 248, 0]),
-                (1., [240, 255, 248, 4]),
-            ]
+        if self.settings.preferences.plain_surface {
+            let bg = canvas.gradient(
+                plate_top,
+                plate_bottom,
+                &[
+                    (0., crate::popup::PLAIN_DARK_TOP),
+                    (1., crate::popup::PLAIN_DARK_BOTTOM),
+                ],
+            )?;
+            canvas.fill_gradient(bounds, radius, &bg);
+            let stroke_w = p(1.).max(1.);
+            let inset = stroke_w * 0.5;
+            canvas.stroke(
+                [
+                    bounds[0] + inset,
+                    bounds[1] + inset,
+                    bounds[2] - inset,
+                    bounds[3] - inset,
+                ],
+                (radius - inset).max(0.),
+                stroke_w,
+                rgba_color(crate::popup::PLAIN_DARK_BORDER),
+            );
         } else {
-            [
-                (0., [228, 248, 238, 5]),
-                (0.45, [0, 0, 0, 0]),
-                (1., [0, 0, 0, 10]),
-            ]
-        };
-        let sheen = canvas.gradient(plate_top, plate_bottom, &sheen_stops)?;
-        canvas.fill_gradient(bounds, radius, &sheen);
-        draw_dock_rim(
-            canvas,
-            bounds,
-            radius,
-            p(1.),
-            self.backdrop_samples,
-            self.light,
-        )?;
+            // Paint the tint over the live blur so the theme also applies to windows behind the Dock.
+            let tint = if self.glass.is_some() {
+                self.settings.appearance.tint(self.light)
+            } else {
+                self.settings.appearance.fallback(self.light)
+            };
+            canvas.tile(bounds, radius, rgba_color(tint));
+            let sheen_stops = if self.light {
+                [
+                    (0., [240, 255, 248, 8]),
+                    (0.32, [240, 255, 248, 0]),
+                    (1., [240, 255, 248, 4]),
+                ]
+            } else {
+                [
+                    (0., [228, 248, 238, 5]),
+                    (0.45, [0, 0, 0, 0]),
+                    (1., [0, 0, 0, 10]),
+                ]
+            };
+            let sheen = canvas.gradient(plate_top, plate_bottom, &sheen_stops)?;
+            canvas.fill_gradient(bounds, radius, &sheen);
+            draw_dock_rim(
+                canvas,
+                bounds,
+                radius,
+                p(1.),
+                self.backdrop_samples,
+                self.light,
+            )?;
+        }
         if wave_visible {
             let accent = self
                 .settings
@@ -4626,7 +4972,7 @@ impl Dock {
                 self.wave_peaks,
                 self.wave_phase,
                 self.settings.preferences.wave_style,
-                self.light,
+                dock_light,
                 accent,
             )?;
         }
@@ -4709,7 +5055,7 @@ impl Dock {
                             p(cy + 11.),
                             p(1.),
                             dark_indicators,
-                            if self.light { 94 } else { 102 },
+                            if dock_light { 94 } else { 102 },
                         )?;
                     }
                 }
@@ -4781,7 +5127,7 @@ impl Dock {
             && let Some((text, _)) = &self.active_tip
         {
             let center = self.layout.width / 2.;
-            let (tip_bg, tip_ink) = if self.light {
+            let (tip_bg, tip_ink) = if dock_light {
                 (color(248, 250, 253, 242), color(24, 28, 36, 255))
             } else {
                 (color(27, 29, 33, 235), color(244, 245, 247, 255))
@@ -4839,6 +5185,7 @@ impl Dock {
             || self.quick.is_some()
             || self.status_popup.is_some()
             || self.tray_popup.is_some()
+            || self.input_popup.is_some()
             || self.preview_open()
     }
 
@@ -4953,7 +5300,8 @@ impl Dock {
         let caption = self.caption.as_mut().unwrap();
         let animate =
             caption.origin.is_none() && Self::animations_enabled() || caption.revealed.is_some();
-        caption.show(name, self.work, center, top, scale, self.light, animate)
+        let caption_light = !self.settings.preferences.plain_surface && self.light;
+        caption.show(name, self.work, center, top, scale, caption_light, animate)
     }
 
     fn status_feedback(&self, pressed: bool, hovered: bool) -> D2D1_COLOR_F {
@@ -4980,6 +5328,8 @@ impl Dock {
             Some(Control::Quick)
         } else if self.tray_popup.is_some() || self.drag.as_ref().is_some_and(|drag| drag.over_tray) {
             Some(Control::Tray)
+        } else if self.input_popup.is_some() {
+            Some(Control::Input)
         } else {
             self.status_popup.as_ref().map(|panel| match panel.kind() {
                 StatusKind::Calendar => Control::Calendar,
@@ -4998,7 +5348,7 @@ impl Dock {
             let offset = if self.has_music { MUSIC_WIDTH } else { 0. };
             let status = offset + TRAY_WIDTH;
             let bell = self.settings.preferences.show_notification_bell;
-            let extra = self.settings.preferences.workspace.button_width();
+            let extra = 0.;
             let after_quick = status + INPUT_WIDTH + QUICK_WIDTH;
             let (left, right, height) = match control {
                 Control::Music(MusicCommand::Previous) => (142., 166., 15.),
@@ -5115,13 +5465,13 @@ impl Dock {
                 color(244, 245, 248, 255)
             };
             let artist = artist.trim();
-            let title_bottom = if artist.is_empty() { 13.5 } else { 0.5 };
+            let title_bottom = if artist.is_empty() { 15.5 } else { 1.5 };
             canvas.formatted_text(
                 &utf16(title),
                 [
                     p(labels),
-                    p(center_y - 13.5),
-                    p(labels + 96.),
+                    p(center_y - 16.),
+                    p(labels + 100.),
                     p(center_y + title_bottom),
                 ],
                 music_title_ink,
@@ -5137,9 +5487,9 @@ impl Dock {
                     &utf16(artist),
                     [
                         p(labels),
-                        p(center_y + 0.5),
-                        p(labels + 96.),
-                        p(center_y + 13.5),
+                        p(center_y + 1.),
+                        p(labels + 100.),
+                        p(center_y + 16.),
                     ],
                     music_artist_ink,
                     &visuals.fonts.artist_font,
@@ -5207,8 +5557,8 @@ impl Dock {
             1.45,
         );
         x += QUICK_WIDTH;
-        let tools=self.settings.preferences.workspace.button_width();
-        if tools>0. {
+        let tools = 0.;
+        if tools > 0. {
             for dx in [-7.75,1.25] {for dy in [-7.75,1.25] {
                 let left=x+19.+dx;let top=center_y+dy;
                 canvas.stroke([p(left),p(top),p(left+6.5),p(top+6.5)],p(1.6),p(1.45),ink);
@@ -5332,7 +5682,7 @@ impl Dock {
 
 fn system_width(settings:&Settings, music:bool)->f64 {
     let p=settings.preferences;
-    strip_width(p.show_notification_bell,music) + p.workspace.button_width() + p.workspace.search_width()
+    strip_width(p.show_notification_bell,music) + p.workspace.search_width()
 }
 
 fn strip_width(bell: bool, music: bool) -> f64 {
@@ -5588,6 +5938,10 @@ pub fn run(options: &Options) -> Result<String> {
         dock.open_main(if dock.settings.welcome {Feature::Dock} else {feature})?;
     }
     dock.paint(&media)?;
+    if let Some(bar) = &mut dock.appbar {
+        bar.invalidate();
+        dock.reflow()?;
+    }
     if let Some(target) = options.popup.as_deref() {
         let anchor = dock.dock_anchor();
         let left = dock.position.origin.x;
@@ -5606,6 +5960,26 @@ pub fn run(options: &Options) -> Result<String> {
             "lighting" => dock.open_quick(QuickPage::Lighting)?,
             "audio" => dock.open_quick(QuickPage::Audio)?,
             "appearance" => dock.open_quick(QuickPage::Dock)?,
+            "tray" => dock.show_tray_overflow(&media)?,
+            "input" => {
+                if let Some(target) = crate::input_method::Target::current() {
+                    let music = if dock.has_music { MUSIC_WIDTH } else { 0. };
+                    let center = dock.layout.strip_left + music + TRAY_WIDTH
+                        + (INPUT_BUTTON_LEFT + INPUT_BUTTON_RIGHT) / 2.;
+                    let anchor = POINT {
+                        x: dock.position.origin.x + (center * dock.scale).round() as i32,
+                        y: dock.dock_anchor().y,
+                    };
+                    dock.input_popup = crate::input_method::Panel::open(
+                        dock.instance,
+                        target,
+                        anchor,
+                        dock.work,
+                        dock.monitor_scale as f32,
+                        dock.settings.appearance.status_tint(),
+                    )?;
+                }
+            }
             "tools" => dock.open_status(StatusKind::Tools)?,
             "calendar" => dock.open_status(StatusKind::Calendar)?,
             "notifications" => dock.open_status(StatusKind::Notices)?,
@@ -5643,6 +6017,7 @@ pub fn run(options: &Options) -> Result<String> {
     let mut next_main = start;
     let mut mirrors=screens::Mirrors::default();
     let mut board=crate::desktop_clock::board::Board::default();
+    let mut inline_edit: Option<crate::desktop_clock::inline_edit::InlineEdit> = None;
     loop {
         let status = unsafe { GetMessageW(&mut message, None, 0, 0) }.0;
         if status < 0 {
@@ -5650,6 +6025,280 @@ pub fn run(options: &Options) -> Result<String> {
         }
         if status == 0 || (message.hwnd == dock.surface.0 && message.message == WM_CLOSE) {
             break;
+        }
+        if let Some(ed) = &inline_edit {
+            match ed.handle_message(&message) {
+                crate::desktop_clock::inline_edit::EditEvent::Commit(kind, text) => {
+                    use crate::desktop_clock::layout::Widget as W;
+                    let mut d = crate::workspace::info::Details::load(&dock.settings.root);
+                    match kind {
+                        W::Note => {
+                            d.note = text;
+                        }
+                        W::Translate => {
+                            d.translate_source = text.trim().to_owned();
+                            dock.info.refresh(W::Translate);
+                        }
+                        W::Todo => {
+                            let item = text.trim();
+                            if !item.is_empty() {
+                                let mut list = d.todo_list();
+                                list.push(crate::workspace::info::TodoItem {
+                                    text: item.to_owned(),
+                                    done: false,
+                                });
+                                d.todos = list;
+                            }
+                        }
+                        _ => {}
+                    }
+                    let _ = d.try_save(&dock.settings.root);
+                    dock.info.details = d;
+                    inline_edit = None;
+                    board.invalidate();
+                    continue;
+                }
+                crate::desktop_clock::inline_edit::EditEvent::Cancel => {
+                    inline_edit = None;
+                    continue;
+                }
+                crate::desktop_clock::inline_edit::EditEvent::None => {
+                    if ed.owns(message.hwnd) {
+                        unsafe {
+                            let _ = TranslateMessage(&message);
+                            DispatchMessageW(&message);
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+        if message.message == WM_MOUSEWHEEL && !board.is_dragging()
+            && board.scroll_card(message.hwnd, (message.wParam.0 >> 16) as i16)
+        {
+            continue;
+        }
+        if message.message == WM_LBUTTONDOWN && board.interactive(message.hwnd).is_some() {
+            let mut cursor = message.pt;
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            let layout = crate::desktop_clock::layout::Layout::current(&dock.settings.preferences)
+                .with_launchers(&dock.info.launchers);
+            if board.begin_drag(message.hwnd, cursor, layout) {
+                continue;
+            }
+        }
+        if message.message == WM_CAPTURECHANGED && board.is_dragging() {
+            board.cancel_drag(&dock.info.launchers);
+            continue;
+        }
+        if message.message == WM_MOUSEMOVE {
+            if board.is_dragging() {
+                let mut cursor = message.pt;
+                let _ = unsafe { GetCursorPos(&mut cursor) };
+                board.move_drag(cursor, &dock.info.launchers);
+                continue;
+            }
+            let local = [
+                (message.lParam.0 as i16) as f32,
+                ((message.lParam.0 >> 16) as i16) as f32,
+            ];
+            if board.on_mouse_move(message.hwnd, local, &dock.info.launchers) {
+                continue;
+            }
+        }
+        if message.message == WM_MOUSELEAVE
+            && !board.is_dragging()
+            && board.on_mouse_leave(message.hwnd, &dock.info.launchers)
+        {
+            continue;
+        }
+        if message.message == WM_LBUTTONUP && board.is_dragging() {
+            let mut cursor = message.pt;
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            if let Some(res) = board.end_drag(cursor, &dock.info.launchers) {
+                match res {
+                    crate::desktop_clock::board::DragResult::Moved(Some(new_layout)) => {
+                        let _ = dock.settings.set_preferences(
+                            &new_layout.fields(&dock.settings.preferences),
+                        );
+                        dock.sync_main();
+                        continue;
+                    }
+                    crate::desktop_clock::board::DragResult::Moved(None) => {
+                        continue;
+                    }
+                    crate::desktop_clock::board::DragResult::Click(_) => {
+                        // Fall through to normal left-click handling below.
+                    }
+                }
+            }
+        }
+        if matches!(message.message, WM_LBUTTONUP | WM_RBUTTONUP)
+            && let Some(kind) = board.interactive(message.hwnd)
+        {
+            if kind.app() {
+                let id = dock.settings.preferences.workspace.arrangement.app_id(kind);
+                if message.message == WM_RBUTTONUP {
+                    dock.open_desktop_app_editor(kind)?;
+                } else if let Some(entry) = dock.info.launchers.get(id).cloned() {
+                    let local = [
+                        (message.lParam.0 as i16) as f32,
+                        ((message.lParam.0 >> 16) as i16) as f32,
+                    ];
+                    if let Some(app) = board
+                        .clicked_icon(kind, &entry, local)
+                        .and_then(|i| entry.items.get(i))
+                        .map(|s| s.app.clone())
+                    {
+                        let activated = dock
+                            .all_tiles
+                            .iter()
+                            .find(|tile| tile.app.id == app.id)
+                            .is_some_and(|tile| {
+                                shell::activate_running(tile, false, &mut dock.launches)
+                            });
+                        if !activated && !dock.launch_app(app, false) {
+                            dock.tip("无法打开应用");
+                        }
+                    }
+                } else {
+                    dock.tip("请在桌面组件中重新添加这个应用");
+                }
+            } else if message.message == WM_LBUTTONUP {
+                use crate::desktop_clock::layout::Widget as W;
+                let local = [
+                    (message.lParam.0 as i16) as f32,
+                    ((message.lParam.0 >> 16) as i16) as f32,
+                ];
+                let rect = board.card_bounds(kind).unwrap_or([0., 0., 160., 160.]);
+                let mut handled = false;
+                match kind {
+                    W::Weather | W::Quote | W::Bookmark | W::Music | W::Clipboard | W::Shelf | W::Scene => {
+                        use crate::desktop_clock::cards::{ClassicAction, classic_action};
+                        let [l,t,r,b] = rect;
+                        let point = [(local[0]-l)/(r-l).max(1.), (local[1]-t)/(b-t).max(1.)];
+                        match classic_action(kind, board.card_shape(kind), point) {
+                            ClassicAction::OpenBookmark => {
+                                let link = dock.info.details.bookmark_url.trim();
+                                if link.starts_with("https://") || link.starts_with("http://") {
+                                    if shell::open_target(link).is_err() {dock.tip("无法打开书签");}
+                                    handled = true;
+                                }
+                            }
+                            ClassicAction::OpenClipboard => {
+                                let _ = dock.tool(crate::workspace::Tool::Clipboard);
+                                handled = true;
+                            }
+                            ClassicAction::OpenShelf => {
+                                let _ = dock.tool(crate::workspace::Tool::Shelf);
+                                handled = true;
+                            }
+                            ClassicAction::SwitchScene(idx) => {
+                                let _ = dock.tool(crate::workspace::Tool::Scene(idx));
+                                dock.info.active_scene = dock.scene.active;
+                                board.invalidate();
+                                handled = true;
+                            }
+                            ClassicAction::CopyQuote => {
+                                let quote = crate::desktop_clock::cards::quote_text(Some(&dock.info));
+                                if shell_actions::clipboard(dock.surface.0, quote).is_ok() {
+                                    dock.info.toast = Some((crate::workspace::info::CopyItem::Quote, Instant::now()+Duration::from_secs(2)));
+                                    board.invalidate();
+                                }
+                                handled = true;
+                            }
+                            ClassicAction::Refresh => {dock.info.refresh(kind);handled=true;}
+                            ClassicAction::MusicPrev => {
+                                dock.command_music(MusicCommand::Previous, &media);
+                                board.invalidate();
+                                handled = true;
+                            }
+                            ClassicAction::MusicToggle => {
+                                dock.command_music(MusicCommand::Toggle, &media);
+                                board.invalidate();
+                                handled = true;
+                            }
+                            ClassicAction::MusicNext => {
+                                dock.command_music(MusicCommand::Next, &media);
+                                board.invalidate();
+                                handled = true;
+                            }
+                            ClassicAction::Edit => {}
+                        }
+                    }
+                    W::Todo | W::Note | W::Hotboard | W::Github | W::Moment
+                    | W::Snippet | W::Devtools | W::Translate => {
+                        if let crate::desktop_clock::cards::Hover::Station(action) =
+                            board.hover_state(kind, &dock.info.launchers, local)
+                        {
+                            handled = dock.station_action(kind, action);
+                            if handled {
+                                board.invalidate();
+                            } else if matches!(kind, W::Note | W::Translate | W::Todo)
+                                && let Some(sr) = board.screen_rect(kind)
+                            {
+                                let sw = sr.right - sr.left;
+                                let sh = sr.bottom - sr.top;
+                                let dpi = (crate::desktop_clock::layout::desktop_display().2 as f32).max(1.);
+                                let (er, initial, placeholder, multi) = match kind {
+                                    W::Note => (
+                                        RECT {
+                                            left: sr.left + (sw as f32 * 0.06) as i32,
+                                            top: sr.top + (sh as f32 * 0.24) as i32,
+                                            right: sr.right - (sw as f32 * 0.06) as i32,
+                                            bottom: sr.bottom - (sh as f32 * 0.08) as i32,
+                                        },
+                                        dock.info.details.note.clone(),
+                                        "",
+                                        true,
+                                    ),
+                                    W::Translate => (
+                                        RECT {
+                                            left: sr.left + (sw as f32 * 0.06) as i32,
+                                            top: sr.top + (sh as f32 * 0.24) as i32,
+                                            right: sr.right - (sw as f32 * 0.06) as i32,
+                                            bottom: sr.top + (sh as f32 * 0.56) as i32,
+                                        },
+                                        dock.info.details.translate_source.clone(),
+                                        "输入中文或英文，回车翻译…",
+                                        false,
+                                    ),
+                                    _ => (
+                                        RECT {
+                                            left: sr.left + (sw as f32 * 0.06) as i32,
+                                            top: sr.bottom - (36. * dpi) as i32 - 6,
+                                            right: sr.right - (sw as f32 * 0.06) as i32,
+                                            bottom: sr.bottom - 6,
+                                        },
+                                        String::new(),
+                                        "输入新待办，回车添加…",
+                                        false,
+                                    ),
+                                };
+                                inline_edit = crate::desktop_clock::inline_edit::InlineEdit::open(
+                                    dock.instance,
+                                    kind,
+                                    er,
+                                    &initial,
+                                    placeholder,
+                                    multi,
+                                    dpi,
+                                );
+                                handled = inline_edit.is_some();
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                if !handled {
+                    dock.tool(crate::workspace::Tool::Configure(kind))?;
+                }
+            } else {
+                dock.tool(crate::workspace::Tool::Configure(kind))?;
+            }
+            continue;
         }
         if matches!(message.message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
             && dock.tray_menu.is_some()
@@ -5751,11 +6400,24 @@ pub fn run(options: &Options) -> Result<String> {
                 if !tools_visible {for slot in &mut visible.slots {slot.enabled=false;}}
                 dock.info.tick(&dock.settings.root,visible,dock.music_track.as_ref(),now);
                 if tools_visible && let Some(p)=dock.status_popup.as_mut(){p.update_tools(status_panels::tools::Content::read(config,&dock.info,dock.scene.active))?;}
+                dock.preview.expire_cache(now);
+                if dock.cached_media_preview.as_ref().is_some_and(|(hidden, _)| {
+                    now.saturating_duration_since(*hidden) >= desktop::PREVIEW_CACHE_TTL
+                }) {
+                    dock.cached_media_preview = None;
+                }
                 next_main = now + Duration::from_millis(120);
                 if options.native_app || options.data_dir.is_some() {
                     if dock.mirror.is_none(){
                         let layout=crate::desktop_clock::layout::Layout::current(&dock.settings.preferences);
-                        board.poll(dock.instance,layout,&dock.info,dock.music_track.as_ref(),now);
+                        dock.info.launchers.load(&dock.settings.root,&layout);
+                        dock.info.active_scene = dock.scene.active;
+                        let board_track = dock.music_track.as_ref().map(|t| {
+                            let mut t = t.clone();
+                            t.playing = Some(dock.music_playing(&media));
+                            t
+                        });
+                        board.poll(dock.instance,layout.with_launchers(&dock.info.launchers),&dock.info,board_track.as_ref(),now);
                     }
                 }
                 let was_selected = dock.start_selected;
@@ -5809,6 +6471,10 @@ pub fn run(options: &Options) -> Result<String> {
                 }
             }
             if !dock.enabled {
+                if dock.settings.preferences.workspace.cards[crate::desktop_clock::layout::Widget::Music as usize].enabled {
+                    let _ = dock.poll_music(now,&mut media,false)?;
+                    continue;
+                }
                 if media.player.take().is_some() {
                     media.set_window(None);
                     media.refresh_title();
@@ -5827,11 +6493,10 @@ pub fn run(options: &Options) -> Result<String> {
                 dirty |= dock.sync_display()?;
             }
             if dock.window_mode != WindowMode::Fullscreen && now >= dock.next_backdrop_sample {
-                dock.next_backdrop_sample = now + Duration::from_millis(1200);
+                dock.next_backdrop_sample = now + Duration::from_millis(2500);
                 dirty |= dock.sample_backdrop();
             }
             if dock.poll_launch_results(now) {
-                dock.tip("无法打开应用");
                 dirty = true;
             }
             if dock.pressed.is_some() && unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } >= 0 {
@@ -5846,6 +6511,7 @@ pub fn run(options: &Options) -> Result<String> {
                     && dock.start.is_none()
                     && dock.status_popup.is_none()
                     && dock.tray_popup.is_none()
+                    && dock.input_popup.is_none()
                     && dock.native_popup_pending.is_none()
                     && !dock.native_popup_visible
                 {
@@ -5856,6 +6522,7 @@ pub fn run(options: &Options) -> Result<String> {
                     || dock.quick.is_some()
                     || dock.status_popup.is_some()
                     || dock.tray_popup.is_some()
+                    || dock.input_popup.is_some()
                     || dock.native_popup_pending.is_some()
                     || dock.native_popup_visible
                 {
@@ -5999,7 +6666,7 @@ pub fn run(options: &Options) -> Result<String> {
         } else if dock
             .main_window
             .as_ref()
-            .is_some_and(|app| message.hwnd == app.hwnd())
+            .is_some_and(|app| message.hwnd == app.hwnd() || app.input_shortcut(&message))
         {
             let model = app_window::Model {
                 info:&dock.info,track:dock.music_track.as_ref(),scene:dock.scene.active,
@@ -6012,13 +6679,14 @@ pub fn run(options: &Options) -> Result<String> {
                 saved: dock.settings_message,
             };
             let window = dock.main_window.as_mut().unwrap();
+            let shortcut = window.input_shortcut(&message);
             let action = window.window_message(&message, &model)?;
             if let Some(action) = action {
-                if dock.main_action(action)? {
+                if dock.main_action(action, &media)? {
                     dock.paint(&media)?;
                 }
             }
-            if message.message == WM_PAINT
+            if shortcut || message.message == WM_PAINT || message.message == WM_DROPFILES
                 || message.message == WM_CLOSE
                 || message.message == app_window::CLOSED
             {
@@ -6150,6 +6818,44 @@ pub fn run(options: &Options) -> Result<String> {
                     matches!(message.message, WM_LBUTTONUP | WM_MOUSEWHEEL),
                 )?;
                 dock.paint(&media)?;
+            }
+        } else if let Some(panel) = dock
+            .input_popup
+            .as_mut()
+            .filter(|panel| message.hwnd == panel.hwnd())
+        {
+            match message.message {
+                WM_MOUSEMOVE => {
+                    panel.hover(mouse_point(&message))?;
+                }
+                WM_LBUTTONDOWN => {
+                    panel.down(mouse_point(&message))?;
+                }
+                WM_LBUTTONUP => {
+                    if let Some(action) = panel.click(mouse_point(&message))? {
+                        dock.dismiss_input();
+                        let ok = match action {
+                            crate::input_method::Action::Mode(target, chinese) => {
+                                let changed = target.set_chinese(chinese);
+                                dock.status.input = crate::input_method::Target::current()
+                                    .map_or("", |t| t.badge());
+                                changed
+                            }
+                            crate::input_method::Action::Profile(target, profile) => {
+                                let changed = crate::input_method::activate(target, &profile)
+                                    .unwrap_or(false);
+                                dock.status.input = crate::input_method::Target::current()
+                                    .map_or("", |t| t.badge());
+                                changed
+                            }
+                        };
+                        if !ok {
+                            dock.tip("操作未完成");
+                        }
+                        dock.paint(&media)?;
+                    }
+                }
+                _ => {}
             }
         } else if let Some(panel) = dock
             .tray_popup
@@ -6287,12 +6993,14 @@ pub fn run(options: &Options) -> Result<String> {
                 dock.paint(&media)?;
             } else if (dock.quick.is_some()
                 || dock.status_popup.is_some()
+                || dock.input_popup.is_some()
                 || (dock.tray_popup.is_some() && !dock.pointer(point).0.is_some_and(|i| i > 1)))
                 && dock.control_at(point).is_none()
             {
                 dock.dismiss_quick();
                 dock.dismiss_status();
                 dock.dismiss_tray();
+                dock.dismiss_input();
                 dock.suppress_left_click = true;
                 dock.paint(&media)?;
             } else {
@@ -6328,6 +7036,7 @@ pub fn run(options: &Options) -> Result<String> {
                     dock.dismiss_quick();
                     dock.dismiss_status();
                     dock.dismiss_tray();
+                    dock.dismiss_input();
                     dock.click(message.hwnd, point, &media)?;
                 }
                 dock.paint(&media)?;
@@ -6349,6 +7058,7 @@ pub fn run(options: &Options) -> Result<String> {
             dock.dismiss_quick();
             dock.dismiss_status();
             dock.dismiss_tray();
+            dock.dismiss_input();
         } else if message.hwnd == dock.surface.0
             && message.message == WM_CAPTURECHANGED
             && dock.drag.take().is_some()
@@ -6363,7 +7073,10 @@ pub fn run(options: &Options) -> Result<String> {
     if options.appearance_preview && dock.fixture && let Some(path)=&options.capture {
         if let Some(w)=&mut dock.main_window {
             w.capture(&app_window::Model{info:&dock.info,track:dock.music_track.as_ref(),scene:dock.scene.active,update:&dock.updater,settings:&dock.settings,enabled:dock.enabled,taskbar:dock.taskbar_guard.is_some(),startup:dock.settings_startup, light:dock.light,saved:dock.settings_message},path)?;
-        }else if let Some(panel)=&dock.status_popup {panel.capture(path).map_err(Error::from)?;}
+        }else if let Some(panel)=&dock.quick {panel.capture(path).map_err(Error::from)?;}
+        else if let Some(panel)=&dock.tray_popup {panel.capture(path).map_err(Error::from)?;}
+        else if let Some(panel)=&dock.input_popup {panel.capture(path).map_err(Error::from)?;}
+        else if let Some(panel)=&dock.status_popup {panel.capture(path).map_err(Error::from)?;}
         else if let Some(panel)=&dock.start {panel.capture(path).map_err(Error::from)?;}
         else{dock.visuals.drawing.preview_bmp(path).map_err(Error::from)?;}
     }
@@ -6376,6 +7089,7 @@ pub fn run(options: &Options) -> Result<String> {
         .unwrap_or_default();
     Ok(serde_json::json!({
         "duration_ms": start.elapsed().as_millis(),
+        "desktop_widgets": options.data_dir.as_ref().map(|_| board.verification()),
         "glass": dock.glass.is_some(),
         "configured_pins": dock.settings.pins.len(),
         "modules":dock.settings.preferences.workspace.popup_slots().filter(|(_,s)|s.enabled).map(|(_,s)|s.kind.name()).collect::<Vec<_>>(),

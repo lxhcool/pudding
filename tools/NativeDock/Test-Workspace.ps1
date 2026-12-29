@@ -10,7 +10,7 @@ $utf=[Text.UTF8Encoding]::new($false)
 $env:PUDDING_ROOT=$root
 $env:PUDDING_OUTPUTS='[["mock","Output 1"]]'
 $script=[scriptblock]::Create([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'src\workspace\dialog.ps1')))
-foreach ($tool in 'edit','shelf','clipboard'){
+foreach ($tool in 'output','shelf','clipboard'){
     $env:PUDDING_TOOL=$tool
     & $script -Check
 }

@@ -199,6 +199,9 @@ pub struct Reader {
     track: Option<Track>,
     artwork: Option<(u64, Receiver<Option<Arc<[u8]>>>)>,
     artwork_url: Option<String>,
+    title_cover: Option<(String, String, Arc<[u8]>)>,
+    title_pending: Option<(String, String, Receiver<Option<Arc<[u8]>>>)>,
+    title_failed: Option<(String, String, Instant)>,
 }
 
 impl Reader {
@@ -253,22 +256,7 @@ impl Reader {
             self.fetch_artwork(id);
             return Some(track);
         }
-        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("NetEase/CloudMusic/webdata/file/playingList");
-        let metadata = path.metadata().ok()?;
-        let stamp = metadata.modified().ok()?;
-        if self
-            .queue
-            .as_ref()
-            .is_none_or(|(cached, _)| *cached != stamp)
-        {
-            if metadata.len() > 8 << 20 {
-                return None;
-            }
-            let value = serde_json::from_reader(File::open(path).ok()?).ok()?;
-            self.queue = Some((stamp, value));
-        }
-        let (_, queue) = self.queue.as_ref()?;
+        let queue = self.load_queue()?;
         let row = queue["list"]
             .as_array()?
             .iter()
@@ -305,6 +293,112 @@ impl Reader {
         self.track = Some(track.clone());
         self.fetch_artwork(id);
         Some(track)
+    }
+
+    fn load_queue(&mut self) -> Option<&Value> {
+        let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("NetEase/CloudMusic/webdata/file/playingList");
+        let metadata = path.metadata().ok()?;
+        let stamp = metadata.modified().ok()?;
+        if self
+            .queue
+            .as_ref()
+            .is_none_or(|(cached, _)| *cached != stamp)
+        {
+            if metadata.len() > 8 << 20 {
+                return None;
+            }
+            let value = serde_json::from_reader(File::open(path).ok()?).ok()?;
+            self.queue = Some((stamp, value));
+        }
+        self.queue.as_ref().map(|(_, queue)| queue)
+    }
+
+    pub fn fill_cover(&mut self, track: &mut Track) {
+        if !track.cover.is_empty() || track.title.trim().is_empty() {
+            return;
+        }
+        if let Some((t, a, pending)) = &self.title_pending {
+            match pending.try_recv() {
+                Ok(Some(bytes)) => {
+                    self.title_cover = Some((t.clone(), a.clone(), bytes));
+                    self.title_pending = None;
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => {
+                    self.title_failed = Some((t.clone(), a.clone(), Instant::now()));
+                    self.title_pending = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((t, a, bytes)) = &self.title_cover
+            && t == &track.title
+            && a == &track.artist
+        {
+            track.cover = bytes.clone();
+            return;
+        }
+        if let Some((t, a, _)) = &self.title_pending
+            && t == &track.title
+            && a == &track.artist
+        {
+            return;
+        }
+        if let Some((t, a, at)) = &self.title_failed
+            && t == &track.title
+            && a == &track.artist
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        let want_title = track.title.trim();
+        let want_artist = track.artist.trim();
+        let url = self.load_queue().and_then(|queue| {
+            let list = queue["list"].as_array()?;
+            let mut fallback: Option<String> = None;
+            for node in list {
+                let row = &node["track"];
+                let Some(name) = row["name"].as_str().map(str::trim) else {
+                    continue;
+                };
+                if !name.eq_ignore_ascii_case(want_title) {
+                    continue;
+                }
+                let Some(pic) = row["album"]["picUrl"].as_str().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let artists = row["artists"]
+                    .as_array()
+                    .map(|names| {
+                        names
+                            .iter()
+                            .filter_map(|n| n["name"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                    .unwrap_or_default();
+                if want_artist.is_empty()
+                    || artists.eq_ignore_ascii_case(want_artist)
+                    || artists.contains(want_artist)
+                    || want_artist.contains(&artists)
+                {
+                    return Some(pic.to_string());
+                }
+                if fallback.is_none() {
+                    fallback = Some(pic.to_string());
+                }
+            }
+            fallback
+        });
+        if let Some(url) = url {
+            let (send, receive) = mpsc::sync_channel(1);
+            self.title_pending = Some((track.title.clone(), track.artist.clone(), receive));
+            std::thread::spawn(move || {
+                let _ = send.send(cover(Some(&url)));
+            });
+        } else {
+            self.title_failed = Some((track.title.clone(), track.artist.clone(), Instant::now()));
+        }
     }
 
     fn fetch_artwork(&mut self, id: u64) {
@@ -421,7 +515,7 @@ fn cover(url: Option<&str>) -> Option<Arc<[u8]>> {
         return None;
     }
     let host = HSTRING::from(host);
-    let path = HSTRING::from(format!("/{path}?param=96y96"));
+    let path = HSTRING::from(format!("/{path}?param=200y200"));
     let null = PCWSTR::null();
     unsafe {
         let session = Http::new(WinHttpOpen(
@@ -431,7 +525,7 @@ fn cover(url: Option<&str>) -> Option<Arc<[u8]>> {
             null,
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 1000, 1000, 1000, 1200).ok()?;
+        WinHttpSetTimeouts(session.0, 2000, 2000, 2000, 2500).ok()?;
         let connection = Http::new(WinHttpConnect(session.0, &host, 443, 0))?;
         let request = Http::new(WinHttpOpenRequest(
             connection.0,

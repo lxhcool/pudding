@@ -144,6 +144,7 @@ pub struct Reading {
 enum Request {
     Read {
         native_pid: u32,
+        source: String,
     },
     Control {
         player: Player,
@@ -154,7 +155,7 @@ enum Request {
 }
 
 pub enum Reply {
-    Read(Option<Reading>),
+    Read(Option<Reading>, Vec<String>, String, Option<Track>),
     Completed(Player, bool),
 }
 
@@ -189,9 +190,9 @@ impl Controller {
         }
     }
 
-    pub fn read(&mut self, native_pid: u32) {
+    pub fn read(&mut self, native_pid: u32, source: &str) {
         if !self.reading {
-            self.reading = self.metadata.try_send(Request::Read { native_pid }).is_ok();
+            self.reading = self.metadata.try_send(Request::Read { native_pid, source: source.into() }).is_ok();
         }
     }
 
@@ -242,6 +243,7 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
     let mut manager = None;
     let mut netease = netease::Reader::default();
     let mut last_cover = (String::new(), String::new(), String::new(), Arc::default());
+    let mut widget_cover = Default::default();
     let mut presentation: Option<PresentationLease> = None;
     loop {
         if presentation
@@ -266,12 +268,73 @@ fn worker(input: &Receiver<Request>, output: &SyncSender<Reply>) {
             break;
         };
         let reply = match request {
-            Request::Read { native_pid } => Reply::Read(read_player(
-                media_manager(&mut manager),
-                native_pid,
-                &mut netease,
-                &mut last_cover,
-            )),
+            Request::Read { native_pid, source } => {
+                let manager = media_manager(&mut manager);
+                let mut reading = read_player(manager, native_pid, &mut netease, &mut last_cover);
+                // The widget can follow a different session without redirecting Dock controls.
+                let mut players = Vec::new();
+                let mut selected = None;
+                if let Some(sessions) = manager.and_then(|m| m.GetSessions().ok()) {
+                    for session in sessions {
+                        let Ok(id) = session.SourceAppUserModelId() else { continue };
+                        let id = id.to_string_lossy();
+                        if id.is_empty() || id.len() > 512 { continue; }
+                        if id == source && let Some(playing) = playback(&session)
+                            && (selected.is_none() || playing) {
+                            selected = Some((session, playing));
+                        }
+                        if players.len() < 32 && !players.contains(&id) { players.push(id); }
+                    }
+                }
+                let mut track = if source.is_empty() {
+                    widget_cover = Default::default();
+                    None
+                } else if let Some(active) = reading.as_ref().filter(|r| r.player.id() == source) {
+                    active.track.clone()
+                } else if source == "网易云音乐" {
+                    read_player(None, native_pid, &mut netease, &mut widget_cover).and_then(|r| r.track)
+                } else {
+                    selected.map(|(s, playing)| read_track(&s, &source, playing, &mut widget_cover))
+                };
+                // CloudMusic may expose only its window caption while in the tray.
+                // Keep a different active system player in automatic mode.
+                if native_pid != 0 && (source == "网易云音乐" || (source.is_empty() &&
+                    reading.as_ref().is_none_or(|r|matches!(r.player, Player::NetEase(_))))) {
+                    let current = if source.is_empty() {reading.as_ref().and_then(|r| r.track.as_ref())} else {track.as_ref()};
+                    if current.is_none_or(|t| t.title.trim().is_empty()) &&
+                        let Some((hwnd,pid)) = crate::desktop::player() && pid == native_pid {
+                        let caption = String::from_utf16_lossy(&crate::desktop::window_title(hwnd));
+                        track = caption_track(&caption,current.and_then(|t|t.playing));
+                    }
+                }
+                if native_pid != 0 {
+                    if let Some(r) = reading.as_mut()
+                        && matches!(r.player, Player::NetEase(_))
+                        && r.track.as_ref().is_none_or(|t| t.title.trim().is_empty())
+                        && let Some((hwnd, pid)) = crate::desktop::player()
+                        && pid == native_pid
+                    {
+                        let caption = String::from_utf16_lossy(&crate::desktop::window_title(hwnd));
+                        if let Some(cap) =
+                            caption_track(&caption, r.track.as_ref().and_then(|t| t.playing))
+                        {
+                            r.track = Some(cap);
+                        }
+                    }
+                    if let Some(r) = reading.as_mut()
+                        && (matches!(r.player, Player::NetEase(_)) || is_netease_source(r.player.id(), None))
+                        && let Some(t) = r.track.as_mut()
+                    {
+                        netease.fill_cover(t);
+                    }
+                    if let Some(t) = track.as_mut()
+                        && (source.is_empty() || source == "网易云音乐" || is_netease_source(&source, None))
+                    {
+                        netease.fill_cover(t);
+                    }
+                }
+                Reply::Read(reading, players, source, track)
+            }
             Request::Control {
                 player,
                 window,
@@ -434,6 +497,20 @@ fn read_player(
     })
 }
 
+fn caption_track(caption: &str, playing: Option<bool>) -> Option<Track> {
+    let (title,artist) = caption.rsplit_once(" - ")?;
+    if title.trim().is_empty() || artist.trim().is_empty() { return None; }
+    Some(Track {title:title.trim().to_owned(), artist:artist.trim().to_owned(),playing,..Default::default()})
+}
+
+#[cfg(test)]
+#[test]
+fn native_caption_without_a_media_session() {
+    let t=caption_track("Song - Live - Artist",Some(true)).unwrap();
+    assert_eq!((t.title.as_str(),t.artist.as_str()),("Song - Live","Artist"));
+    assert!(caption_track("网易云音乐",None).is_none());
+}
+
 fn playback(session: &Session) -> Option<bool> {
     match session.GetPlaybackInfo().ok()?.PlaybackStatus().ok()? {
         Playback::Playing => Some(true),
@@ -464,7 +541,11 @@ fn read_track(
     track.artist = properties
         .Artist()
         .map_or_else(|_| String::new(), |artist| artist.to_string_lossy());
-    if last_cover.0 != id || last_cover.1 != track.title || last_cover.2 != track.artist {
+    if last_cover.0 != id
+        || last_cover.1 != track.title
+        || last_cover.2 != track.artist
+        || last_cover.3.is_empty()
+    {
         let cover = read_cover(&properties).unwrap_or_default();
         *last_cover = (
             id.into(),

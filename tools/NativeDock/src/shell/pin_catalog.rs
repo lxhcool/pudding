@@ -115,11 +115,17 @@ pub fn background_choices() -> Vec<App> {
 
 pub(super) fn background_entries(
     registered: &[App],
-    running: &HashMap<String, String>,
+    running: &HashSet<String>,
 ) -> Vec<App> {
+    let mut owners = super::identity::Owners::default();
+    for (index, app) in registered.iter().enumerate() {
+        owners.insert(index, app);
+    }
+    let slots = owners.running_slots(running);
     registered
         .iter()
-        .filter(|app| target(app).is_some_and(|path| running.contains_key(&path.to_lowercase())))
+        .enumerate()
+        .filter_map(|(index, app)| slots.contains(&index).then_some(app))
         .cloned()
         .map(|mut app| {
             app.background = true;
@@ -443,7 +449,7 @@ fn package_root(full_name: &HSTRING) -> Option<PathBuf> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct PinCatalog {
     pub apps: Vec<App>,
     system_keys: HashSet<String>,
@@ -574,7 +580,7 @@ mod tests {
             tray_path,
         ]
         .into_iter()
-        .map(|p| (p.to_lowercase(), p.to_string()))
+        .map(str::to_lowercase)
         .collect();
         let mut portable = App::new(tray_path, "Snipaste", r"D:\Startup\Snipaste.lnk");
         portable.image_path = Some(tray_path.into());

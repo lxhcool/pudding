@@ -64,7 +64,12 @@ try {
     $pin = @{Id='restore-test';Name=$form.Text;ImagePath=$hostApp.Path;LaunchItem=(Join-Path $root 'no-launch.exe')}
     $utf = [Text.UTF8Encoding]::new($false)
     [IO.File]::WriteAllText((Join-Path $root 'pins.json'),(ConvertTo-Json -InputObject @($pin)),$utf)
-    [IO.File]::WriteAllText((Join-Path $root 'preferences.json'),'{"HideWindowsTaskbar":false,"ShowWallpaperEngine":false}',$utf)
+    # The fixture clicks the optional Search button and counts its width before the first pin.
+    $slots = foreach ($kind in 'Search','Load','Text','Clipboard','Shelf','Scene') {
+        @{kind=$kind; enabled=$true}
+    }
+    $prefs = @{HideWindowsTaskbar=$false; ShowWallpaperEngine=$false; Workspace=@{slots=@($slots)}}
+    [IO.File]::WriteAllText((Join-Path $root 'preferences.json'),($prefs | ConvertTo-Json -Depth 6),$utf)
     $report = Join-Path $root 'restore.json'
     $argsLine = '--appearance-preview --seconds 6 --data-dir "{0}" --report "{1}"' -f $root,$report
     $startInfo = [Diagnostics.ProcessStartInfo]::new($exe,$argsLine)
@@ -80,7 +85,8 @@ try {
     $scale = ($rect.Bottom - $rect.Top) / 132.0
     $point = ([int](99*$scale) -shl 16) -bor [int](158*$scale)
     if (![RestoreProbe]::IsIconic($form.Handle)) { throw 'Window was restored before the click' }
-    if (![RestoreProbe]::PostMessage($hwnd,0x202,[IntPtr]::Zero,[IntPtr]$point)) { throw 'Click delivery failed' }
+    if (![RestoreProbe]::PostMessage($hwnd,0x201,[IntPtr]1,[IntPtr]$point) -or
+        ![RestoreProbe]::PostMessage($hwnd,0x202,[IntPtr]::Zero,[IntPtr]$point)) { throw 'Click delivery failed' }
     $restored = Wait-RestoreCondition { ![RestoreProbe]::IsIconic($form.Handle) } 1800
     $activated = Wait-RestoreCondition { [RestoreProbe]::GetForegroundWindow() -eq $form.Handle } 600
     # Click the separate search control and type into this preview's own edit box only.

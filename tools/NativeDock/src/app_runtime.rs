@@ -225,8 +225,13 @@ impl AppBar {
         self.position
     }
 
+    pub fn top(&self) -> Option<i32> {
+        self.position.map(|rc| rc.top)
+    }
+
     pub fn invalidate(&mut self) {
         self.last = None;
+        self.position = None;
     }
     pub fn shell_restarted(&mut self) {
         self.registered = false;

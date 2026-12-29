@@ -46,6 +46,7 @@ pub enum Action {
     Jump(jump_list::Entry),
     Wallpaper(String, String),
     HideWallpaper,
+    HideRecycleBin,
     OpenStart,
     OpenTrayIcon(crate::tray_overflow::TrayTarget, RECT),
     ExitTrayApp(String),
@@ -322,6 +323,7 @@ pub fn recycle() -> Vec<Item> {
             "Windows",
             Action::OpenApp(shell::RECYCLE_ID.into()),
         ),
+        plain("隐藏回收站", Action::HideRecycleBin),
         Item::Separator,
         empty,
     ]
@@ -562,6 +564,21 @@ impl Menu {
         simple: bool,
         placement: Placement,
     ) -> Result<Self> {
+        Self::open_styled(instance, rows, scale, work, anchor, simple, placement, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_styled(
+        instance: HINSTANCE,
+        rows: Vec<Item>,
+        scale: f32,
+        work: RECT,
+        anchor: POINT,
+        simple: bool,
+        placement: Placement,
+        tint: Option<[u8; 4]>,
+        radius: Option<f32>,
+    ) -> Result<Self> {
         let normal = popup::font(13., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let heading = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let has_check = rows
@@ -613,8 +630,11 @@ impl Menu {
             width,
             height,
             scale,
-            None,
+            tint,
         )?;
+        if let Some(r) = radius {
+            popup.set_radius(r);
+        }
         if let Some(r) = bounds {
             popup.fade_in_place(POINT { x: r.left, y: r.top });
         } else {
@@ -842,6 +862,19 @@ impl Menu {
                             p.ink()
                         };
                         let mid_y = (y + bottom) * 0.5;
+                        if !hover && row.checked && self.simple {
+                            let pill = [6., y + 1., p.width - 6., bottom - 1.];
+                            p.tile(
+                                pill,
+                                9.,
+                                [
+                                    if p.light { 0 } else { 255 },
+                                    if p.light { 0 } else { 255 },
+                                    if p.light { 0 } else { 255 },
+                                    if p.light { 12 } else { 18 },
+                                ],
+                            );
+                        }
                         if hover {
                             let mut bg = if row.danger {
                                 [239, 68, 68, if p.light { 30 } else { 42 }]
@@ -852,17 +885,17 @@ impl Menu {
                                 bg[3] = bg[3].saturating_add(18);
                             }
                             let pill = [6., y + 1., p.width - 6., bottom - 1.];
-                            p.tile(pill, 7., bg);
+                            p.tile(pill, 9., bg);
                             let rim = if row.danger {
                                 [248, 113, 113, 48]
                             } else if p.light {
                                 [0, 0, 0, 14]
                             } else {
-                                [255, 255, 255, 22]
+                                [255, 255, 255, 24]
                             };
                             p.canvas.stroke(
                                 p.rect([pill[0] + 0.5, pill[1] + 0.5, pill[2] - 0.5, pill[3] - 0.5]),
-                                p.pixel(6.5),
+                                p.pixel(8.5),
                                 1.,
                                 rgba_color(rim),
                             );
@@ -884,9 +917,9 @@ impl Menu {
                             &self.normal,
                         );
                         let check_color = if p.light {
-                            [16, 185, 129, 245]
+                            [200, 122, 24, 245]
                         } else {
-                            [52, 211, 153, 245]
+                            [244, 179, 80, 245]
                         };
                         if row.checked {
                             if self.simple {

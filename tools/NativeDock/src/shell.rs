@@ -1,7 +1,9 @@
+pub(crate) mod identity;
 mod process_launch;
 pub(crate) mod pin_catalog;
 pub(crate) mod resident;
 
+use self::identity::LaunchEntry;
 use crate::{appearance::App, desktop};
 use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
@@ -551,8 +553,17 @@ fn pin_exists(app: &App) -> bool {
     true
 }
 
-pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
+pub fn tiles(pins: &[App], wallpaper_enabled: bool, show_recycle_bin: bool) -> Vec<Tile> {
     let windows = snapshot(false, true);
+    let processes = background_processes(pins, wallpaper_enabled);
+    let mut tiles = tiles_from_snapshot(pins, windows, &processes);
+    if !show_recycle_bin && tiles.last().is_some_and(|tile| tile.app.id == RECYCLE_ID) {
+        tiles.pop();
+    }
+    tiles
+}
+
+fn tiles_from_snapshot(pins: &[App], windows: Vec<OpenWindow>, processes: &Background) -> Vec<Tile> {
     let foreground = unsafe { GetForegroundWindow() };
     let mut tiles = vec![Tile::new(App::new(SETTINGS_ID, "Pudding · Dock 设置", ""))];
     tiles[0].indicator = Indicator::Background;
@@ -562,21 +573,8 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             .cloned()
             .map(Tile::new),
     );
-    let running_start = tiles.len();
-    let mut background: Vec<_> = pins
-        .iter()
-        .filter(|app| app.background)
-        .cloned()
-        .map(Tile::new)
-        .collect();
-    let executable_pins: HashMap<_, _> = pins
-        .iter()
-        .filter_map(|app| {
-            let launch = pin_launch_image(app)?;
-            Some((app.id.as_str(), executable_images([launch])))
-        })
-        .collect();
-    let processes = background_processes(pins, wallpaper_enabled);
+    let background_start = tiles.len();
+    tiles.extend(pins.iter().filter(|app| app.background).cloned().map(Tile::new));
     let mut wallpaper_pin = None;
     if let Some(wallpaper) = &processes.wallpaper {
         let mut app = App::new(wallpaper, "Wallpaper Engine", wallpaper);
@@ -585,10 +583,15 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         if let Some(pin) = pins.iter().find(|pin| resident::same_pin(pin, &app)) {
             wallpaper_pin = Some(pin.id.as_str());
         } else {
-            background.push(Tile::new(app));
+            tiles.push(Tile::new(app));
         }
     }
-    let mut names: HashMap<String, String> = HashMap::new();
+    let running_start = tiles.len();
+    let mut owners = identity::Owners::default();
+    for (index, tile) in tiles.iter().enumerate().skip(1) {
+        owners.insert(index, &tile.app);
+    }
+    let running = owners.running_slots(&processes.paths);
     for win in windows {
         if win.title == "Pudding"
             && win
@@ -600,12 +603,9 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             tiles[0].windows.push(win);
             continue;
         }
-        if let Some(tile) = background
-            .iter_mut()
-            .chain(tiles.iter_mut())
-            .find(|tile| matches_window(&tile.app, &win))
-        {
-            tile.windows.push(win);
+        let owner = owners.for_window(&win);
+        if let identity::Owner::Unique(index) = owner {
+            tiles[index].windows.push(win);
             continue;
         }
         let mut package_matches = tiles[..running_start]
@@ -617,50 +617,38 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
             tile.windows.push(win);
             continue;
         }
-        if let Some(image) = win.application_image().filter(|_| !executable_pins.is_empty()) {
-            let image = image.to_lowercase();
-            let mut matches = background
-                .iter_mut()
-                .chain(tiles[..running_start].iter_mut())
-                .filter(|tile| {
-                    executable_pins
-                        .get(tile.app.id.as_str())
-                        .is_some_and(|images| images.contains(&image))
-                });
-            if let Some(tile) = matches.next()
-                && matches.next().is_none()
-            {
-                tile.windows.push(win);
-                continue;
-            }
-        }
-        if let Some(image) = win.application_image() {
-            // A resident process and its visible UI can be separate executables.
-            // Prefer an exact window or pin match above and require a unique owner here.
-            let mut owners = background.iter_mut().chain(tiles.iter_mut()).filter(|tile| {
-                let Some(path) = resident::image(&tile.app) else { return false };
-                let running = resident::is_resident(&tile.app)
-                    || !tile.windows.is_empty()
-                    || processes.paths.contains(&path.to_lowercase());
-                running && resident::same_install(path, image) && tile.windows.iter().all(|existing| {
-                    existing.app_id.as_ref().zip(win.app_id.as_ref())
-                        .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
-                })
+        // Only a resident pin may own a separate, otherwise unidentified settings
+        // executable. Never use product metadata to break a tie between profiles.
+        if owner == identity::Owner::Missing && let Some(image) = win.application_image() {
+            let mut candidates = tiles[..running_start].iter_mut().filter(|tile| {
+                identity::is_resident(&tile.app)
+                    && identity::image(&tile.app).is_some_and(|path| resident::same_install(path, image))
+                    && tile.windows.iter().all(|existing| {
+                        existing.app_id.as_ref().zip(win.app_id.as_ref())
+                            .is_none_or(|(a, b)| a.eq_ignore_ascii_case(b))
+                    })
             });
-            if let Some(tile) = owners.next() && owners.next().is_none() {
+            if let Some(tile) = candidates.next() && candidates.next().is_none() {
                 tile.windows.push(win);
                 continue;
             }
         }
-        let id = win
+        let mut id = win
             .app_id
             .clone()
             .or_else(|| win.application_image().map(str::to_owned))
             .unwrap_or_else(|| format!("window:{}", win.owner));
-        let name = names
-            .entry(id.clone())
-            .or_insert_with(|| display_name(&win))
-            .to_owned();
+        if owner == identity::Owner::Ambiguous && tiles[..running_start].iter()
+            .any(|tile| tile.app.id.eq_ignore_ascii_case(&id)) {
+            id = format!("window:{}", win.owner);
+        }
+        if let Some(tile) = tiles[running_start..].iter_mut()
+            .find(|tile| tile.app.id.eq_ignore_ascii_case(&id))
+        {
+            tile.windows.push(win);
+            continue;
+        }
+        let name = display_name(&win);
         let launch_item = win
             .app_id
             .as_ref()
@@ -678,10 +666,7 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
         tile.windows.push(win);
         tiles.push(tile);
     }
-    tiles[running_start..].sort_by_cached_key(|tile| tile.app.name.to_lowercase());
-    tiles.extend(background);
-    tiles.push(Tile::new(App::new(RECYCLE_ID, "回收站", RECYCLE_LAUNCH)));
-    for tile in &mut tiles {
+    for (index, tile) in tiles.iter_mut().enumerate() {
         tile.indicator = if tile.windows.iter().any(|window| {
             window.handle == foreground && !unsafe { IsIconic(window.handle).as_bool() }
         }) {
@@ -697,13 +682,16 @@ pub fn tiles(pins: &[App], wallpaper_enabled: bool) -> Vec<Tile> {
                 Indicator::Open
             }
         } else if tile.app.id == SETTINGS_ID || Some(tile.app.id.as_str()) == wallpaper_pin
-            || resident::image(&tile.app).is_some_and(|path| processes.paths.contains(&path.to_lowercase()))
+            || running.contains(&index)
         {
             Indicator::Background
         } else {
             Indicator::Closed
         };
     }
+    tiles[running_start..].sort_by_cached_key(|tile| tile.app.name.to_lowercase());
+    tiles[background_start..].rotate_left(running_start - background_start);
+    tiles.push(Tile::new(App::new(RECYCLE_ID, "回收站", RECYCLE_LAUNCH)));
     tiles
 }
 
@@ -769,14 +757,13 @@ fn steam_webhelper_host(image: &str) -> Option<String> {
 
 fn matches_window(app: &App, window: &OpenWindow) -> bool {
     same(Some(&app.id), window.app_id.as_deref())
-        || same(app.image_path.as_deref(), window.image.as_deref())
-        || same(app.image_path.as_deref(), window.host_image.as_deref())
         || same(Some(&app.id), window.host_image.as_deref())
+        || identity::image(app).is_some_and(|pin| {
+            [window.host_image.as_deref(), window.image.as_deref()].into_iter().flatten()
+                .any(|actual| identity::same_image(pin, actual))
+        })
         || (app.id == "Microsoft.Windows.Explorer"
-            && window
-                .image
-                .as_deref()
-                .and_then(file_name)
+            && window.image.as_deref().and_then(file_name)
                 .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe")))
 }
 
@@ -803,12 +790,6 @@ fn same_package(app: &App, window: &OpenWindow) -> bool {
     })
 }
 
-fn executable_launch_path(item: &str) -> &str {
-    item.strip_prefix("shell:AppsFolder\\")
-        .filter(|id| Path::new(id).is_absolute())
-        .unwrap_or(item)
-}
-
 fn absolute_executable(path: &str) -> bool {
     let path = Path::new(path);
     path.is_absolute()
@@ -823,10 +804,11 @@ fn executable_images<'a>(paths: impl IntoIterator<Item = &'a str>) -> HashSet<St
         .filter(|path| absolute_executable(path))
         .flat_map(|path| {
             [
-                path.to_lowercase(),
-                process_launch::physical_path(path).to_lowercase(),
+                identity::executable_key(path),
+                identity::executable_key(&process_launch::physical_path(path)),
             ]
         })
+        .flatten()
         .collect()
 }
 
@@ -838,7 +820,7 @@ fn pin_launch_image(app: &App) -> Option<&str> {
     {
         return None;
     }
-    let launch = executable_launch_path(app.launch_item.trim());
+    let LaunchEntry::Command(launch) = LaunchEntry::parse(&app.launch_item) else { return None };
     if absolute_executable(launch) {
         return Some(launch);
     }
@@ -849,24 +831,26 @@ fn pin_launch_image(app: &App) -> Option<&str> {
     .then_some(app.id.as_str())
 }
 
+fn registered_item(item: &str) -> Option<IShellItem2> {
+    unsafe {
+        SHCreateItemFromParsingName(
+            &HSTRING::from(item),
+            None::<&windows::Win32::System::Com::IBindCtx>,
+        )
+    }.ok()
+}
+
 pub fn app_is_running(app: &App) -> bool {
     let item = app.launch_item.trim();
-    let apps_folder = item.strip_prefix("shell:AppsFolder\\");
-    let path = executable_launch_path(item);
+    let entry = LaunchEntry::parse(item);
+    let (path, apps_folder) = match entry {
+        LaunchEntry::Command(path) => (path, None),
+        LaunchEntry::Registered(id) | LaunchEntry::Packaged(id) => (item, Some(id)),
+    };
     let shortcut = process_launch::Target::shortcut(path);
-    let registered_image = apps_folder
-        .filter(|id| app.image_path.is_none() && !Path::new(id).is_absolute() && !id.contains('!'))
-        .and_then(|_| {
-            let item = windows::core::HSTRING::from(item);
-            let registered = unsafe {
-                SHCreateItemFromParsingName::<_, _, IShellItem2>(
-                    &item,
-                    None::<&windows::Win32::System::Com::IBindCtx>,
-                )
-            }
-            .ok()?;
-            shell_item_string(&registered, &LINK_TARGET)
-        });
+    let registered_image = if app.image_path.is_none() && matches!(entry, LaunchEntry::Registered(_)) {
+        registered_item(item).and_then(|registered| shell_item_string(&registered, &LINK_TARGET))
+    } else { None };
     let images = executable_images(
         [
             Some(path),
@@ -901,7 +885,7 @@ pub fn app_is_running(app: &App) -> bool {
                 || window
                     .image
                     .as_ref()
-                    .is_some_and(|image| images.contains(&image.to_lowercase()))
+                    .is_some_and(|image| identity::contains_image(&images, image))
                 || (explorer
                     && window
                         .image
@@ -911,23 +895,17 @@ pub fn app_is_running(app: &App) -> bool {
     })
 }
 
-fn app_process_is_running(images: &HashSet<String>, app_ids: &[&str]) -> bool {
-    let packaged = app_ids
-        .iter()
-        .any(|id| id.contains('!') && !Path::new(id).is_absolute());
-    if images.is_empty() && !packaged {
-        return false;
-    }
-    let names: HashSet<_> = images.iter().filter_map(|image| file_name(image)).collect();
+// All launch, indicator and catalog scans use the same Windows session boundary.
+// A missing name filter is only needed for packaged apps identified by AppUserModelID.
+fn any_session_process(names: Option<&HashSet<String>>, mut accept: impl FnMut(Process) -> bool) -> bool {
     let mut session = 0;
-    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
+    if names.is_some_and(HashSet::is_empty)
+        || unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
         return false;
     }
-    let mut running = false;
+    let mut found = false;
     unsafe {
-        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return false;
-        };
+        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return false };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
@@ -935,29 +913,30 @@ fn app_process_is_running(images: &HashSet<String>, app_ids: &[&str]) -> bool {
         let mut next = Process32FirstW(handle, &mut entry);
         while next.is_ok() {
             let pid = entry.th32ProcessID;
-            let mut process_session = 0;
-            if (packaged || names.contains(string(&entry.szExeFile).to_lowercase().as_str()))
-                && ProcessIdToSessionId(pid, &mut process_session).is_ok()
-                && process_session == session
+            let mut owner_session = 0;
+            if pid != std::process::id()
+                && names.is_none_or(|names| identity::candidate(names, &string(&entry.szExeFile).to_lowercase()))
+                && ProcessIdToSessionId(pid, &mut owner_session).is_ok()
+                && owner_session == session
+                && accept(process(pid))
             {
-                let process = process(pid);
-                running = process
-                    .image
-                    .is_some_and(|image| images.contains(&image.to_lowercase()))
-                    || process.app_id.is_some_and(|id| {
-                        app_ids
-                            .iter()
-                            .any(|candidate| candidate.eq_ignore_ascii_case(&id))
-                    });
-                if running {
-                    break;
-                }
+                found = true;
+                break;
             }
             next = Process32NextW(handle, &mut entry);
         }
         let _ = CloseHandle(handle);
     }
-    running
+    found
+}
+
+fn app_process_is_running(images: &HashSet<String>, app_ids: &[&str]) -> bool {
+    let packaged = app_ids.iter().any(|id| id.contains('!') && !Path::new(id).is_absolute());
+    let names = identity::process_names(images.iter().map(String::as_str));
+    any_session_process((!packaged).then_some(&names), |process| {
+        process.image.is_some_and(|image| identity::contains_image(images, &image))
+            || process.app_id.is_some_and(|id| app_ids.iter().any(|other| other.eq_ignore_ascii_case(&id)))
+    })
 }
 
 #[derive(Default)]
@@ -967,90 +946,43 @@ struct Background {
 }
 
 fn background_processes(pins: &[App], wallpaper_enabled: bool) -> Background {
-    let names: HashSet<_> = pins
-        .iter()
-        .filter_map(|app| resident::image(app).and_then(file_name))
-        .map(str::to_ascii_lowercase)
-        .collect();
+    let mut names = identity::process_names(pins.iter().filter_map(identity::image));
     let mut result = Background::default();
-    unsafe {
-        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return result;
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        if Process32FirstW(handle, &mut entry).is_ok() {
-            loop {
-                let name = string(&entry.szExeFile).to_ascii_lowercase();
-                let wallpaper = wallpaper_enabled
-                    && matches!(name.as_str(), "wallpaper32.exe" | "wallpaper64.exe");
-                if (wallpaper || names.contains(&name))
-                    && let Some(path) = process(entry.th32ProcessID).image
-                {
-                    if wallpaper {
-                        result.wallpaper = Some(path.clone());
-                    }
-                    result.paths.insert(path.to_lowercase());
-                }
-                if Process32NextW(handle, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(handle);
+    if wallpaper_enabled {
+        names.extend(["wallpaper32.exe".into(), "wallpaper64.exe".into()]);
     }
+    any_session_process(Some(&names), |process| {
+        if let Some(path) = process.image && let Some(key) = identity::executable_key(&path) {
+            if wallpaper_enabled && matches!(file_name(&key), Some("wallpaper32.exe" | "wallpaper64.exe")) {
+                result.wallpaper = Some(path);
+            }
+            result.paths.insert(key);
+        }
+        false
+    });
     result
 }
 
 fn background_apps(registered: &[App]) -> Vec<App> {
-    let mut session = 0;
-    if unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }.is_err() {
-        return Vec::new();
-    }
     let root = std::env::var("SystemRoot")
         .unwrap_or_else(|_| "C:\\Windows".into())
         .to_lowercase();
     let visible: HashSet<_> = snapshot(false, false)
         .into_iter()
-        .filter_map(|window| window.image)
-        .map(|name| name.to_lowercase())
+        .filter_map(|window| window.application_image().and_then(identity::executable_key))
         .collect();
     let (tray, mut running) = crate::tray_overflow::catalog_executables();
-    running.retain(|key, _| !visible.contains(key));
-    let candidates: HashSet<_> = registered
-        .iter()
-        .filter_map(resident::image)
-        .filter_map(file_name)
-        .map(str::to_lowercase)
-        .collect();
-    unsafe {
-        let Ok(handle) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-            return pin_catalog::background_entries(registered, &running);
-        };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut next = Process32FirstW(handle, &mut entry);
-        while next.is_ok() {
-            let mut pid_session = 0;
-            if entry.th32ProcessID != std::process::id()
-                && candidates.contains(&string(&entry.szExeFile).to_lowercase())
-                && ProcessIdToSessionId(entry.th32ProcessID, &mut pid_session).is_ok()
-                && pid_session == session
-                && let Some(path) = process_image(entry.th32ProcessID)
-            {
-                let lower = path.to_lowercase();
-                if !visible.contains(&lower) && (!lower.starts_with(&root) || tray.contains(&lower)) {
-                    running.entry(lower).or_insert(path);
-                }
-            }
-            next = Process32NextW(handle, &mut entry);
+    running.retain(|key| !identity::contains_image(&visible, key));
+    let candidates = identity::process_names(registered.iter().filter_map(identity::image));
+    any_session_process(Some(&candidates), |process| {
+        if let Some(key) = process.image.as_deref().and_then(identity::executable_key)
+            && !identity::contains_image(&visible, &key)
+            && (!key.starts_with(&root) || tray.contains(&key))
+        {
+            running.insert(key);
         }
-        let _ = CloseHandle(handle);
-    }
+        false
+    });
     pin_catalog::background_entries(registered, &running)
 }
 
@@ -1106,7 +1038,10 @@ pub fn icon(tile: &Tile) -> Icon {
     {
         return icon;
     }
-    let launch = executable_launch_path(&tile.app.launch_item);
+    let launch = match LaunchEntry::parse(&tile.app.launch_item) {
+        LaunchEntry::Command(path) => path,
+        _ => tile.app.launch_item.as_str(),
+    };
     if Path::new(launch).extension().is_some_and(|ext|
         ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
         && let Some(icon) = launcher_icon(launch, launch, tile.app.image_path.as_deref())
@@ -1228,8 +1163,12 @@ pub fn launcher_icon(source: &str, launch: &str, image: Option<&str>) -> Option<
         if found != 0 && let Some(icon) = resource_icon(&location, info.iIcon).filter(visible) {
             return Some(icon);
         }
+        if let Some(icon) = image.and_then(|p| resource_icon(p, 0)).filter(visible) {
+            return Some(icon);
+        }
     }
-    file_icon(source)
+    image.and_then(|p| resource_icon(p, 0)).filter(visible)
+        .or_else(|| file_icon(source))
         .or_else(|| image.filter(|p| *p != source).and_then(file_icon))
         .or_else(|| (launch != source).then(|| file_icon(launch)).flatten())
 }
@@ -1332,6 +1271,37 @@ pub fn recycle_count() -> u64 {
     unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }
         .ok()
         .map_or(0, |()| info.i64NumItems.max(0) as u64)
+}
+
+fn double_null_paths(paths: &[std::path::PathBuf]) -> Vec<u16> {
+    let mut wide = Vec::new();
+    for path in paths {
+        let text = path.to_string_lossy();
+        if text.is_empty() {
+            continue;
+        }
+        wide.extend(text.encode_utf16());
+        wide.push(0);
+    }
+    if !wide.is_empty() {
+        wide.push(0);
+    }
+    wide
+}
+
+pub fn recycle_files(owner: HWND, files: &[std::path::PathBuf]) -> bool {
+    let wide = double_null_paths(files);
+    if wide.is_empty() {
+        return false;
+    }
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: owner,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }
 
 pub fn recycle_icon() -> Icon {
@@ -1450,7 +1420,7 @@ fn wechat_main_class(class: &str, title: &str) -> bool {
 }
 
 fn wechat_image(app: &App) -> Option<&str> {
-    resident::image(app).filter(|path| file_name(path).is_some_and(|exe|
+    identity::image(app).filter(|path| file_name(path).is_some_and(|exe|
         exe.eq_ignore_ascii_case("Weixin.exe") || exe.eq_ignore_ascii_case("WeChat.exe")))
 }
 
@@ -1504,7 +1474,8 @@ impl AppLaunch {
     pub fn matches_window(&self, app: &App, window: &OpenWindow) -> bool {
         matches_window(app, window)
             || self.pid == Some(window.app_process)
-            || same(self.image.as_deref(), window.image.as_deref())
+            || self.image.as_deref().zip(window.application_image())
+                .is_some_and(|(started, actual)| identity::same_image(started, actual))
     }
 }
 
@@ -1535,6 +1506,15 @@ fn focus_main_window(hwnd: HWND, pid: u32) -> bool {
         let foreground = unsafe { GetForegroundWindow() };
         if !foreground.0.is_null() && foreground != previous && owner(foreground) != pid {
             return false;
+        }
+        // A failed async restore can leave the foreground window minimized.
+        // Ask its UI thread once, off the Dock thread, with a bounded wait.
+        if delay == 50 && unsafe { IsIconic(hwnd).as_bool() } {
+            let _ = unsafe {
+                SendMessageTimeoutW(hwnd, WM_SYSCOMMAND,
+                    windows::Win32::Foundation::WPARAM(SC_RESTORE as usize), LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 150, None)
+            };
         }
         desktop::activate(hwnd);
     }
@@ -1606,13 +1586,13 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
         return Ok(AppLaunch::default());
     }
     if reopen_background && !app.launch_item.starts_with(crate::tray_overflow::PIN_PREFIX)
-        && let Some(client) = resident::image(app).filter(|path| is_wegame(path))
+        && let Some(client) = identity::image(app).filter(|path| is_wegame(path))
     {
         return reopen_wegame(app, client);
     }
     if (reopen_background || app.id.starts_with(crate::tray_overflow::PIN_PREFIX))
         && !app.launch_item.starts_with(crate::tray_overflow::PIN_PREFIX)
-        && let Some(path) = resident::image(app).filter(|p| crate::media_control::is_netease(p))
+        && let Some(path) = identity::image(app).filter(|p| crate::media_control::is_netease(p))
         && let Some((window, pid)) = desktop::player()
         && process_image(pid).is_some_and(|image| image.eq_ignore_ascii_case(path))
     {
@@ -1637,7 +1617,7 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
     if existing.is_some_and(|window| focus_main_window(window.handle, window.owner)) {
         return Ok(AppLaunch::default());
     }
-    if let Some(client) = resident::image(app)
+    if let Some(client) = identity::image(app)
         .filter(|path| file_name(path).is_some_and(|name| name.eq_ignore_ascii_case("steam.exe")))
     {
         return reopen_steam(app, client);
@@ -1649,7 +1629,7 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
         return Ok(AppLaunch::default());
     }
     if let Some(labels) = chat_tray_labels(app) {
-        if crate::tray_overflow::invoke_chat(labels) {
+        if crate::tray_overflow::invoke_chat(app, labels) {
             return confirm_reopened_window(app);
         }
         if let Some(window) = snapshot(false, true).iter().find(|window| matches_window(app, window) && window.visible())
@@ -1696,8 +1676,10 @@ pub fn open_app(app: &App, reopen_background: bool) -> windows::core::Result<App
     launch_app(app)
 }
 
+pub type LaunchResult = Result<AppLaunch, String>;
+
 #[derive(Default)]
-pub struct Launches(HashMap<String, Receiver<Option<AppLaunch>>>);
+pub struct Launches(HashMap<String, Receiver<LaunchResult>>);
 
 impl Launches {
     pub fn focus(&mut self, window: &OpenWindow) -> bool {
@@ -1712,19 +1694,21 @@ impl Launches {
         }
         let handle = window.handle.0 as usize;
         let pid = window.owner;
-        self.submit(format!("focus:{pid}:{handle}"), move || {
+        self.submit_app(format!("focus:{pid}:{handle}"), move || {
             focus_main_window(HWND(handle as *mut _), pid)
+                .then(AppLaunch::default)
+                .ok_or_else(|| "窗口未能切换到前台".into())
         })
     }
 
     pub fn submit(&mut self, key: String, open: impl FnOnce() -> bool + Send + 'static) -> bool {
-        self.submit_app(key, move || open().then(AppLaunch::default))
+        self.submit_app(key, move || open().then(AppLaunch::default).ok_or_else(|| "操作未完成".into()))
     }
 
     pub fn submit_app(
         &mut self,
         key: String,
-        open: impl FnOnce() -> Option<AppLaunch> + Send + 'static,
+        open: impl FnOnce() -> LaunchResult + Send + 'static,
     ) -> bool {
         let Entry::Vacant(slot) = self.0.entry(key) else {
             return true;
@@ -1738,7 +1722,7 @@ impl Launches {
                     unsafe { RoUninitialize() };
                     started
                 } else {
-                    None
+                    Err("无法初始化启动服务".into())
                 };
                 let _ = send.send(started);
             })
@@ -1750,12 +1734,12 @@ impl Launches {
         true
     }
 
-    pub fn take_results(&mut self) -> Vec<(String, Option<AppLaunch>)> {
+    pub fn take_results(&mut self) -> Vec<(String, LaunchResult)> {
         let mut results = Vec::new();
         self.0.retain(|key, running| match running.try_recv() {
             Err(TryRecvError::Empty) => true,
             result => {
-                results.push((key.clone(), result.unwrap_or_default()));
+                results.push((key.clone(), result.unwrap_or_else(|_| Err("启动任务已中断".into()))));
                 false
             }
         });
@@ -1797,11 +1781,18 @@ pub fn launch(
     }
 }
 
+pub fn open_target(url: &str) -> windows::core::Result<()> {
+    let trimmed = url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        launch(trimmed, "", "", "open", SW_SHOWNORMAL.0)?;
+    }
+    Ok(())
+}
+
 fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
-    // Older pins put absolute executable paths inside the AppsFolder namespace.
-    let item = app.launch_item.as_str();
-    let id = item.strip_prefix("shell:AppsFolder\\");
-    if let Some(packaged) = id.filter(|id| !Path::new(id).is_absolute() && id.contains('!')) {
+    let item = app.launch_item.trim();
+    let entry = LaunchEntry::parse(item);
+    if let LaunchEntry::Packaged(packaged) = entry {
         let id = windows::core::HSTRING::from(packaged);
         if let Ok(manager) = unsafe {
             CoCreateInstance::<_, IApplicationActivationManager>(
@@ -1821,15 +1812,18 @@ fn launch_app(app: &App) -> windows::core::Result<AppLaunch> {
             }
         }
     }
-    let path = id.filter(|id| Path::new(id).is_absolute()).unwrap_or(item);
+    // The image used to identify a window need not be the launch command.
+    // Keep shell arguments, working directory, elevation and package activation.
+    let path = match entry {
+        LaunchEntry::Command(path) => path,
+        LaunchEntry::Registered(_) if registered_item(item).is_none() => {
+            // Windows can expose a window-only ID with no AppsFolder registration.
+            identity::image(app).unwrap_or(item)
+        }
+        _ => item,
+    };
     let target = process_launch::Target::executable(path)
-        .or_else(|| process_launch::Target::shortcut(path))
-        .or_else(|| {
-            id.is_some()
-                .then_some(app.image_path.as_deref())
-                .flatten()
-                .and_then(process_launch::Target::executable)
-        });
+        .or_else(|| process_launch::Target::shortcut(path));
     let receipt = AppLaunch {
         pid: target.as_ref().and_then(process_launch::Target::try_start),
         image: target.as_ref().map(|target| target.image().to_owned()),
@@ -1944,6 +1938,47 @@ mod launch_tests {
     }
 
     #[test]
+    fn launcher_handoff_keeps_the_pin_through_login_and_tray() {
+        let launcher = r"C:\Program Files (x86)\DingDing\DingtalkLauncher.exe";
+        let client = r"C:\Program Files (x86)\DingDing\main\current\DingTalk.exe";
+        let mut pin = App::new("Alibaba.Launch", "钉钉", r"shell:AppsFolder\Alibaba.Launch");
+        pin.image_path = Some(launcher.into());
+        let window = |pid, image: &str, id: &str| OpenWindow {
+            handle: HWND::default(),
+            owner: pid,
+            app_process: pid,
+            title: "钉钉".into(),
+            app_id: Some(id.into()),
+            image: Some(image.into()),
+            host_image: None,
+        };
+        let login = window(101, launcher, "Login");
+        let main = window(202, client, "Chat");
+        let receipt = AppLaunch { pid: Some(101), image: Some(launcher.into()) };
+        assert!(receipt.matches_window(&pin, &main));
+        let shortcut = App::new("shortcut", "钉钉", r"D:\Desktop\钉钉.lnk");
+        assert!(receipt.matches_window(&shortcut, &main));
+        let names = identity::process_names([launcher]);
+        assert!(names.contains("dingtalk.exe") && names.contains("dingtalklauncher.exe"));
+        assert!(identity::contains_image(&executable_images([launcher]), client));
+        let processes = Background { paths: HashSet::from([client.to_lowercase()]), wallpaper: None };
+        for windows in [vec![login.clone(), main.clone()], vec![main.clone(), login], vec![main]] {
+            let tiles = tiles_from_snapshot(std::slice::from_ref(&pin), windows.clone(), &processes);
+            assert_eq!(tiles.len(), 3); // Settings, original pin, recycle bin.
+            assert_eq!(tiles[1].app, pin);
+            assert_eq!(tiles[1].windows, windows);
+        }
+        let tray = tiles_from_snapshot(std::slice::from_ref(&pin), vec![], &processes);
+        assert_eq!(tray[1].indicator, Indicator::Background);
+        let choices = pin_catalog::background_entries(std::slice::from_ref(&pin), &processes.paths);
+        assert_eq!(choices.len(), 1);
+        assert_eq!(choices[0].launch_item, pin.launch_item);
+        assert!(choices[0].background);
+        let exited = tiles_from_snapshot(&[pin], vec![], &Background::default());
+        assert_eq!(exited[1].indicator, Indicator::Closed);
+    }
+
+    #[test]
     fn a_pin_without_image_path_uses_only_its_exact_executable() {
         let path = r"C:\Pudding Fixtures\Preview QA.exe";
         for pin in [
@@ -1973,6 +2008,22 @@ mod launch_tests {
     }
 
     #[test]
+    fn launch_worker_preserves_the_reason_for_a_failed_reopen() {
+        let mut launches = Launches::default();
+        assert!(launches.submit_app("app:chat".into(), || Err("未找到应用的托盘入口".into())));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some((key, result)) = launches.take_results().pop() {
+                assert_eq!(key, "app:chat");
+                assert_eq!(result.err().as_deref(), Some("未找到应用的托盘入口"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "launch failure was not delivered");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn a_waiting_launch_does_not_delay_an_unrelated_launch() {
         let (release, wait) = mpsc::channel();
         let (entered, slow) = mpsc::channel();
@@ -1983,7 +2034,7 @@ mod launch_tests {
         }));
         slow.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(launches.submit("slow".into(), || panic!("duplicate launch")));
-        assert!(launches.submit_app("fast".into(), || Some(AppLaunch {
+        assert!(launches.submit_app("fast".into(), || Ok(AppLaunch {
             pid: Some(42),
             image: None,
         })));
@@ -1991,7 +2042,7 @@ mod launch_tests {
         loop {
             if let Some((key, receipt)) = launches.take_results().pop() {
                 assert_eq!(key, "fast");
-                assert_eq!(receipt.and_then(|receipt| receipt.pid), Some(42));
+                assert_eq!(receipt.unwrap().pid, Some(42));
                 break;
             }
             assert!(Instant::now() < deadline, "unrelated launch did not finish");

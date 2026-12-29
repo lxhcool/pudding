@@ -6,6 +6,12 @@ use std::{
 use windows::Win32::System::{Com::CoCreateGuid, SystemInformation::GetLocalTime};
 
 pub const BASE_ICON_SIZE: f64 = 32.;
+const MAX_DOCK_SCALE: f64 = 1.5;
+const MAX_HOVER_SCALE: f64 = 1.75;
+
+pub fn max_icon_pixels(monitor_scale: f64) -> u32 {
+    (BASE_ICON_SIZE * MAX_DOCK_SCALE * MAX_HOVER_SCALE * monitor_scale).ceil() as u32
+}
 pub const DOCK_LOWER_PADDING: f64 = 2.;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -113,8 +119,8 @@ impl Controls {
     }
 
     pub(crate) fn valid(self) -> bool {
-        (0.5 ..=1.5).contains(&self.dock_scale)
-            && (1. ..=1.75).contains(&self.hover_scale)
+        (0.5 ..=MAX_DOCK_SCALE).contains(&self.dock_scale)
+            && (1. ..=MAX_HOVER_SCALE).contains(&self.hover_scale)
             && (0. ..=48.).contains(&self.bottom_gap)
     }
 }
@@ -164,6 +170,12 @@ pub struct Preferences {
     pub show_wallpaper_engine: bool,
     #[serde(alias = "showNotificationBell")]
     pub show_notification_bell: bool,
+    #[serde(alias = "showRecycleBin")]
+    pub show_recycle_bin: bool,
+    #[serde(alias = "showMusicPlayer")]
+    pub show_music_player: bool,
+    #[serde(alias = "plainSurface")]
+    pub plain_surface: bool,
     #[serde(alias = "theme")]
     pub theme: u8,
     #[serde(alias = "dockSeason")]
@@ -195,6 +207,9 @@ impl Default for Preferences {
             lighting_enabled: false,
             show_wallpaper_engine: true,
             show_notification_bell: true,
+            show_recycle_bin: true,
+            show_music_player: true,
+            plain_surface: false,
             theme: 0,
             dock_season: None,
             legacy_snowfall: None,
@@ -254,7 +269,7 @@ fn unique_pins(pins: impl IntoIterator<Item = App>) -> Vec<App> {
         }
         if let Some(index) = result.iter().position(|other| crate::shell::resident::same_pin(other, &app)) {
             // A normal pin keeps its launcher and original position in the fixed section.
-            if crate::shell::resident::is_resident(&app) || !crate::shell::resident::is_resident(&result[index]) {
+            if crate::shell::identity::is_resident(&app) || !crate::shell::identity::is_resident(&result[index]) {
                 continue;
             }
             result.remove(index);
@@ -378,12 +393,16 @@ impl Settings {
     }
 
     pub(crate) fn save_json(&self, name: &str, data: &impl Serialize) -> std::io::Result<()> {
+        Self::save_json_at(&self.root, name, data)
+    }
+
+    pub(crate) fn save_json_at(root: &Path, name: &str, data: &impl Serialize) -> std::io::Result<()> {
         use std::io::Write;
-        fs::create_dir_all(&self.root)?;
+        fs::create_dir_all(root)?;
         let id = unsafe { CoCreateGuid() }
             .map_err(std::io::Error::other)?
             .to_u128();
-        let temporary = self.root.join(format!("pudding-{id:032x}.tmp"));
+        let temporary = root.join(format!("pudding-{id:032x}.tmp"));
         let result = (|| {
             let mut file = fs::OpenOptions::new()
                 .create_new(true)
@@ -537,5 +556,22 @@ mod tests {
             ]
         );
         assert_eq!(Season::Summer.effective(), Summer);
+    }
+
+    #[test]
+    fn recycle_bin_and_music_player_default_visible_and_parse_preferences() {
+        let defaults = parse::<Preferences>("{}").unwrap();
+        assert!(defaults.show_recycle_bin);
+        assert!(defaults.show_music_player);
+
+        let hidden =
+            parse::<Preferences>(r#"{"ShowRecycleBin":false,"ShowMusicPlayer":false}"#).unwrap();
+        assert!(!hidden.show_recycle_bin);
+        assert!(!hidden.show_music_player);
+
+        let camel =
+            parse::<Preferences>(r#"{"showRecycleBin":false,"showMusicPlayer":true}"#).unwrap();
+        assert!(!camel.show_recycle_bin);
+        assert!(camel.show_music_player);
     }
 }

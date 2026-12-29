@@ -1,6 +1,6 @@
 //! Share an allow-listed visual preset, never the workspace or its local content.
 use super::{Deserialize, HWND, Serialize, Settings, Theme, file, fs, invalid, io, json};
-use crate::desktop_clock::layout::Layout;
+use crate::desktop_clock::layout::{CARDS, Layout, PREVIOUS_COUNTS};
 use std::io::Read;
 
 const PREVIOUS: &str = "before-layout.json";
@@ -17,6 +17,32 @@ struct Document {
     format: String,
     layout: Layout,
     style: Theme,
+}
+impl Document {
+    // Compare against the original v1 array lengths after deserialization has
+    // inserted the new, disabled cards. Keep strict checks on all other fields.
+    fn canonical(&self, original: &serde_json::Value) -> io::Result<serde_json::Value> {
+        let mut doc = serde_json::to_value(self)?;
+        let Some(count) = original["layout"]["cards"].as_array().map(Vec::len)
+            .filter(|n| PREVIOUS_COUNTS.contains(n))
+        else {
+            return Ok(doc);
+        };
+        let layout = &mut doc["layout"];
+        layout["cards"].as_array_mut().ok_or_else(invalid)?.truncate(count);
+        if let Some(order) = layout.get_mut("order").and_then(serde_json::Value::as_array_mut) {
+            let added = CARDS[count..].iter().map(|w| json!(w)).collect::<Vec<_>>();
+            order.retain(|w| !added.contains(w));
+        }
+        if let Some(arrangement) = layout.get_mut("arrangement") {
+            for name in ["corners", "places", "shapes"] {
+                if let Some(slots) = arrangement.get_mut(name).and_then(serde_json::Value::as_array_mut) {
+                    slots.drain(count..CARDS.len());
+                }
+            }
+        }
+        Ok(doc)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -58,7 +84,7 @@ impl Design {
         if doc.format != FORMAT
             || !doc.layout.valid()
             || !doc.style.valid()
-            || serde_json::to_value(&doc)? != raw
+            || doc.canonical(&raw)? != raw
         {
             return Err(invalid());
         }
@@ -202,6 +228,16 @@ mod tests {
                 .contains("PRIVATE")
         );
         let good = serde_json::to_value(&design.document()).unwrap();
+        let mut old = good.clone();
+        old["layout"]["cards"].as_array_mut().unwrap().truncate(18);
+        old["layout"]["order"].as_array_mut().unwrap().retain(|entry| !matches!(entry.as_str(), Some("Bookmark" | "Clipboard" | "Shelf" | "Scene")));
+        for name in ["places", "corners"] {
+            old["layout"]["arrangement"][name].as_array_mut().unwrap().drain(18..crate::desktop_clock::layout::CARDS.len());
+        }
+        let restored = Design::read(old.to_string().as_bytes()).unwrap();
+        assert_eq!(restored.layout, design.layout);
+        old["layout"]["clock"]["command"] = json!("launch");
+        assert!(Design::read(old.to_string().as_bytes()).is_err());
         for (key, value) in [
             ("/format", json!("other")),
             ("/layout/cards/0/X", json!(1001)),

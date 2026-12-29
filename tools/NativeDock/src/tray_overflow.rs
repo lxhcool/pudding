@@ -1,9 +1,9 @@
 use crate::{
     appearance::App,
-    desktop::DragImage,
-    graphics::{CroppedIcon, draw_attention_dot},
+    desktop::{DragImage, Window},
+    graphics::{CroppedIcon, Drawing, color, draw_attention_dot, rgba_color},
     popup::{self, Popup},
-    shell::{self, Icon, Tile},
+    shell::{self, Icon, Tile, identity::{self, executable_key}},
     shell_actions, tray_notifications,
 };
 use std::{
@@ -15,8 +15,9 @@ use windows::{
     Win32::{
         Foundation::{ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::DirectWrite::{
-            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER,
-            IDWriteTextFormat,
+            DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWriteCreateFactory,
+            IDWriteFactory, IDWriteTextFormat,
         },
         System::{
             Com::{
@@ -242,24 +243,139 @@ struct TrayIcon {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Layout {
     Empty,
-    List,
     Grid,
+}
+
+struct TrayTooltip {
+    window: Window,
+    canvas: Drawing,
+    factory: IDWriteFactory,
+    font: IDWriteTextFormat,
+    content: Option<(String, bool)>,
+    origin: Option<(i32, i32)>,
+    width: i32,
+    scale: f32,
+}
+
+impl TrayTooltip {
+    fn new(instance: HINSTANCE, scale: f32) -> Result<Self> {
+        Ok(Self {
+            window: Window::new(
+                instance,
+                w!("Pudding Tray Caption"),
+                WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            )?,
+            canvas: Drawing::new((228. * scale).round() as i32, (26. * scale).round() as i32)?,
+            factory: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? },
+            font: popup::ui_font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+            content: None,
+            origin: None,
+            width: 0,
+            scale,
+        })
+    }
+
+    fn show(&mut self, name: &str, work: RECT, center_x: i32, popup_top: i32, light: bool) -> Result<()> {
+        let label = if name.is_empty() { "托盘应用" } else { name };
+        let p = |v: f32| v * self.scale;
+        let height = p(26.).round();
+        let changed = !self
+            .content
+            .as_ref()
+            .is_some_and(|(cur, cur_light)| cur == label && *cur_light == light);
+        if changed {
+            let text: Vec<u16> = label.encode_utf16().collect();
+            let layout = unsafe {
+                self.factory
+                    .CreateTextLayout(&text, &self.font, p(206.), height)?
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+            self.width = ((metrics.widthIncludingTrailingWhitespace + p(20.)).ceil() as i32)
+                .clamp(1, p(228.).round() as i32);
+            let width = self.width as f32;
+            let (fill, ink, edge) = if light {
+                (
+                    [248, 250, 252, 244],
+                    [24, 26, 31, 255],
+                    [[255, 255, 255, 186], [0, 0, 0, 34], [0, 0, 0, 24]],
+                )
+            } else {
+                (
+                    [16, 20, 25, 224],
+                    [244, 248, 250, 255],
+                    [
+                        [243, 255, 249, 58],
+                        [191, 212, 213, 30],
+                        [230, 250, 240, 20],
+                    ],
+                )
+            };
+            self.canvas.begin(None, color(0, 0, 0, 0))?;
+            self.canvas.tile([0., 0., width, height], p(10.), rgba_color(fill));
+            let border = self.canvas.gradient(
+                0.,
+                height,
+                &[(0., edge[0]), (0.45, edge[1]), (1., edge[2])],
+            )?;
+            self.canvas.outline(
+                [p(0.5), p(0.5), width - p(0.5), height - p(0.5)],
+                p(9.5),
+                p(1.),
+                &border,
+            );
+            self.canvas.formatted_text(
+                &text,
+                [p(10.), 0., width - p(10.), height],
+                rgba_color(ink),
+                &self.font,
+            );
+            self.canvas.finish()?;
+            self.content = Some((label.to_owned(), light));
+        }
+        let gap = p(6.).round() as i32;
+        let x = (center_x - self.width / 2).clamp(work.left, (work.right - self.width).max(work.left));
+        let y = (popup_top - gap - height as i32).max(work.top);
+        if changed || self.origin != Some((x, y)) {
+            let point = POINT { x, y };
+            self.canvas.show_alpha(self.window.0, point, None, 255)?;
+            if self.origin.is_none() {
+                self.window
+                    .place(point, p(228.).round() as i32, height as i32, HWND_TOPMOST)?;
+            }
+            self.origin = Some((x, y));
+        }
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.origin.take().is_some() {
+            unsafe {
+                let _ = ShowWindow(self.window.0, SW_HIDE);
+            }
+        }
+    }
+}
+
+impl Drop for TrayTooltip {
+    fn drop(&mut self) {
+        self.hide();
+    }
 }
 
 pub struct Panel {
     instance: HINSTANCE,
     popup: Popup,
+    work: RECT,
     revision: u64,
     entries: Vec<TrayEntry>,
     empty_message: &'static str,
     icons: HashMap<usize, TrayIcon>,
     layout: Layout,
     page: usize,
-    title_font: IDWriteTextFormat,
-    item_font: IDWriteTextFormat,
-    count_font: IDWriteTextFormat,
     empty_font: IDWriteTextFormat,
     badge_font: IDWriteTextFormat,
+    tooltip: Option<TrayTooltip>,
     hovered: Option<usize>,
     pressed: Option<usize>,
     press_origin: Option<POINT>,
@@ -274,49 +390,33 @@ pub struct Panel {
 const MAX_COLS: usize = 4;
 const MAX_ROWS: usize = 5;
 const PAGE_SIZE: usize = MAX_COLS * MAX_ROWS;
-const LIST_MAX: usize = 5;
-const LIST_WIDTH: f32 = 216.;
-const LIST_PAD: f32 = 7.;
-const ROW_H: f32 = 38.;
-const ROW_GAP: f32 = 3.;
-const CELL_W: f32 = 44.;
-const CELL_H: f32 = 44.;
-const ICON_SIZE: f32 = 19.;
-const ICON_MAX_SIZE: f32 = 21.;
-const ICON_INK_SIZE: f32 = 17.5;
-const GAP: f32 = 6.;
-const PAD_X: f32 = 10.;
-const GRID_HEADER_H: f32 = 32.;
-const BOTTOM_PADDING: f32 = 10.;
-const EMPTY_WIDTH: f32 = 168.;
-const EMPTY_HEIGHT: f32 = 46.;
+const CELL_W: f32 = 42.;
+const CELL_H: f32 = 42.;
+const ICON_SIZE: f32 = 20.5;
+const ICON_MAX_SIZE: f32 = 22.5;
+const ICON_INK_SIZE: f32 = 19.;
+const GAP: f32 = 4.;
+const PAD: f32 = 8.;
+const PAGE_DOTS_H: f32 = 14.;
+const EMPTY_WIDTH: f32 = 156.;
+const EMPTY_HEIGHT: f32 = 44.;
 pub const PIN_PREFIX: &str = "pudding:tray:";
 
 fn tray_layout(count: usize) -> (Layout, f32, f32, Vec<[f32; 4]>) {
     if count == 0 {
         return (Layout::Empty, EMPTY_WIDTH, EMPTY_HEIGHT, Vec::new());
     }
-    if count <= LIST_MAX {
-        let height = LIST_PAD * 2. + count as f32 * ROW_H + (count - 1) as f32 * ROW_GAP;
-        let cells = (0..count)
-            .map(|index| {
-                let y = LIST_PAD + index as f32 * (ROW_H + ROW_GAP);
-                [LIST_PAD, y, LIST_WIDTH - LIST_PAD, y + ROW_H]
-            })
-            .collect();
-        return (Layout::List, LIST_WIDTH, height, cells);
-    }
-    let count = count.min(MAX_COLS * MAX_ROWS);
-    let cols = count.min(MAX_COLS);
-    let rows = count.div_ceil(cols);
-    let grid_width = cols as f32 * CELL_W + (cols - 1) as f32 * GAP;
-    let width = 2. * PAD_X + grid_width;
-    let height = GRID_HEADER_H + rows as f32 * CELL_H + (rows - 1) as f32 * GAP + BOTTOM_PADDING;
-    let left = (width - grid_width) / 2.;
-    let cells = (0..count)
+    let visible = count.min(PAGE_SIZE);
+    let cols = visible.min(MAX_COLS);
+    let rows = visible.div_ceil(cols);
+    let grid_w = cols as f32 * CELL_W + (cols - 1) as f32 * GAP;
+    let grid_h = rows as f32 * CELL_H + (rows - 1) as f32 * GAP;
+    let width = PAD * 2. + grid_w;
+    let height = PAD * 2. + grid_h + if count > PAGE_SIZE { PAGE_DOTS_H } else { 0. };
+    let cells = (0..visible)
         .map(|index| {
-            let x = left + (index % cols) as f32 * (CELL_W + GAP);
-            let y = GRID_HEADER_H + (index / cols) as f32 * (CELL_H + GAP);
+            let x = PAD + (index % cols) as f32 * (CELL_W + GAP);
+            let y = PAD + (index / cols) as f32 * (CELL_H + GAP);
             [x, y, x + CELL_W, y + CELL_H]
         })
         .collect();
@@ -345,14 +445,13 @@ impl Panel {
             scale,
             Some(tint),
         )?;
-        popup.place_above(anchor, work, false);
-        let title_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        let item_font = popup::font(12.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        let count_font = popup::font(10., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-        unsafe { count_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
-        let empty_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        popup.set_radius(16.);
+        let mut centered = anchor;
+        centered.x -= (width * scale * 0.5).round() as i32;
+        popup.place_above(centered, work, false);
+        let empty_font = popup::ui_font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         unsafe { empty_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
-        let badge_font = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+        let badge_font = popup::ui_font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
         unsafe { badge_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
         let mut icons = HashMap::new();
         for (i, entry) in entries.iter().enumerate() {
@@ -368,17 +467,16 @@ impl Panel {
         let mut panel = Self {
             instance,
             popup,
+            work,
             revision,
             entries,
             empty_message,
             icons,
             layout,
             page: 0,
-            title_font,
-            item_font,
-            count_font,
             empty_font,
             badge_font,
+            tooltip: None,
             hovered: None,
             pressed: None,
             press_origin: None,
@@ -391,6 +489,35 @@ impl Panel {
         };
         panel.paint()?;
         Ok(panel)
+    }
+
+    pub(crate) fn capture(&self, path: &Path) -> std::io::Result<()> {
+        self.popup.canvas.preview_bmp(path)
+    }
+
+    fn update_tooltip(&mut self) {
+        let show = !self.popup.is_closed() && !self.tracking_press();
+        if let (true, Some(index)) = (show, self.hovered)
+            && let Some(entry) = self.entries.get(self.page * PAGE_SIZE + index)
+            && let Some(&rect) = self.cells.get(index)
+        {
+            if self.tooltip.is_none() {
+                self.tooltip = TrayTooltip::new(self.instance, self.popup.scale).ok();
+            }
+            if let Some(tooltip) = &mut self.tooltip {
+                let center_x = self.popup.origin.x
+                    + self.popup.pixel((rect[0] + rect[2]) * 0.5).round() as i32;
+                let _ = tooltip.show(
+                    &entry.display_name,
+                    self.work,
+                    center_x,
+                    self.popup.origin.y,
+                    self.popup.light,
+                );
+            }
+        } else if let Some(tooltip) = &mut self.tooltip {
+            tooltip.hide();
+        }
     }
 
     pub fn hwnd(&self) -> HWND {
@@ -417,6 +544,7 @@ impl Panel {
             let mut cursor = POINT::default();
             if unsafe { GetCursorPos(&mut cursor) }.is_ok() && self.popup.local(cursor).is_none() {
                 self.hovered = None;
+                self.update_tooltip();
             }
         }
         let dt = now
@@ -449,6 +577,9 @@ impl Panel {
     }
 
     pub fn begin_close(&mut self) {
+        if let Some(tooltip) = &mut self.tooltip {
+            tooltip.hide();
+        }
         self.cancel_press();
         self.popup.begin_close();
     }
@@ -461,7 +592,7 @@ impl Panel {
         let (x, y) = self.popup.local(point)?;
         self.cells
             .iter()
-            .take(self.entries.len() - self.page * PAGE_SIZE)
+            .take(self.entries.len().saturating_sub(self.page * PAGE_SIZE))
             .position(|bounds| x >= bounds[0] && x < bounds[2] && y >= bounds[1] && y < bounds[3])
     }
 
@@ -487,6 +618,7 @@ impl Panel {
             self.hovered = None;
             self.pressed = None;
             self.hover_anim.fill(0.);
+            self.update_tooltip();
             self.paint()?;
         }
         Ok(())
@@ -524,6 +656,9 @@ impl Panel {
             let changed = self.drag_point != Some(point);
             self.drag_point = Some(point);
             if started && let Some(index) = self.pressed.map(|i| self.page * PAGE_SIZE + i) {
+                if let Some(tooltip) = &mut self.tooltip {
+                    tooltip.hide();
+                }
                 self.drag_image = DragImage::show(
                     self.instance, point, self.popup.pixel(36.).round() as i32,
                     self.icons.get(&index).map(|icon| icon.native.0),
@@ -538,6 +673,7 @@ impl Panel {
         let next = self.hit(point);
         if next != self.hovered {
             self.hovered = next;
+            self.update_tooltip();
             self.paint()?;
         }
         Ok(false)
@@ -552,10 +688,14 @@ impl Panel {
             self.press_origin = Some(point);
             unsafe { SetCapture(self.hwnd()) };
         }
+        self.update_tooltip();
         self.paint()
     }
 
     pub fn release(&mut self, point: POINT, right_click: bool) -> Option<Action> {
+        if let Some(tooltip) = &mut self.tooltip {
+            tooltip.hide();
+        }
         let hit = self.hit(point);
         let dragged = self.drag_point.is_some() || (self.moved_from_press(point) && hit != self.pressed);
         let pressed = self.pressed;
@@ -607,7 +747,6 @@ impl Panel {
     pub fn paint(&mut self) -> Result<()> {
         self.popup.surface()?;
         let p = &self.popup;
-        let ink = p.ink();
         let muted = p.muted();
         let shade = if p.light { 0 } else { 255 };
         let mut icon_pass = Vec::new();
@@ -621,139 +760,66 @@ impl Panel {
                     &self.empty_font,
                 );
             }
-            Layout::List => {
-                for (index, (entry, &rect)) in self.entries.iter().zip(&self.cells).enumerate() {
-                    let t = self.hover_anim.get(index).copied().unwrap_or(0.);
-                    let is_pressed = self.pressed == Some(index);
-                    let is_dragging = is_pressed && self.drag_point.is_some();
-                    let bg_alpha = if is_dragging {
-                        if p.light { 16 } else { 22 }
-                    } else if is_pressed {
-                        if p.light { 24 } else { 32 }
-                    } else {
-                        ((if p.light { 14. } else { 19. }) * t).round() as u8
-                    };
-                    if bg_alpha > 0 {
-                        p.tile(rect, 9., [shade, shade, shade, bg_alpha]);
-                    }
-                    if is_dragging {
-                        p.stroke(rect, 9., [shade, shade, shade, 45]);
-                    } else if t > 0.05 || is_pressed {
-                        let border_alpha = if is_pressed {
-                            if p.light { 24 } else { 34 }
-                        } else {
-                            ((if p.light { 16. } else { 24. }) * t).round() as u8
-                        };
-                        p.stroke(rect, 9., [shade, shade, shade, border_alpha]);
-                    }
-
-                    let cy = (rect[1] + rect[3]) / 2.;
-                    let icon_cx = rect[0] + 20.;
-                    let well = centered_bounds([icon_cx, cy], [28., 28.]);
-                    let well_alpha = if p.light {
-                        (6. + 6. * t).round() as u8
-                    } else {
-                        (10. + 8. * t).round() as u8
-                    };
-                    p.tile(well, 8., [shade, shade, shade, well_alpha]);
-
-                    let scale_factor = if is_pressed {
-                        0.94
-                    } else {
-                        1. + 0.07 * t
-                    };
-                    if !is_dragging || self.drag_image.is_none() {
-                        self.paint_entry_icon(index, entry, [icon_cx, cy], scale_factor, &mut icon_pass);
-                    }
-
-                    let label = if entry.display_name.is_empty() {
-                        "托盘应用"
-                    } else {
-                        entry.display_name.as_str()
-                    };
-                    p.text(
-                        label,
-                        [rect[0] + 40., rect[1], rect[2] - 9., rect[3]],
-                        ink,
-                        &self.item_font,
-                    );
-
-
-                }
-            }
             Layout::Grid => {
                 let start = self.page * PAGE_SIZE;
                 let pages = self.entries.len().div_ceil(PAGE_SIZE);
-                let header_color = if p.light {
-                    [78, 86, 100, 230]
-                } else {
-                    [196, 202, 214, 226]
-                };
-                if let Some(entry) = self.hovered.and_then(|index| self.entries.get(start + index)) {
-                    let label = if entry.display_name.is_empty() {
-                        "系统托盘"
-                    } else {
-                        entry.display_name.as_str()
-                    };
-                    p.text(
-                        label,
-                        [PAD_X + 2., 7., self.width - PAD_X - 2., 25.],
-                        ink,
-                        &self.title_font,
-                    );
-                } else {
-                    let pill_w = if pages > 1 { 42. } else if self.cells.len() >= 10 { 24. } else { 20. };
-                    p.text(
-                        if pages > 1 { "系统托盘 · 滚轮翻页" } else { "系统托盘" },
-                        [PAD_X + 2., 7., self.width - PAD_X - pill_w - 6., 25.],
-                        header_color,
-                        &self.title_font,
-                    );
-                    let count = if pages > 1 { format!("{}/{}", self.page + 1, pages) } else { self.entries.len().to_string() };
-                    let pill = [self.width - PAD_X - pill_w, 8.5, self.width - PAD_X, 23.5];
-                    p.tile(
-                        pill,
-                        7.5,
-                        [shade, shade, shade, if p.light { 12 } else { 18 }],
-                    );
-                    p.text(&count, pill, muted, &self.count_font);
-                }
-
                 for (index, (entry, &rect)) in self.entries[start..].iter().zip(&self.cells).enumerate() {
                     let t = self.hover_anim.get(index).copied().unwrap_or(0.);
                     let is_pressed = self.pressed == Some(index);
                     let is_dragging = is_pressed && self.drag_point.is_some();
-                    let bg_alpha = if is_dragging {
-                        if p.light { 18 } else { 22 }
-                    } else if is_pressed {
-                        if p.light { 26 } else { 34 }
-                    } else {
-                        let base = if p.light { 4. } else { 6. };
-                        let top = if p.light { 18. } else { 24. };
-                        (base + (top - base) * t).round() as u8
-                    };
-                    p.tile(rect, 11., [shade, shade, shade, bg_alpha]);
-                    if is_dragging {
-                        p.stroke(rect, 11., [shade, shade, shade, 45]);
-                    } else if t > 0.02 || is_pressed {
-                        let border_alpha = if is_pressed {
-                            if p.light { 28 } else { 38 }
-                        } else {
-                            ((if p.light { 20. } else { 28. }) * t).round() as u8
-                        };
-                        p.stroke(rect, 11., [shade, shade, shade, border_alpha]);
-                    }
-                    let scale_factor = if is_pressed {
-                        0.93
-                    } else {
-                        1. + 0.08 * t
-                    };
                     let center = [
                         (rect[0] + rect[2]) / 2.,
                         (rect[1] + rect[3]) / 2.,
                     ];
+                    if is_dragging || is_pressed || t > 0.004 {
+                        let px = p.rect(rect);
+                        let top_a = if is_dragging {
+                            if p.light { 22 } else { 30 }
+                        } else if is_pressed {
+                            if p.light { 26 } else { 36 }
+                        } else {
+                            ((if p.light { 18. } else { 26. }) * t).round() as u8
+                        };
+                        let bot_a = if is_dragging {
+                            if p.light { 12 } else { 16 }
+                        } else if is_pressed {
+                            if p.light { 16 } else { 22 }
+                        } else {
+                            ((if p.light { 10. } else { 12. }) * t).round() as u8
+                        };
+                        let hl = if p.light { [0, 0, 0] } else { [236, 248, 244] };
+                        if let Ok(brush) = p.canvas.gradient(
+                            px[1],
+                            px[3],
+                            &[(0., [hl[0], hl[1], hl[2], top_a]), (1., [hl[0], hl[1], hl[2], bot_a])],
+                        ) {
+                            p.canvas.fill_gradient(px, p.pixel(11.), &brush);
+                        } else {
+                            p.tile(rect, 11., [hl[0], hl[1], hl[2], top_a]);
+                        }
+                        if is_dragging {
+                            p.stroke(rect, 11., [hl[0], hl[1], hl[2], 46]);
+                        }
+                    }
+                    let scale_factor = if is_pressed {
+                        0.92
+                    } else {
+                        1. + 0.08 * t
+                    };
                     if !is_dragging || self.drag_image.is_none() {
                         self.paint_entry_icon(start + index, entry, center, scale_factor, &mut icon_pass);
+                    }
+                }
+                if pages > 1 {
+                    let dot_y = p.height - PAGE_DOTS_H * 0.5 - 2.;
+                    let dot_gap = 5.;
+                    let total_w = (pages - 1) as f32 * 4. + 10. + (pages - 1) as f32 * dot_gap;
+                    let mut dx = (self.width - total_w) * 0.5;
+                    for i in 0..pages {
+                        let w = if i == self.page { 10. } else { 4. };
+                        let alpha = if i == self.page { 190 } else { 64 };
+                        p.tile([dx, dot_y - 2., dx + w, dot_y + 2.], 2., [shade, shade, shade, alpha]);
+                        dx += w + dot_gap;
                     }
                 }
             }
@@ -836,22 +902,6 @@ fn clean_tooltip(raw: &str) -> String {
     first_line.trim_end_matches('#').trim().to_string()
 }
 
-fn executable_key(path: &str) -> Option<String> {
-    let path = path.trim().replace('/', "\\").to_lowercase();
-    let path = path.strip_prefix("shell:appsfolder\\").unwrap_or(&path);
-    let normalized = if let Some(unc) = path.strip_prefix(r"\\?\unc\") {
-        format!(r"\\{unc}")
-    } else {
-        path.strip_prefix(r"\\?\")
-            .filter(|absolute| absolute.as_bytes().get(1) == Some(&b':'))
-            .unwrap_or(path)
-            .to_owned()
-    };
-    let path = Path::new(&normalized);
-    (path.is_absolute() && path.extension().is_some_and(|extension| extension == "exe"))
-        .then_some(normalized)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,21 +940,40 @@ mod tests {
     }
 
     #[test]
-    fn tray_layout_switches_from_rows_to_a_four_column_grid() {
+    fn tray_layout_uses_compact_adaptive_grid_and_pagination() {
         let (layout, width, height, empty) = tray_layout(0);
         assert!(layout == Layout::Empty);
         assert_eq!((width, height), (EMPTY_WIDTH, EMPTY_HEIGHT));
         assert!(empty.is_empty());
-        let (layout, width, height, five) = tray_layout(5);
-        assert!(layout == Layout::List);
-        assert_eq!(width, LIST_WIDTH);
-        assert_eq!(five[0], [LIST_PAD, LIST_PAD, width - LIST_PAD, LIST_PAD + ROW_H]);
-        assert_eq!(five[4][3] + LIST_PAD, height);
-        let (layout, _, _, six) = tray_layout(6);
+
+        let (layout, width, height, three) = tray_layout(3);
         assert!(layout == Layout::Grid);
-        assert_eq!(six[0][0], six[4][0]);
-        assert_eq!(six[4][1], six[0][3] + GAP);
-        assert_eq!(tray_layout(100).3.len(), MAX_COLS * MAX_ROWS);
+        assert_eq!(three.len(), 3);
+        assert_eq!(width, PAD * 2. + 3. * CELL_W + 2. * GAP);
+        assert_eq!(height, PAD * 2. + CELL_H);
+        assert_eq!(three[0], [PAD, PAD, PAD + CELL_W, PAD + CELL_H]);
+
+        let (layout, width, height, five) = tray_layout(5);
+        assert!(layout == Layout::Grid);
+        assert_eq!(five.len(), 5);
+        assert_eq!(width, PAD * 2. + 4. * CELL_W + 3. * GAP);
+        assert_eq!(height, PAD * 2. + 2. * CELL_H + GAP);
+        assert_eq!(five[4][0], five[0][0]);
+        assert_eq!(five[4][1], five[0][3] + GAP);
+
+        let (layout, width, height, six) = tray_layout(6);
+        assert!(layout == Layout::Grid);
+        assert_eq!(six.len(), 6);
+        assert_eq!(width, PAD * 2. + 4. * CELL_W + 3. * GAP);
+        assert_eq!(height, PAD * 2. + 2. * CELL_H + GAP);
+
+        let (layout, _, height, paged) = tray_layout(25);
+        assert!(layout == Layout::Grid);
+        assert_eq!(paged.len(), PAGE_SIZE);
+        assert_eq!(
+            height,
+            PAD * 2. + MAX_ROWS as f32 * CELL_H + (MAX_ROWS - 1) as f32 * GAP + PAGE_DOTS_H
+        );
     }
     use crate::{appearance::App, shell::Indicator};
 
@@ -940,6 +1009,23 @@ mod tests {
         assert_eq!(first.pin, second.pin);
         assert_eq!(first.pin.image_path.as_deref(), Some(path));
         assert_ne!(first.display_name, second.display_name);
+    }
+
+    #[test]
+    fn stored_launcher_follows_the_registered_client_without_matching_by_tooltip() {
+        let launcher = r"D:\DingDing\DingtalkLauncher.exe";
+        let client = r"D:\DingDing\main\current\DingTalk.exe";
+        let other = r"E:\DingDing\main\current\DingTalk.exe";
+        let mut stored = tile(launcher, "钉钉", launcher);
+        stored.app.in_tray = true;
+        let mut entries = vec![
+            tray_entry("钉钉".into(), Some(other.into()), &[]),
+            tray_entry("DingTalk".into(), Some(client.into()), &[]),
+        ];
+        attach_stored_apps(&mut entries, &[&stored], |_| true);
+        assert_eq!(entries.len(), 2);
+        assert!(!entries[0].pin.in_tray);
+        assert_eq!(entries[1].pin, stored.app);
     }
 
     #[test]
@@ -1000,11 +1086,11 @@ fn expand_known_folder(path: &str) -> String {
     trimmed.to_string()
 }
 
-pub(crate) fn catalog_executables() -> (HashSet<String>, HashMap<String, String>) {
+pub(crate) fn catalog_executables() -> (HashSet<String>, HashSet<String>) {
     let registry = registry_tray_paths();
     let active = tray_notifications::snapshot().1.into_iter()
         .filter_map(|icon| shell::process_image(icon.owner()))
-        .filter_map(|path| Some((executable_key(&path)?, path)))
+        .filter_map(|path| executable_key(&path))
         .collect();
     let registered = registry.into_iter().filter_map(|(_, path)| executable_key(&path)).collect();
     (registered, active)
@@ -1268,13 +1354,17 @@ fn tray_entry(raw_name: String, exe_path: Option<String>, registry: &[(String, S
     TrayEntry { raw_name, registration: None, display_name, exe_path, pin, unread: false }
 }
 
+fn tray_image_matches(expected: &str, actual: Option<&str>) -> bool {
+    actual.is_some_and(|path| identity::same_image(expected, path))
+}
+
 fn attach_stored_apps(entries: &mut Vec<TrayEntry>, stored: &[&Tile], unread: impl Fn(&Tile) -> bool) {
     for tile in stored {
-        let image = shell::resident::image(&tile.app).and_then(executable_key);
+        let image = identity::image(&tile.app).and_then(executable_key);
         let mut matches = entries.iter_mut().filter(|entry| {
             !entry.pin.in_tray && (entry.pin.id.eq_ignore_ascii_case(&tile.app.id)
                 || image.as_ref().is_some_and(|image| {
-                    entry.pin.image_path.as_deref().and_then(executable_key).as_ref() == Some(image)
+                    tray_image_matches(image, entry.pin.image_path.as_deref())
                 }))
         });
         if let Some(entry) = matches.next() && matches.next().is_none() {
@@ -1312,9 +1402,8 @@ pub fn invoke_pinned(app: &App) -> Option<bool> {
 }
 
 pub(crate) fn invoke_registered_app(app: &App) -> bool {
-    let Some(path) = app.image_path.as_deref().and_then(executable_key)
-        .or_else(|| executable_key(&app.launch_item)) else { return false };
-    invoke_listed(|entry| entry.exe_path.as_deref().and_then(executable_key).as_ref() == Some(&path))
+    let Some(path) = identity::image(app).and_then(executable_key) else { return false };
+    invoke_listed(|entry| tray_image_matches(&path, entry.exe_path.as_deref()))
         == Some(true)
 }
 
@@ -1331,9 +1420,14 @@ fn invoke_listed(matches_app: impl Fn(&TrayEntry) -> bool) -> Option<bool> {
     Some(target.invoke())
 }
 
-pub(crate) fn invoke_chat(labels: &[&str]) -> bool {
-    invoke_listed(|entry| chat_tooltip_matches(&entry.raw_name, labels)
-        || chat_tooltip_matches(&entry.pin.name, labels)) == Some(true)
+pub(crate) fn invoke_chat(app: &App, labels: &[&str]) -> bool {
+    let expected = identity::image(app).and_then(executable_key);
+    invoke_listed(|entry| {
+        if let Some(path) = &expected && entry.exe_path.is_some() {
+            return tray_image_matches(path, entry.exe_path.as_deref());
+        }
+        chat_tooltip_matches(&entry.raw_name, labels) || chat_tooltip_matches(&entry.pin.name, labels)
+    }) == Some(true)
 }
 
 pub(crate) fn target_for_tile(tile: &Tile) -> Option<TrayTarget> {
@@ -1341,14 +1435,14 @@ pub(crate) fn target_for_tile(tile: &Tile) -> Option<TrayTarget> {
         return None;
     }
     let shell_owner = shell::window_owner(unsafe { GetShellWindow() });
-    let image = shell::resident::image(&tile.app).and_then(executable_key);
+    let image = identity::image(&tile.app).and_then(executable_key);
     let (_, icons) = tray_notifications::snapshot();
     let mut matches = icons.iter().filter(|icon| {
         let owner = icon.owner();
         owner != shell_owner && icon.interactive() && (
             tile.windows.iter().any(|window| owner == window.owner || owner == window.app_process())
             || image.as_ref().is_some_and(|expected| {
-                shell::process_image(owner).as_deref().and_then(executable_key).as_ref() == Some(expected)
+                tray_image_matches(expected, shell::process_image(owner).as_deref())
             })
         )
     });
@@ -1381,7 +1475,7 @@ impl TrayTarget {
 }
 
 pub(crate) fn stored_exit_image(tile: &Tile) -> Option<String> {
-    if let Some(image) = shell::resident::image(&tile.app).and_then(running_exit_image) {
+    if let Some(image) = identity::image(&tile.app).and_then(running_exit_image) {
         return Some(image);
     }
     if tile.app.launch_item.starts_with(PIN_PREFIX) {

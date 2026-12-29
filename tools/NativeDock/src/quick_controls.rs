@@ -112,9 +112,11 @@ const MODULES: [Module; 5] = [
 const WIDTH: f32 = 336.;
 const LEFT: f32 = 12.;
 const RIGHT: f32 = WIDTH - LEFT;
-const VOLUME_LEFT: f32 = 60.;
-const VOLUME_RIGHT: f32 = 248.;
-const VOLUME_THUMB_RADIUS: f32 = 7.;
+const OVERVIEW_PAD: f32 = 12.;
+const OVERVIEW_GAP: f32 = 10.;
+const VOLUME_LEFT: f32 = LEFT + 34.;
+const VOLUME_RIGHT: f32 = RIGHT - 14.;
+const VOLUME_THUMB_RADIUS: f32 = 12.;
 const DOCK_SLIDER_LEFT: f32 = 24.;
 const DOCK_SLIDER_RIGHT: f32 = WIDTH - 24.;
 
@@ -183,6 +185,7 @@ enum Hit {
     Edit(u32),
     Radio(u32),
     Night,
+    DarkMode,
     Volume,
     Mute,
     Refresh,
@@ -228,6 +231,7 @@ pub(crate) struct Snapshot {
     wifi_name: Option<String>,
     volume: Option<Volume>,
     night: Option<bool>,
+    dark_mode: Option<bool>,
     loaded: bool,
 }
 
@@ -238,6 +242,7 @@ impl Snapshot {
             Self {
                 volume: devices::read_volume().ok(),
                 night: devices::night_light(),
+                dark_mode: devices::system_dark_mode(),
                 wifi_name: if radios.wifi == Some(true) {
                     devices::connected_wifi()
                 } else {
@@ -260,6 +265,7 @@ impl Snapshot {
 
 enum Reply {
     Night(Option<bool>, bool),
+    DarkMode(Option<bool>, bool),
     Volume(Option<Volume>),
     Details(Page, Vec<Device>, Option<Radios>),
     Outcome(Page, bool, &'static str),
@@ -284,6 +290,7 @@ pub struct Panel {
     work: RECT,
     page: Page,
     fonts: [IDWriteTextFormat; 3],
+    compact_primary_font: IDWriteTextFormat,
     header_font: IDWriteTextFormat,
     center_font: IDWriteTextFormat,
     right_font: IDWriteTextFormat,
@@ -351,6 +358,7 @@ impl Panel {
             scale,
             Some(settings.appearance.status_tint()),
         )?;
+        window.set_radius(16.);
         window.place_above(anchor, work, true);
         Self::mount(
             window, instance, page, work, anchor, settings, None, snapshot,
@@ -390,11 +398,12 @@ impl Panel {
     ) -> Result<Self> {
         let modules = settings.preferences.quick_controls & 203;
         let scale = window.scale;
-        let header_font = popup::font(13.5, scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
+        let header_font = popup::ui_font(13.5, scale, DWRITE_FONT_WEIGHT_SEMI_BOLD)?;
         let (fonts, center_font, right_font) = panel_text_formats(scale)?;
         let now = Instant::now();
         let mut panel = Self {
             fonts,
+            compact_primary_font: popup::ui_font(12.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?,
             header_font,
             center_font,
             right_font,
@@ -465,6 +474,18 @@ impl Panel {
                 "Moon",
                 "M 19.5,15.5 A 8.5,8.5 0 0 1 8.5,4.5 A 8.5,8.5 0 1 0 19.5,15.5 Z M 17,3 V 9 M 14,6 H 20 M 21,10 V 14 M 19,12 H 23",
             ),
+            (
+                "Sun",
+                "M 12,7.5 A 4.5,4.5 0 1 0 12,16.5 A 4.5,4.5 0 1 0 12,7.5 Z M 12,2.5 V 4.8 M 12,19.2 V 21.5 M 5.3,5.3 L 6.9,6.9 M 17.1,17.1 L 18.7,18.7 M 2.5,12 H 4.8 M 19.2,12 H 21.5 M 5.3,18.7 L 6.9,17.1 M 17.1,6.9 L 18.7,5.3",
+            ),
+            (
+                "Dark",
+                "M 19.5,14.5 A 7.8,7.8 0 1 1 9.5,4.5 A 6.2,6.2 0 0 0 19.5,14.5 Z",
+            ),
+            (
+                "Dock",
+                "M 3,5 H 21 V 19 H 3 Z M 6.5,15.5 H 17.5",
+            ),
             ("Forward", "M 9,5 L 16,12 L 9,19"),
             ("Back", "M 15,5 L 8,12 L 15,19"),
             ("Refresh", "M 20,4 V 9 H 15 M 20,9 A 8,8 0 1 0 20,15"),
@@ -491,20 +512,19 @@ impl Panel {
         let height = if self.page == Page::Lighting {
             self.light.height(width)
         } else {
-            let extra = if self.page == Page::Overview
+            let lamp_pair = self.page == Page::Overview
                 && self.light.devices.len() == 2
-                && self.modules & self.available_modules & LIGHTING_MODULE != 0
-            {
-                52.
+                && self.modules & self.available_modules & LIGHTING_MODULE != 0;
+            if self.page == Page::Overview {
+                overview_height(self.modules, self.available_modules, lamp_pair)
             } else {
-                0.
-            };
-            panel_height(
-                self.page,
-                self.modules,
-                self.available_modules,
-                self.choices.len(),
-            ) + extra
+                panel_height(
+                    self.page,
+                    self.modules,
+                    self.available_modules,
+                    self.choices.len(),
+                )
+            }
         };
         if (self.window.height - height).abs() <= 0.01 && (self.window.width - width).abs() <= 0.01
         {
@@ -543,6 +563,10 @@ impl Panel {
 
     pub fn hwnd(&self) -> HWND {
         self.window.hwnd()
+    }
+
+    pub(crate) fn capture(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.window.canvas.preview_bmp(path)
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -831,18 +855,15 @@ impl Panel {
         self.pressed = hit;
         self.hover = hit;
         if hit == Some(Hit::Volume) {
-            if let Some(volume) = self.state.volume
+            if self.state.volume.is_some()
                 && let Ok(endpoint) = devices::volume_endpoint()
             {
-                let thumb = VOLUME_LEFT + volume.level * (VOLUME_RIGHT - VOLUME_LEFT);
-                let offset = self.window.client(point).0 - thumb;
-                let grab_offset = if offset.abs() <= VOLUME_THUMB_RADIUS + 3. { offset } else { 0. };
-                self.volume_drag = Some(VolumeDrag { endpoint, grab_offset });
+                self.volume_drag = Some(VolumeDrag {
+                    endpoint,
+                    grab_offset: 0.,
+                });
                 unsafe { SetCapture(self.hwnd()) };
-                if grab_offset == 0. {
-                    return self.drag(point);
-                }
-                self.paint()?;
+                return self.drag(point);
             }
             return Ok(None);
         }
@@ -978,6 +999,16 @@ impl Panel {
                     });
                 }
             }
+            Hit::DarkMode if self.task.is_none() => {
+                if let Some(dark) = self.state.dark_mode {
+                    let next = !dark;
+                    self.state.dark_mode = Some(next);
+                    self.submit(move || {
+                        let changed = devices::set_system_dark_mode(next);
+                        Reply::DarkMode(devices::system_dark_mode(), changed)
+                    });
+                }
+            }
             Hit::Mute if self.task.is_none() => {
                 if let Some(volume) = &mut self.state.volume {
                     volume.muted = !volume.muted;
@@ -1033,7 +1064,7 @@ impl Panel {
                 self.controls = self.default_controls;
                 change = Some(Change::Appearance(self.controls));
             }
-            Hit::Volume | Hit::Appearance(_) | Hit::Detail(_) | Hit::Night | Hit::Mute => {}
+            Hit::Volume | Hit::Appearance(_) | Hit::Detail(_) | Hit::Night | Hit::DarkMode | Hit::Mute => {}
         }
         self.paint()?;
         Ok(change)
@@ -1623,6 +1654,10 @@ impl Panel {
                             self.state.night = value;
                             self.message = (!changed).then_some("无法切换夜间模式。");
                         }
+                        Reply::DarkMode(value, changed) => {
+                            self.state.dark_mode = value;
+                            self.message = (!changed).then_some("无法切换深色/浅色模式。");
+                        }
                         Reply::Volume(value) => {
                             if let (Some(current), Some(actual)) = (&mut self.state.volume, value) {
                                 current.muted = actual.muted;
@@ -1986,7 +2021,7 @@ impl Panel {
         };
         let title_top = if detail_radio.is_some() { 9. } else { 11. };
         let lamp_list_back = self.page == Page::Lighting && self.light.can_return_to_list();
-        if !lamp_list_back {
+        if self.page != Page::Overview && !lamp_list_back {
             p.text(
                 self.page.title(),
                 [title_left, title_top, RIGHT - 75., title_top + 24.],
@@ -1994,13 +2029,8 @@ impl Panel {
                 &self.header_font,
             );
         }
-        if self.page == Page::Overview || self.page == Page::Editor {
-            let next_page = if self.page == Page::Overview {
-                Page::Editor
-            } else {
-                Page::Overview
-            };
-            let edit_hit = Hit::Page(next_page);
+        if self.page == Page::Editor {
+            let edit_hit = Hit::Page(Page::Overview);
             let edit_rect = [RIGHT - 48., 11., RIGHT, 34.];
             let is_hover = self.hover == Some(edit_hit);
             let is_press = self.pressed == Some(edit_hit);
@@ -2008,12 +2038,10 @@ impl Panel {
                 if p.light { 26 } else { 34 }
             } else if is_hover {
                 if p.light { 18 } else { 24 }
-            } else if self.page == Page::Editor {
-                if p.light { 20 } else { 26 }
             } else if p.light {
-                9
+                20
             } else {
-                13
+                26
             };
             p.tile(edit_rect, 11.5, [shade, shade, shade, fill_alpha]);
             p.stroke(
@@ -2021,22 +2049,9 @@ impl Panel {
                 11.5,
                 [shade, shade, shade, if is_hover { 34 } else { 18 }],
             );
-            p.text(
-                if self.page == Page::Overview {
-                    "编辑"
-                } else {
-                    "完成"
-                },
-                edit_rect,
-                if is_hover || self.page == Page::Editor {
-                    normal
-                } else {
-                    muted
-                },
-                &self.center_font,
-            );
+            p.text("完成", edit_rect, normal, &self.center_font);
             area(&mut self.areas, edit_rect, edit_hit);
-        } else {
+        } else if self.page != Page::Overview {
             let header_y = if detail_radio.is_some() { 27. } else { 23. };
             if !lamp_list_back {
                 let back_rect = [12., header_y - 14., 40., header_y + 14.];
@@ -2100,160 +2115,437 @@ impl Panel {
             }
         }
         match self.page {
-            Page::Overview | Page::Editor => {
-                let edited = self.page == Page::Editor;
-                let toggle_modules: Vec<_> = MODULES
-                    .into_iter()
-                    .filter(|module| {
-                        self.available_modules & module.flag != 0
-                            && (edited || (self.modules & module.flag != 0 && module.flag != 64))
-                    })
-                    .flat_map(|module| {
-                        let pair = !edited
-                            && module.flag == LIGHTING_MODULE
-                            && self.light.devices.len() == 2;
-                        (0..if pair { 2 } else { 1 }).map(move |i| (module, pair.then_some(i)))
-                    })
-                    .collect();
-                let show_volume = !edited && (self.available_modules & self.modules & 64 != 0);
-                let mut y = 44.;
-                if !toggle_modules.is_empty() {
-                    let row_h = if edited { 42. } else { 52. };
-                    let card_h = toggle_modules.len() as f32 * row_h + 8.;
-                    card(p, [LEFT, y, RIGHT, y + card_h]);
-                    let mut row_y = y + 4.;
-                    let count = toggle_modules.len();
-                    for (idx, &(module, lamp_index)) in toggle_modules.iter().enumerate() {
-                        let lamp = lamp_index
-                            .and_then(|i| self.light.cards.by_device(&self.light.devices[i].id));
-                        let lamp_view = lamp.as_ref().map(|lamp| lamp.view());
-                        let row = [LEFT + 4., row_y + 2., RIGHT - 4., row_y + row_h - 2.];
-                        let page_hit = lamp.as_ref().map(|lamp| Hit::OpenLamp(lamp.key))
-                            .or_else(|| module.page.map(Hit::Page));
-                        let toggle = if edited {
-                            Some(Hit::Edit(module.flag))
-                        } else if let Some(lamp) = &lamp {
-                            Some(Hit::Light(lighting_page::Hit::Card(
-                                lamp.key,
-                                lamp_cards::Action::Power,
-                            )))
+            Page::Overview => {
+                let mask = self.modules & self.available_modules;
+                let has_wifi = mask & 1 != 0;
+                let has_bt = mask & 2 != 0;
+                let has_night = mask & 8 != 0;
+                let has_light = mask & LIGHTING_MODULE != 0;
+                let has_volume = mask & 64 != 0;
+                let lamp_pair = has_light && self.light.devices.len() == 2;
+                let has_summary_light = has_light && !lamp_pair;
+                let left_count = usize::from(has_wifi) + usize::from(has_bt);
+                let right_count = if lamp_pair {
+                    2
+                } else {
+                    usize::from(has_night) + usize::from(has_summary_light)
+                };
+                let night_full_row = lamp_pair && has_night;
+                let has_bento = left_count > 0 || right_count > 0;
+                let gap = OVERVIEW_GAP;
+                let col_w = (RIGHT - LEFT - gap) / 2.;
+                let x_left0 = LEFT;
+                let x_left1 = LEFT + col_w;
+                let x_right0 = x_left1 + gap;
+                let x_right1 = RIGHT;
+                let top_y = OVERVIEW_PAD;
+                let mut y = top_y;
+                let compact_primary = &self.compact_primary_font;
+
+                if has_bento {
+                    let tall = left_count == 2 || right_count == 2;
+                    let bento_h = if tall { 114. } else { 54. };
+
+                    // Left connectivity group card (Wi-Fi + Bluetooth)
+                    if left_count > 0 {
+                        let card_rect = if right_count == 0 {
+                            [x_left0, y, x_right1, y + bento_h]
                         } else {
-                            match module.flag {
-                                1 | 2 => Some(Hit::Radio(module.flag)),
-                                LIGHTING_MODULE if self.light.devices.len() <= 1 => {
-                                    Some(Hit::Light(lighting_page::Hit::Power))
-                                }
-                                8 => Some(Hit::Night),
-                                _ => None,
-                            }
+                            [x_left0, y, x_left1, y + bento_h]
                         };
-                        let row_hover = !edited && page_hit.is_some() && self.hover == page_hit;
-                        let row_press = !edited && page_hit.is_some() && self.pressed == page_hit;
-                        if row_hover || row_press {
-                            row_highlight(p, row, row_press);
-                        } else if edited
-                            && let Some(action) = toggle
-                            && (self.hover == Some(action) || self.pressed == Some(action))
-                        {
-                            row_highlight(p, row, self.pressed == Some(action));
+                        let name_font = if right_count == 0 { primary } else { compact_primary };
+                        macos_card(p, card_rect, 14., false, false, None);
+                        let items: Vec<u32> = [has_wifi.then_some(1), has_bt.then_some(2)]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                        let slot_h = bento_h / items.len() as f32;
+                        for (idx, flag) in items.into_iter().enumerate() {
+                            let sy = y + idx as f32 * slot_h;
+                            let slot_rect = [card_rect[0], sy, card_rect[2], sy + slot_h];
+                            let (name, glyph_name, subtitle, on, detail_page) = if flag == 1 {
+                                (
+                                    "Wi-Fi",
+                                    "Wifi",
+                                    if !self.state.loaded {
+                                        "读取中…".into()
+                                    } else {
+                                        self.state.wifi_status()
+                                    },
+                                    self.state.radios.wifi,
+                                    Page::Wifi,
+                                )
+                            } else {
+                                (
+                                    "蓝牙",
+                                    "Bluetooth",
+                                    if !self.state.loaded {
+                                        "读取中…".into()
+                                    } else {
+                                        radio_summary(self.state.radios.bluetooth)
+                                    },
+                                    self.state.radios.bluetooth,
+                                    Page::Bluetooth,
+                                )
+                            };
+                            let page_hit = Hit::Page(detail_page);
+                            let toggle_hit = Hit::Radio(flag);
+                            let tone = if on == Some(true) {
+                                OrbTone::SystemBlue
+                            } else {
+                                OrbTone::Neutral
+                            };
+                            paint_macos_expand_row(
+                                p,
+                                &self.icons,
+                                &mut self.areas,
+                                slot_rect,
+                                glyph_name,
+                                tone,
+                                name,
+                                &subtitle,
+                                name_font,
+                                secondary,
+                                page_hit,
+                                toggle_hit,
+                                on.is_some() && self.task.is_none(),
+                                self.hover,
+                                self.pressed,
+                            );
+                            if idx == 0 && left_count == 2 {
+                                p.tile(
+                                    [card_rect[0] + 14., y + slot_h - 0.5, card_rect[2] - 14., y + slot_h + 0.25],
+                                    0.,
+                                    [shade, shade, shade, if p.light { 10 } else { 14 }],
+                                );
+                            }
                         }
-                        let center = row_y + row_h / 2.;
-                        let (subtitle, on) = if edited {
-                            ("".to_string(), Some(self.modules & module.flag != 0))
-                        } else if let Some(view) = &lamp_view {
+                    }
+
+                    // Right column: either 2 paired lamps, or Night Light / Summary Light
+                    if lamp_pair {
+                        let rx0 = if left_count == 0 { x_left0 } else { x_right0 };
+                        let name_font = if left_count == 0 { primary } else { compact_primary };
+                        let tile_h = (bento_h - gap) / 2.;
+                        for i in 0..2 {
+                            let Some(lamp) = self.light.cards.by_device(&self.light.devices[i].id) else {
+                                continue;
+                            };
+                            let ty = y + i as f32 * (tile_h + gap);
+                            let rect = [rx0, ty, x_right1, ty + tile_h];
+                            let view = lamp.view();
                             let power = view.snapshot.as_ref().and_then(|s| s.power());
-                            let label = if let Some(error) = view.error {
+                            let brightness = view
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| s.number("brightness"));
+                            let subtitle = if let Some(error) = view.error {
                                 error.to_string()
                             } else if view.pending {
                                 "正在同步…".into()
                             } else if !view.online {
                                 "正在读取…".into()
                             } else if power == Some(true) {
-                                view.snapshot
-                                    .as_ref()
-                                    .and_then(|s| s.number("brightness"))
+                                brightness
                                     .map_or_else(|| "已开启".into(), |n| format!("亮度 {n}%"))
                             } else {
                                 "已关闭".into()
                             };
-                            (label, power)
+                            let page_hit = Hit::OpenLamp(lamp.key);
+                            let toggle_hit = Hit::Light(lighting_page::Hit::Card(
+                                lamp.key,
+                                lamp_cards::Action::Power,
+                            ));
+                            let is_on = power == Some(true);
+                            let tone = if is_on {
+                                OrbTone::WarmGold
+                            } else {
+                                OrbTone::Neutral
+                            };
+                            let ambient = is_on.then(|| {
+                                (brightness.unwrap_or(60) as f32 / 100.).clamp(0.18, 1.)
+                            });
+                            macos_card(
+                                p,
+                                rect,
+                                14.,
+                                self.hover == Some(page_hit),
+                                self.pressed == Some(page_hit),
+                                ambient,
+                            );
+                            paint_macos_expand_row(
+                                p,
+                                &self.icons,
+                                &mut self.areas,
+                                rect,
+                                "Lighting",
+                                tone,
+                                lamp.device.display_name(),
+                                &subtitle,
+                                name_font,
+                                secondary,
+                                page_hit,
+                                toggle_hit,
+                                power.is_some() && view.online,
+                                self.hover,
+                                self.pressed,
+                            );
+                        }
+                    } else if right_count > 0 {
+                        let mut right_tiles: Vec<u8> = Vec::new();
+                        if has_night {
+                            right_tiles.push(1);
+                        }
+                        if has_summary_light {
+                            right_tiles.push(2);
+                        }
+                        let rx0 = if left_count == 0 { x_left0 } else { x_right0 };
+                        let name_font = if left_count == 0 { primary } else { compact_primary };
+                        let tile_h = if right_tiles.len() == 2 {
+                            (bento_h - gap) / 2.
                         } else {
-                            match module.flag {
-                                1 | 2 | 8 if !self.state.loaded => ("读取中…".into(), None),
-                                1 => (self.state.wifi_status(), self.state.radios.wifi),
-                                2 => (
-                                    radio_summary(self.state.radios.bluetooth),
-                                    self.state.radios.bluetooth,
-                                ),
-                                8 => (radio_summary(self.state.night), self.state.night),
-                                LIGHTING_MODULE => self.requested_power.map_or_else(
+                            bento_h
+                        };
+                        for (idx, kind) in right_tiles.into_iter().enumerate() {
+                            let ty = y + idx as f32 * (tile_h + gap);
+                            let rect = [rx0, ty, x_right1, ty + tile_h];
+                            if kind == 1 {
+                                let on = self.state.night;
+                                let subtitle = if !self.state.loaded {
+                                    "读取中…".into()
+                                } else {
+                                    radio_summary(on)
+                                };
+                                let hit = Hit::Night;
+                                let hover = self.hover == Some(hit);
+                                let press = self.pressed == Some(hit);
+                                let is_on = on == Some(true);
+                                let tone = if is_on {
+                                    OrbTone::SunsetAmber
+                                } else {
+                                    OrbTone::Neutral
+                                };
+                                paint_macos_toggle_card(
+                                    p,
+                                    &self.icons,
+                                    rect,
+                                    14.,
+                                    "Moon",
+                                    tone,
+                                    "夜间模式",
+                                    &subtitle,
+                                    name_font,
+                                    secondary,
+                                    hover,
+                                    press,
+                                );
+                                if on.is_some() {
+                                    area(&mut self.areas, rect, hit);
+                                }
+                            } else {
+                                let (subtitle, on) = self.requested_power.map_or_else(
                                     || self.light.summary(),
                                     |power| ("正在切换…".into(), Some(power)),
-                                ),
-                                _ => ("未连接".into(), None),
-                            }
-                        };
-                        badge(p, &self.icons, module.glyph, center, on.unwrap_or(false));
-                        let cut = if edited { center - 11. } else { center - 17.5 };
-                        let name = lamp
-                            .as_ref()
-                            .map_or(module.name, |lamp| lamp.device.display_name());
-                        p.text(name, [64., cut, RIGHT - 80., cut + 22.], normal, primary);
-                        if !subtitle.is_empty() {
-                            p.text(
-                                &subtitle,
-                                [64., center + 1.5, 232., center + 18.],
-                                muted,
-                                secondary,
-                            );
-                        }
-                        if let Some(action) = page_hit.filter(|_| !edited) {
-                            glyph(
-                                &self.icons,
-                                "Forward",
-                                p,
-                                [RIGHT - 16., center],
-                                8.,
-                                if row_hover { normal } else { muted },
-                            );
-                            area(&mut self.areas, row, action);
-                        }
-                        let sw_x = if edited { RIGHT - 28. } else { RIGHT - 50. };
-                        let anim_key = if edited {
-                            1000 + module.flag
-                        } else {
-                            module.flag
-                        };
-                        let anim = if lamp.is_some() {
-                            f32::from(on == Some(true))
-                        } else {
-                            anim_values.get(&anim_key).copied().unwrap_or(0.)
-                        };
-                        if let Some(action) = toggle {
-                            switch_animated(
-                                p,
-                                sw_x,
-                                center,
-                                on,
-                                anim,
-                                self.hover == Some(action),
-                                self.pressed == Some(action),
-                            );
-                            if on.is_some()
-                                && (edited
-                                    || module.flag != LIGHTING_MODULE
-                                    || lamp_view
-                                        .as_ref()
-                                        .map_or_else(|| self.light.can_toggle(), |v| v.online))
-                            {
-                                let target = if edited {
-                                    row
+                                );
+                                let page_hit = Hit::Page(Page::Lighting);
+                                let toggle_hit = Hit::Light(lighting_page::Hit::Power);
+                                let is_on = on == Some(true);
+                                let tone = if is_on {
+                                    OrbTone::WarmGold
                                 } else {
-                                    switch_target(sw_x, center)
+                                    OrbTone::Neutral
                                 };
-                                area(&mut self.areas, target, action);
+                                macos_card(
+                                    p,
+                                    rect,
+                                    14.,
+                                    self.hover == Some(page_hit),
+                                    self.pressed == Some(page_hit),
+                                    is_on.then_some(0.65),
+                                );
+                                paint_macos_expand_row(
+                                    p,
+                                    &self.icons,
+                                    &mut self.areas,
+                                    rect,
+                                    "Lighting",
+                                    tone,
+                                    "灯光",
+                                    &subtitle,
+                                    name_font,
+                                    secondary,
+                                    page_hit,
+                                    toggle_hit,
+                                    self.light.devices.len() <= 1
+                                        && on.is_some()
+                                        && self.light.can_toggle(),
+                                    self.hover,
+                                    self.pressed,
+                                );
                             }
                         }
+                    }
+                    y += bento_h;
+                }
+
+                // Middle row: System Light/Dark Mode (+ Night Light when 2 lamps are paired)
+                if y > top_y {
+                    y += gap;
+                }
+                let row_h = 50.;
+                let dark = self.state.dark_mode;
+                let dark_is_on = dark == Some(true);
+                let dark_rect = if night_full_row {
+                    [x_left0, y, x_left1, y + row_h]
+                } else {
+                    [LEFT, y, RIGHT, y + row_h]
+                };
+                let dark_sub = if !self.state.loaded {
+                    "读取中…"
+                } else if night_full_row {
+                    if dark_is_on { "深色模式" } else { "浅色模式" }
+                } else if dark_is_on {
+                    "深色模式 · 点击切换浅色"
+                } else {
+                    "浅色模式 · 点击切换深色"
+                };
+                let dark_tone = if dark_is_on {
+                    OrbTone::SoftIndigo
+                } else {
+                    OrbTone::SoftDaylight
+                };
+                let dark_hit = Hit::DarkMode;
+                paint_macos_toggle_card(
+                    p,
+                    &self.icons,
+                    dark_rect,
+                    14.,
+                    if dark_is_on { "Dark" } else { "Sun" },
+                    dark_tone,
+                    "外观模式",
+                    dark_sub,
+                    if night_full_row { compact_primary } else { primary },
+                    secondary,
+                    self.hover == Some(dark_hit),
+                    self.pressed == Some(dark_hit),
+                );
+                if dark.is_some() {
+                    area(&mut self.areas, dark_rect, dark_hit);
+                }
+                if night_full_row {
+                    let rect = [x_right0, y, x_right1, y + row_h];
+                    let on = self.state.night;
+                    let is_on = on == Some(true);
+                    let subtitle = if !self.state.loaded {
+                        "读取中…"
+                    } else if is_on {
+                        "已开启"
+                    } else {
+                        "已关闭"
+                    };
+                    let hit = Hit::Night;
+                    let tone = if is_on {
+                        OrbTone::SunsetAmber
+                    } else {
+                        OrbTone::Neutral
+                    };
+                    paint_macos_toggle_card(
+                        p,
+                        &self.icons,
+                        rect,
+                        14.,
+                        "Moon",
+                        tone,
+                        "夜间模式",
+                        subtitle,
+                        compact_primary,
+                        secondary,
+                        self.hover == Some(hit),
+                        self.pressed == Some(hit),
+                    );
+                    if on.is_some() {
+                        area(&mut self.areas, rect, hit);
+                    }
+                }
+                y += row_h;
+
+                // Bottom full-width macOS sculpted Sound card
+                if has_volume {
+                    if y > top_y {
+                        y += gap;
+                    }
+                    let vol_card = [LEFT, y, RIGHT, y + 68.];
+                    macos_card(p, vol_card, 14., false, false, None);
+                    paint_audio(
+                        &self.icons,
+                        p,
+                        primary,
+                        &self.right_font,
+                        &mut self.areas,
+                        y,
+                        self.state.volume,
+                        self.slider_anim[0],
+                        self.volume_drag.is_some(),
+                        self.hover,
+                        self.pressed,
+                    )?;
+                    y += 68.;
+                }
+                if mask == 0 {
+                    if y > top_y {
+                        y += gap;
+                    }
+                    let empty_card = [LEFT, y, RIGHT, y + 50.];
+                    macos_card(
+                        p,
+                        empty_card,
+                        14.,
+                        self.hover == Some(Hit::Page(Page::Editor)),
+                        self.pressed == Some(Hit::Page(Page::Editor)),
+                        None,
+                    );
+                    p.text(
+                        "点击此处选择要显示的模块",
+                        [LEFT + 14., y + 13., RIGHT - 14., y + 37.],
+                        muted,
+                        secondary,
+                    );
+                    area(&mut self.areas, empty_card, Hit::Page(Page::Editor));
+                }
+            }
+            Page::Editor => {
+                let toggle_modules: Vec<_> = MODULES
+                    .into_iter()
+                    .filter(|module| self.available_modules & module.flag != 0)
+                    .collect();
+                let y = 44.;
+                if !toggle_modules.is_empty() {
+                    let row_h = 42.;
+                    let card_h = toggle_modules.len() as f32 * row_h + 8.;
+                    card(p, [LEFT, y, RIGHT, y + card_h]);
+                    let mut row_y = y + 4.;
+                    let count = toggle_modules.len();
+                    for (idx, module) in toggle_modules.into_iter().enumerate() {
+                        let row = [LEFT + 4., row_y + 2., RIGHT - 4., row_y + row_h - 2.];
+                        let action = Hit::Edit(module.flag);
+                        if self.hover == Some(action) || self.pressed == Some(action) {
+                            row_highlight(p, row, self.pressed == Some(action));
+                        }
+                        let center = row_y + row_h / 2.;
+                        let on = Some(self.modules & module.flag != 0);
+                        badge(p, &self.icons, module.glyph, center, on == Some(true));
+                        p.text(module.name, [64., center - 11., RIGHT - 80., center + 11.], normal, primary);
+                        let anim = anim_values.get(&(1000 + module.flag)).copied().unwrap_or(0.);
+                        switch_animated(
+                            p,
+                            RIGHT - 28.,
+                            center,
+                            on,
+                            anim,
+                            self.hover == Some(action),
+                            self.pressed == Some(action),
+                        );
+                        area(&mut self.areas, row, action);
                         if idx + 1 < count {
                             p.tile(
                                 [64., row_y + row_h - 0.5, RIGHT - 12., row_y + row_h + 0.25],
@@ -2263,34 +2555,6 @@ impl Panel {
                         }
                         row_y += row_h;
                     }
-                    y += card_h;
-                }
-                if show_volume {
-                    if !toggle_modules.is_empty() {
-                        y += 8.;
-                    }
-                    let vol_card = [LEFT, y, RIGHT, y + 52.];
-                    card(p, vol_card);
-                    paint_audio(
-                        &self.icons,
-                        p,
-                        &self.right_font,
-                        &mut self.areas,
-                        y + 11.,
-                        self.state.volume,
-                        self.slider_anim[0],
-                        self.volume_drag.is_some(),
-                        self.hover,
-                        self.pressed,
-                    )?;
-                }
-                if self.modules & self.available_modules == 0 && self.page == Page::Overview {
-                    p.text(
-                        "在「编辑」里选择要显示的模块。",
-                        [18., 48., RIGHT, 72.],
-                        muted,
-                        secondary,
-                    );
                 }
             }
             Page::Dock => {
@@ -2673,26 +2937,53 @@ fn available_modules(lighting_enabled: bool) -> u32 {
         .fold(0, |mask, module| mask | module.flag)
 }
 
+fn overview_height(modules: u32, available: u32, lamp_pair: bool) -> f32 {
+    let mask = modules & available;
+    let has_wifi = mask & 1 != 0;
+    let has_bt = mask & 2 != 0;
+    let has_night = mask & 8 != 0;
+    let has_light = mask & LIGHTING_MODULE != 0;
+    let has_volume = mask & 64 != 0;
+    let has_summary_light = has_light && !lamp_pair;
+    let left_count = usize::from(has_wifi) + usize::from(has_bt);
+    let right_count = if lamp_pair {
+        2
+    } else {
+        usize::from(has_night) + usize::from(has_summary_light)
+    };
+    let has_bento = left_count > 0 || right_count > 0;
+    let top_y = OVERVIEW_PAD;
+    let gap = OVERVIEW_GAP;
+    let mut y = top_y;
+    if has_bento {
+        y += if left_count == 2 || right_count == 2 {
+            114.
+        } else {
+            54.
+        };
+    }
+    if y > top_y {
+        y += gap;
+    }
+    y += 50.;
+    if has_volume {
+        if y > top_y {
+            y += gap;
+        }
+        y += 68.;
+    }
+    if mask == 0 {
+        if y > top_y {
+            y += gap;
+        }
+        y += 50.;
+    }
+    y + OVERVIEW_PAD
+}
+
 fn panel_height(page: Page, modules: u32, available: u32, choices: usize) -> f32 {
     match page {
-        Page::Overview => {
-            let toggles = MODULES
-                .iter()
-                .filter(|module| module.flag != 64 && modules & available & module.flag != 0)
-                .count() as f32;
-            let has_volume = modules & available & 64 != 0;
-            let mut h = 44.;
-            if toggles > 0. {
-                h += toggles * 52. + 8.;
-            }
-            if has_volume {
-                if toggles > 0. {
-                    h += 8.;
-                }
-                h += 52.;
-            }
-            (h + 12.).max(92.)
-        }
+        Page::Overview => overview_height(modules, available, false),
         Page::Editor => 44. + 42. * available.count_ones() as f32 + 20.,
         Page::Dock => 260.,
         Page::Lighting => 83.,
@@ -2705,28 +2996,28 @@ fn panel_height(page: Page, modules: u32, available: u32, choices: usize) -> f32
 
 fn accent(light: bool) -> [u8; 4] {
     if light {
-        [16, 185, 129, 255]
+        [217, 138, 43, 255]
     } else {
-        [16, 185, 129, 255]
+        [217, 138, 43, 255]
     }
 }
 
 fn accent_hi(light: bool) -> [u8; 4] {
     if light {
-        [16, 185, 129, 255]
+        [234, 178, 86, 255]
     } else {
-        [52, 211, 153, 255]
+        [244, 179, 80, 255]
     }
 }
 
 fn panel_text_formats(scale: f32) -> Result<([IDWriteTextFormat; 3], IDWriteTextFormat, IDWriteTextFormat)> {
     let fonts = [
-        popup::font(13., scale, DWRITE_FONT_WEIGHT_MEDIUM)?,
-        popup::font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
-        popup::font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+        popup::ui_font(12.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+        popup::ui_font(11., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
+        popup::ui_font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?,
     ];
-    let center = popup::font(12., scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
-    let right = popup::font(11.5, scale, DWRITE_FONT_WEIGHT_MEDIUM)?;
+    let center = popup::ui_font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+    let right = popup::ui_font(11.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
     unsafe {
         center.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         right.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
@@ -2958,10 +3249,288 @@ fn tactile_slider(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum OrbTone {
+    Neutral,
+    SystemBlue,
+    WarmGold,
+    SoftIndigo,
+    SoftDaylight,
+    SunsetAmber,
+}
+
+fn macos_card(
+    p: &Popup,
+    bounds: [f32; 4],
+    radius: f32,
+    hover: bool,
+    pressed: bool,
+    warm_progress: Option<f32>,
+) {
+    let px = p.rect(bounds);
+    let r = p.pixel(radius);
+    let (top_fill, bot_fill) = if p.light {
+        if pressed {
+            ([255, 255, 255, 198], [244, 247, 252, 186])
+        } else if hover {
+            ([255, 255, 255, 178], [246, 249, 254, 166])
+        } else {
+            ([255, 255, 255, 148], [244, 247, 252, 134])
+        }
+    } else if pressed {
+        ([232, 246, 240, 30], [232, 246, 240, 18])
+    } else if hover {
+        ([232, 246, 240, 22], [232, 246, 240, 12])
+    } else {
+        ([232, 246, 240, 15], [232, 246, 240, 7])
+    };
+    if let Ok(brush) = p.canvas.gradient(px[1], px[3], &[(0., top_fill), (1., bot_fill)]) {
+        p.canvas.fill_gradient(px, r, &brush);
+    } else {
+        p.tile(bounds, radius, top_fill);
+    }
+    if let Some(level) = warm_progress {
+        let glow_w = ((bounds[2] - bounds[0]) * level.clamp(0.18, 1.)).max(28.);
+        let glow_rect = p.rect([bounds[0], bounds[1], bounds[0] + glow_w, bounds[3]]);
+        let glow_stops = if p.light {
+            [(0., [255, 228, 158, 30]), (1., [255, 228, 158, 4])]
+        } else {
+            [(0., [255, 238, 192, 20]), (1., [255, 238, 192, 2])]
+        };
+        if let Ok(brush) = p.canvas.gradient_between(
+            [glow_rect[0], glow_rect[1]],
+            [glow_rect[2], glow_rect[1]],
+            &glow_stops,
+        ) {
+            p.canvas.fill_gradient(glow_rect, r, &brush);
+        }
+    }
+    let rim_stops = if p.light {
+        [(0., [255, 255, 255, 155]), (1., [0, 0, 0, 12])]
+    } else {
+        [(0., [243, 255, 249, if hover { 36 } else { 26 }]), (1., [230, 250, 240, 6])]
+    };
+    if let Ok(rim) = p.canvas.gradient(px[1], px[3], &rim_stops) {
+        p.canvas.outline(
+            [px[0] + 0.5, px[1] + 0.5, px[2] - 0.5, px[3] - 0.5],
+            (r - 0.5).max(0.),
+            1.,
+            &rim,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn macos_orb(
+    p: &Popup,
+    icons: &HashMap<&str, Glyph>,
+    icon: &str,
+    center: [f32; 2],
+    diameter: f32,
+    tone: OrbTone,
+    hover: bool,
+    pressed: bool,
+) {
+    let half = diameter * 0.5;
+    let bounds = [
+        center[0] - half,
+        center[1] - half,
+        center[0] + half,
+        center[1] + half,
+    ];
+    let px = p.rect(bounds);
+    let r = p.pixel(half);
+    let (top, bot, icon_color) = match tone {
+        OrbTone::Neutral => {
+            if p.light {
+                let a: u8 = if pressed { 30 } else if hover { 22 } else { 14 };
+                ([0, 0, 0, a], [0, 0, 0, a.saturating_sub(4)], [56, 62, 74, 240])
+            } else {
+                let a: u8 = if pressed { 36 } else if hover { 28 } else { 18 };
+                ([232, 246, 240, a], [232, 246, 240, a.saturating_sub(5)], [238, 244, 248, 205])
+            }
+        }
+        OrbTone::SystemBlue => {
+            let (t, b) = if pressed {
+                ([232, 238, 242, 230], [210, 218, 226, 218])
+            } else if hover {
+                ([252, 254, 255, 246], [236, 242, 246, 236])
+            } else {
+                ([244, 248, 250, 238], [224, 232, 238, 224])
+            };
+            (t, b, [16, 20, 26, 245])
+        }
+        OrbTone::WarmGold => {
+            let (t, b) = if pressed {
+                ([246, 232, 198, 236], [232, 208, 158, 224])
+            } else if hover {
+                ([255, 250, 232, 248], [248, 230, 186, 238])
+            } else {
+                ([255, 246, 222, 242], [244, 224, 176, 232])
+            };
+            (t, b, [28, 24, 16, 245])
+        }
+        OrbTone::SoftIndigo => (
+            [232, 246, 240, if pressed { 48 } else if hover { 42 } else { 34 }],
+            [232, 246, 240, if pressed { 30 } else if hover { 26 } else { 20 }],
+            if p.light { [28, 34, 42, 245] } else { [244, 248, 250, 245] },
+        ),
+        OrbTone::SoftDaylight => (
+            [255, 242, 204, if pressed { 58 } else if hover { 50 } else { 42 }],
+            [255, 242, 204, if pressed { 34 } else if hover { 30 } else { 24 }],
+            if p.light { [164, 118, 32, 245] } else { [255, 238, 192, 245] },
+        ),
+        OrbTone::SunsetAmber => {
+            let (t, b) = if pressed {
+                ([244, 224, 180, 224], [228, 200, 144, 212])
+            } else if hover {
+                ([255, 244, 212, 240], [246, 222, 168, 230])
+            } else {
+                ([255, 238, 196, 232], [240, 214, 158, 220])
+            };
+            (t, b, [28, 24, 16, 245])
+        }
+    };
+    if let Ok(brush) = p.canvas.gradient(px[1], px[3], &[(0., top), (1., bot)]) {
+        p.canvas.fill_gradient(px, r, &brush);
+    } else {
+        p.tile(bounds, half, top);
+    }
+    glyph(
+        icons,
+        icon,
+        p,
+        center,
+        if diameter >= 30. { 14. } else { 13. },
+        icon_color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_macos_expand_row(
+    p: &Popup,
+    icons: &HashMap<&str, Glyph>,
+    areas: &mut Vec<ClickArea>,
+    rect: [f32; 4],
+    icon_name: &str,
+    tone: OrbTone,
+    title: &str,
+    subtitle: &str,
+    title_font: &IDWriteTextFormat,
+    subtitle_font: &IDWriteTextFormat,
+    page_hit: Hit,
+    toggle_hit: Hit,
+    can_toggle: bool,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+) {
+    let shade = if p.light { 0 } else { 255 };
+    let cy = (rect[1] + rect[3]) * 0.5;
+    let cx = rect[0] + 24.;
+    let toggle_hover = can_toggle && hover == Some(toggle_hit);
+    let toggle_press = can_toggle && pressed == Some(toggle_hit);
+    let page_hover = hover == Some(page_hit);
+    let page_press = pressed == Some(page_hit);
+    if page_hover || page_press {
+        p.tile(
+            [rect[0] + 3., rect[1] + 3., rect[2] - 3., rect[3] - 3.],
+            11.,
+            [
+                shade,
+                shade,
+                shade,
+                if page_press {
+                    if p.light { 16 } else { 20 }
+                } else if p.light {
+                    9
+                } else {
+                    12
+                },
+            ],
+        );
+    }
+    macos_orb(
+        p,
+        icons,
+        icon_name,
+        [cx, cy],
+        30.,
+        tone,
+        toggle_hover,
+        toggle_press,
+    );
+    let text_l = rect[0] + 46.;
+    let text_r = rect[2] - 18.;
+    p.text(title, [text_l, cy - 16., text_r, cy + 1.], p.ink(), title_font);
+    p.text(
+        subtitle,
+        [text_l, cy + 1., text_r, cy + 15.],
+        p.muted(),
+        subtitle_font,
+    );
+    let chev_color = if page_hover {
+        p.ink()
+    } else if p.light {
+        [60, 68, 82, 110]
+    } else {
+        [255, 255, 255, 86]
+    };
+    glyph(
+        icons,
+        "Forward",
+        p,
+        [rect[2] - 11. + if page_hover { 1.4 } else { 0. }, cy],
+        7.5,
+        chev_color,
+    );
+    area(areas, rect, page_hit);
+    if can_toggle {
+        area(
+            areas,
+            [rect[0] + 6., rect[1] + 5., rect[0] + 42., rect[3] - 5.],
+            toggle_hit,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_macos_toggle_card(
+    p: &Popup,
+    icons: &HashMap<&str, Glyph>,
+    rect: [f32; 4],
+    radius: f32,
+    icon_name: &str,
+    tone: OrbTone,
+    title: &str,
+    subtitle: &str,
+    title_font: &IDWriteTextFormat,
+    subtitle_font: &IDWriteTextFormat,
+    hover: bool,
+    pressed: bool,
+) {
+    macos_card(p, rect, radius, hover, pressed, None);
+    let cy = (rect[1] + rect[3]) * 0.5;
+    let cx = rect[0] + 24.;
+    macos_orb(p, icons, icon_name, [cx, cy], 28., tone, hover, pressed);
+    p.text(
+        title,
+        [rect[0] + 45., cy - 16., rect[2] - 12., cy + 1.],
+        p.ink(),
+        title_font,
+    );
+    p.text(
+        subtitle,
+        [rect[0] + 45., cy + 1., rect[2] - 12., cy + 15.],
+        p.muted(),
+        subtitle_font,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_audio(
     icons: &HashMap<&str, Glyph>,
     p: &Popup,
+    label_font: &IDWriteTextFormat,
     font: &IDWriteTextFormat,
     areas: &mut Vec<ClickArea>,
     y: f32,
@@ -2971,76 +3540,195 @@ fn paint_audio(
     hover: Option<Hit>,
     pressed: Option<Hit>,
 ) -> Result<()> {
-    let center = y + 15.;
+    let shade = if p.light { 0 } else { 255 };
     let muted = volume.is_some_and(|volume| volume.muted);
-    let mute_rect = [20., center - 15., 50., center + 15.];
-    icon_button(p, mute_rect, hover == Some(Hit::Mute), pressed == Some(Hit::Mute));
-    glyph(
-        icons,
-        if muted { "Muted" } else { "Volume" },
-        p,
-        [35., center],
-        14.,
-        if muted {
-            [239, 98, 98, 235]
-        } else {
-            p.ink()
-        },
+    let level = volume.map_or(0., |volume| volume.level).clamp(0., 1.);
+    let coral = [255, 96, 96, 245];
+
+    // Header: clean "声音" label on left, borderless "38% ›" on right
+    p.text(
+        if muted { "声音 · 已静音" } else { "声音" },
+        [LEFT + 14., y + 8., LEFT + 140., y + 27.],
+        if muted { coral } else { p.ink() },
+        label_font,
     );
-    let audio_btn = [RIGHT - 28., center - 14., RIGHT - 2., center + 14.];
-    icon_button(
-        p,
-        audio_btn,
-        hover == Some(Hit::Page(Page::Audio)),
-        pressed == Some(Hit::Page(Page::Audio)),
-    );
-    glyph(
-        icons,
-        "Forward",
-        p,
-        [RIGHT - 15., center],
-        8.,
-        if hover == Some(Hit::Page(Page::Audio)) {
-            p.ink()
-        } else {
-            p.muted()
-        },
-    );
-    let level = volume.map_or(0., |volume| volume.level);
-    tactile_slider(
-        p,
-        VOLUME_LEFT,
-        VOLUME_RIGHT,
-        center,
-        level,
-        hover_anim,
-        dragging,
-        muted,
-    )?;
+    let audio_btn = [RIGHT - 58., y + 6., RIGHT - 8., y + 28.];
+    let audio_hover = hover == Some(Hit::Page(Page::Audio));
+    let audio_press = pressed == Some(Hit::Page(Page::Audio));
+    if audio_hover || audio_press {
+        p.tile(
+            audio_btn,
+            8.,
+            [
+                shade,
+                shade,
+                shade,
+                if audio_press { 24 } else { 14 },
+            ],
+        );
+    }
     let readout = volume.map_or_else(
         || "—".into(),
         |volume| format!("{:.0}%", volume.level * 100.),
     );
     p.text(
         &readout,
-        [VOLUME_RIGHT + 6., y, RIGHT - 30., y + 30.],
-        if dragging || hover_anim > 0.1 {
+        [RIGHT - 56., y + 6., RIGHT - 21., y + 28.],
+        if dragging || hover_anim > 0.1 || audio_hover {
             p.ink()
         } else {
             p.muted()
         },
         font,
     );
+    glyph(
+        icons,
+        "Forward",
+        p,
+        [RIGHT - 14. + if audio_hover { 1.2 } else { 0. }, y + 17.],
+        7.5,
+        if audio_hover {
+            p.ink()
+        } else if p.light {
+            [60, 68, 82, 110]
+        } else {
+            [255, 255, 255, 86]
+        },
+    );
+
+    // Bottom row: dedicated mute speaker button on left + sculpted macOS slider
+    let bar_top = y + 35.;
+    let bar_bottom = y + 55.;
+    let bar_h = bar_bottom - bar_top;
+    let bar_mid = (bar_top + bar_bottom) * 0.5;
+    let bar_radius = bar_h * 0.5;
+
+    let mute_rect = [LEFT + 8., bar_mid - 13., LEFT + 34., bar_mid + 13.];
+    let mute_hover = hover == Some(Hit::Mute);
+    let mute_press = pressed == Some(Hit::Mute);
+    if mute_hover || mute_press {
+        p.tile(
+            mute_rect,
+            13.,
+            [shade, shade, shade, if mute_press { 28 } else { 18 }],
+        );
+    }
+    glyph(
+        icons,
+        if muted { "Muted" } else { "Volume" },
+        p,
+        [LEFT + 21., bar_mid],
+        14.,
+        if muted {
+            coral
+        } else if mute_hover {
+            p.ink()
+        } else {
+            p.muted()
+        },
+    );
+
+    let track_rect = [VOLUME_LEFT, bar_top, VOLUME_RIGHT, bar_bottom];
+    p.tile(
+        track_rect,
+        bar_radius,
+        if p.light { [0, 0, 0, 20] } else { [0, 0, 0, 58] },
+    );
+    let px_track = p.rect(track_rect);
+    if let Ok(rim) = p.canvas.gradient(
+        px_track[1],
+        px_track[3],
+        &[
+            (0., [0, 0, 0, if p.light { 16 } else { 32 }]),
+            (1., [255, 255, 255, if p.light { 120 } else { 20 }]),
+        ],
+    ) {
+        p.canvas.outline(
+            [
+                px_track[0] + 0.5,
+                px_track[1] + 0.5,
+                px_track[2] - 0.5,
+                px_track[3] - 0.5,
+            ],
+            (p.pixel(bar_radius) - 0.5).max(0.),
+            1.,
+            &rim,
+        );
+    }
+
+    let fill_w = bar_h + level * (VOLUME_RIGHT - VOLUME_LEFT - bar_h);
+    let fill_right = (VOLUME_LEFT + fill_w).min(VOLUME_RIGHT);
+    let fill_rect = [VOLUME_LEFT, bar_top, fill_right, bar_bottom];
+    let px_fill = p.rect(fill_rect);
+    if muted {
+        p.tile(fill_rect, bar_radius, [238, 92, 92, 232]);
+    } else {
+        let stops = if p.light {
+            if dragging || hover_anim > 0.1 {
+                [(0., [52, 60, 72, 245]), (1., [32, 38, 48, 238])]
+            } else {
+                [(0., [42, 48, 58, 236]), (1., [26, 30, 38, 228])]
+            }
+        } else if dragging || hover_anim > 0.1 {
+            [(0., [252, 254, 255, 250]), (1., [234, 242, 246, 242])]
+        } else {
+            [(0., [244, 248, 250, 238]), (1., [224, 232, 238, 224])]
+        };
+        if let Ok(brush) = p.canvas.gradient(px_fill[1], px_fill[3], &stops) {
+            p.canvas.fill_gradient(px_fill, p.pixel(bar_radius), &brush);
+        } else {
+            p.tile(fill_rect, bar_radius, stops[0].1);
+        }
+    }
+    // Subtle sculpted circular endcap shadow on right end of fill
+    let cap_x = fill_right - bar_radius;
+    p.tile(
+        [
+            cap_x - bar_radius + 1.5,
+            bar_top + 1.5,
+            cap_x + bar_radius - 1.5,
+            bar_bottom - 1.5,
+        ],
+        bar_radius - 1.5,
+        if muted {
+            [255, 136, 136, 70]
+        } else {
+            [255, 255, 255, if dragging || hover_anim > 0.1 { 255 } else { 220 }]
+        },
+    );
+
     if volume.is_some() {
         area(areas, mute_rect, Hit::Mute);
         area(
             areas,
-            [VOLUME_LEFT - 6., y - 4., VOLUME_RIGHT + 6., y + 34.],
+            [VOLUME_LEFT - 4., bar_top - 6., VOLUME_RIGHT + 4., bar_bottom + 6.],
             Hit::Volume,
         );
     }
     area(areas, audio_btn, Hit::Page(Page::Audio));
     Ok(())
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn overview_height_matches_compact_grouped_layout() {
+        let available = available_modules(true);
+        assert_eq!(
+            overview_height(203, available, true),
+            OVERVIEW_PAD + 114. + OVERVIEW_GAP + 50. + OVERVIEW_GAP + 68. + OVERVIEW_PAD
+        );
+        assert_eq!(
+            overview_height(75, available, false),
+            OVERVIEW_PAD + 114. + OVERVIEW_GAP + 50. + OVERVIEW_GAP + 68. + OVERVIEW_PAD
+        );
+        assert_eq!(
+            overview_height(0, available, false),
+            OVERVIEW_PAD + 50. + OVERVIEW_GAP + 50. + OVERVIEW_PAD
+        );
+    }
 }
 
 fn slider(p: &Popup, left: f32, right: f32, y: f32, progress: f32) {

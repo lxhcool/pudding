@@ -87,11 +87,11 @@ pub fn pin_files(
                 && !settings
                     .pins
                     .iter()
-                    .any(|pin| pin.background && pin.id.eq_ignore_ascii_case(&app.id))
+                    .any(|pin| pin.background && crate::shell::identity::same_app_pin(pin, &app))
             {
                 if let Some(old) = section
                     .iter()
-                    .position(|pin| pin.id.eq_ignore_ascii_case(&app.id))
+                    .position(|pin| crate::shell::identity::same_app_pin(pin, &app))
                 {
                     app = section.remove(old);
                     app.in_tray = false;
@@ -189,15 +189,16 @@ fn from_file(path: &Path, tiles: &[Tile]) -> Option<App> {
     };
     if let Some(target) = target {
         let target = target.to_str()?;
-        let id = tiles
-            .iter()
-            .find(|tile| {
-                tile.app
-                    .image_path
-                    .as_ref()
-                    .is_some_and(|image| image.eq_ignore_ascii_case(target))
-            })
-            .map_or(target, |tile| &tile.app.id);
+        // Several registered profiles can share an executable. Never borrow
+        // an arbitrary profile ID when adding an independent launcher.
+        let mut owners = tiles.iter().filter(|tile| {
+            crate::shell::identity::image(&tile.app)
+                .is_some_and(|image| crate::shell::identity::same_image(image, target))
+        });
+        let id = match (owners.next(), owners.next()) {
+            (Some(tile), None) => &tile.app.id,
+            _ => target,
+        };
         Some(App {
             id: id.into(),
             name: name.into(),
@@ -218,7 +219,7 @@ fn shortcut_target(path: &Path) -> Option<PathBuf> {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = link.cast().ok()?;
         file.Load(PCWSTR(path.as_ptr()), STGM_READ).ok()?;
-        let mut arguments = [0u16; 2];
+        let mut arguments = vec![0u16; 32768];
         link.GetArguments(&mut arguments).ok()?;
         if arguments[0] != 0 {
             return None;

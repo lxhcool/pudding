@@ -11,11 +11,11 @@ impl Paint<'_> {
         tool: Tool,
         on: bool,
     ) {
-        self.text(label, [x + 20., y, r - 78., y + 48.], 2, self.c.text);
+        self.text(label, [x + 20., y, r - 78., y + 48.], 0, self.c.text);
         self.switch(r - 62., y + 24., on, Hit::Tool(tool), true);
     }
     pub(super) fn pair(&mut self, x: f32, r: f32, y: f32, label: &str, options: [(&str, Tool); 2]) {
-        self.text(label, [x + 20., y, r - 230., y + 54.], 2, self.c.text);
+        self.text(label, [x + 20., y, r - 230., y + 54.], 0, self.c.text);
         for (i, (title, action)) in options.into_iter().enumerate() {
             let l = r - 224. + i as f32 * 106.;
             self.button(
@@ -32,7 +32,7 @@ impl Paint<'_> {
         let c = p.workspace;
         let welcome = model.settings.welcome;
         let h = if welcome { 126. } else { 0. };
-        let mut y = y - self.page_scroll(y + 503. + h);
+        let mut y = y - self.page_scroll(y + 599. + h);
         if welcome {
             self.card([x, y, r, y + 112.]);
             self.text(
@@ -63,12 +63,12 @@ impl Paint<'_> {
             );
             y += h;
         }
-        self.text("桌面集成", [x + 2., y, r, y + 22.], 1, self.c.muted);
-        self.card([x, y + 29., r, y + 245.]);
+        self.text("桌面集成", [x + 2., y, r, y + 22.], 6, self.c.quiet);
+        self.card([x, y + 29., r, y + 341.]);
         self.text(
             "隐藏 Windows 任务栏",
             [x + 20., y + 38., r - 80., y + 64.],
-            2,
+            0,
             self.c.text,
         );
         self.text(
@@ -82,14 +82,28 @@ impl Paint<'_> {
         self.text(
             "显示通知图标",
             [x + 20., y + 94., r - 80., y + 142.],
-            2,
+            0,
             self.c.text,
         );
         self.switch(r - 62., y + 118., p.show_notification_bell, Hit::Bell, true);
+        self.text(
+            "显示回收站",
+            [x + 20., y + 142., r - 80., y + 190.],
+            0,
+            self.c.text,
+        );
+        self.switch(r - 62., y + 166., p.show_recycle_bin, Hit::RecycleBin, true);
+        self.text(
+            "显示音乐播放器",
+            [x + 20., y + 190., r - 80., y + 238.],
+            0,
+            self.c.text,
+        );
+        self.switch(r - 62., y + 214., p.show_music_player, Hit::MusicPlayer, true);
         self.setting_row(
             x,
             r,
-            y + 142.,
+            y + 238.,
             "自动隐藏 Dock",
             Tool::Auto,
             p.auto_hide_dock,
@@ -97,17 +111,17 @@ impl Paint<'_> {
         self.setting_row(
             x,
             r,
-            y + 190.,
+            y + 286.,
             "窗口遮挡时智能隐藏",
             Tool::Smart,
             p.smart_hide_dock,
         );
-        self.text("多显示器", [x + 2., y + 262., r, y + 284.], 1, self.c.muted);
-        self.card([x, y + 292., r, y + 442.]);
+        self.text("多显示器", [x + 2., y + 358., r, y + 380.], 6, self.c.quiet);
+        self.card([x, y + 388., r, y + 538.]);
         self.setting_row(
             x,
             r,
-            y + 294.,
+            y + 390.,
             "跟随鼠标所在屏幕",
             Tool::Follow,
             p.follow_cursor_monitor,
@@ -115,15 +129,15 @@ impl Paint<'_> {
         self.setting_row(
             x,
             r,
-            y + 342.,
+            y + 438.,
             "每块屏幕都显示 Dock",
             Tool::Mirrors,
             c.mirrors,
         );
         self.text(
             "固定到显示器",
-            [x + 20., y + 390., r - 182., y + 438.],
-            2,
+            [x + 20., y + 486., r - 182., y + 534.],
+            0,
             self.c.text,
         );
         let label = if c.monitor == 0 {
@@ -133,25 +147,25 @@ impl Paint<'_> {
         };
         self.button(
             &label,
-            [r - 160., y + 398., r - 20., y + 430.],
+            [r - 160., y + 494., r - 20., y + 526.],
             Hit::Tool(Tool::Monitor),
             !p.follow_cursor_monitor && !c.mirrors,
             false,
         );
-        self.card([x, y + 458., r, y + 510.]);
+        self.card([x, y + 554., r, y + 606.]);
         self.text(
             "随 Windows 登录启动",
-            [x + 20., y + 458., r - 80., y + 510.],
-            2,
+            [x + 20., y + 554., r - 80., y + 606.],
+            0,
             self.c.text,
         );
-        self.switch(r - 62., y + 484., model.startup, Hit::Startup, true);
+        self.switch(r - 62., y + 580., model.startup, Hit::Startup, true);
     }
 
     pub(super) fn modules(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>) {
         let c = model.settings.preferences.workspace;
-        let start = y - self.page_scroll(y + 680.);
-        self.card([x, start, r, start + 104.]);
+        let start = y - self.page_scroll(y + 340.);
+        self.card([x, start, r, start + 54.]);
         self.setting_row(
             x,
             r,
@@ -160,112 +174,18 @@ impl Paint<'_> {
             Tool::SearchButton,
             c.contains(crate::workspace::Module::Search),
         );
-        self.tile(
-            [x + 20., start + 52., r - 20., start + 53.],
-            0.,
-            self.c.divider,
-        );
-        self.setting_row(
-            x,
-            r,
-            start + 53.,
-            "在 Dock 显示快捷工具按钮",
-            Tool::Button,
-            c.button,
-        );
-        let y = start + 122.;
-        self.text(
-            "弹窗内容  ·  拖动调整顺序",
-            [x + 2., y, r, y + 22.],
-            1,
-            self.c.quiet,
-        );
-        self.card([x, y + 30., r, y + 284.]);
-        let rows: Vec<_> = c.popup_slots().collect();
-        for (row, &(i, slot)) in rows.iter().enumerate() {
-            let t = y + 32. + row as f32 * 50.;
-            let bounds = [x + 9., t + 4., r - 164., t + 46.];
-            let handle = Hit::Reorder(i);
-            let moving = matches!(self.state.pressed, Some(Hit::Reorder(_)));
-            if self.active(handle) {
-                self.tile(
-                    bounds,
-                    6.,
-                    if moving {
-                        self.c.accent_soft
-                    } else {
-                        self.c.hover
-                    },
-                );
-            }
-            if row > 0 {
-                self.tile([x + 20., t - 0.5, r - 20., t + 0.5], 0., self.c.divider);
-            }
-            for dy in [-3., 2.] {
-                self.tile(
-                    [x + 20., t + 25. + dy, x + 32., t + 26.5 + dy],
-                    0.75,
-                    self.c.quiet,
-                );
-            }
-            self.text(
-                slot.kind.name(),
-                [x + 42., t, r - 164., t + 50.],
-                2,
-                self.c.text,
-            );
-            self.hit(handle, bounds, true);
-            for (offset, label, action, enabled, w) in [
-                (
-                    155.,
-                    "↑",
-                    Tool::Move(i, rows[row.saturating_sub(1)].0),
-                    row > 0,
-                    32.,
-                ),
-                (
-                    117.,
-                    "↓",
-                    Tool::Move(i, rows[(row + 1).min(rows.len() - 1)].0),
-                    row + 1 < rows.len(),
-                    32.,
-                ),
-            ] {
-                let l = r - offset;
-                let target = Hit::Tool(action);
-                let b = [l, t + 10., l + w, t + 40.];
-                if self.active(target) {
-                    self.tile(b, 6., self.c.hover);
-                }
-                self.center(
-                    label,
-                    b,
-                    2,
-                    if enabled { self.c.quiet } else { self.c.border },
-                );
-                self.hit(target, b, enabled);
-                self.focus(target, b);
-            }
-            self.switch(
-                r - 62.,
-                t + 25.,
-                slot.enabled,
-                Hit::Tool(Tool::Toggle(i)),
-                true,
-            );
-        }
-        let y = y - 50.;
+        let y = start + 74.;
         self.text(
             "搜索与内容",
-            [x + 2., y + 350., r, y + 372.],
-            1,
-            self.c.muted,
+            [x + 2., y, r, y + 22.],
+            6,
+            self.c.quiet,
         );
-        self.card([x, y + 380., r, y + 604.]);
+        self.card([x, y + 30., r, y + 254.]);
         self.text(
             "全局搜索快捷键",
-            [x + 20., y + 386., r - 220., y + 434.],
-            2,
+            [x + 20., y + 36., r - 220., y + 84.],
+            0,
             self.c.text,
         );
         let key = key_label(c.hotkey).unwrap_or_default();
@@ -275,7 +195,7 @@ impl Paint<'_> {
             } else {
                 &key
             },
-            [r - 210., y + 394., r - 20., y + 426.],
+            [r - 210., y + 44., r - 20., y + 76.],
             Hit::Tool(Tool::Hotkey),
             true,
             self.state.recording,
@@ -283,7 +203,7 @@ impl Paint<'_> {
         if self.state.recording {
             self.text(
                 "Esc 取消 · 退格清除",
-                [x + 170., y + 386., r - 220., y + 434.],
+                [x + 170., y + 36., r - 220., y + 84.],
                 1,
                 self.c.quiet,
             );
@@ -291,7 +211,7 @@ impl Paint<'_> {
         self.setting_row(
             x,
             r,
-            y + 435.,
+            y + 85.,
             "优先使用 Everything（需要 es.exe）",
             Tool::Everything,
             c.everything,
@@ -299,7 +219,7 @@ impl Paint<'_> {
         self.setting_row(
             x,
             r,
-            y + 484.,
+            y + 134.,
             "性能监控显示 NVIDIA 显卡温度",
             Tool::Gpu,
             c.gpu,
@@ -307,11 +227,11 @@ impl Paint<'_> {
         self.pair(
             x,
             r,
-            y + 534.,
+            y + 184.,
             "文字区内容",
             [
                 (TEXT[c.text as usize], Tool::Text),
-                ("编辑待办", Tool::Edit),
+                ("编辑待办", Tool::Configure(crate::desktop_clock::layout::Widget::Task)),
             ],
         );
     }
@@ -319,7 +239,7 @@ impl Paint<'_> {
     pub(super) fn tools(&mut self, x: f32, r: f32, y: f32, model: &Model<'_>) {
         let c = model.settings.preferences.workspace;
         let y = y - self.page_scroll(y + 570.);
-        self.text("场景模式", [x + 2., y, r, y + 22.], 1, self.c.muted);
+        self.text("场景模式", [x + 2., y, r, y + 22.], 6, self.c.quiet);
         self.card([x, y + 30., r, y + 326.]);
         let w = (r - x - 32.) / 5.;
         for (i, name) in SCENE.iter().enumerate() {
@@ -369,7 +289,7 @@ impl Paint<'_> {
             r,
             y + 346.,
             "场景与内容",
-            [("输出设备", Tool::Edit), ("快捷工具", Tool::ShowModules)],
+            [("输出设备", Tool::Output), ("快捷工具", Tool::ShowModules)],
         );
         self.pair(
             x,

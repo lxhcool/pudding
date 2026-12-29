@@ -1,5 +1,7 @@
+pub mod launcher;
 pub mod board;
 pub mod cards;
+pub mod inline_edit;
 pub mod layout;
 use crate::{
     desktop::Window,
@@ -10,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, SYSTEMTIME, WPARAM},
-        Graphics::Gdi::ScreenToClient,
+        Foundation::{HINSTANCE, HWND, POINT, RECT, SYSTEMTIME},
         System::SystemInformation::GetLocalTime,
         UI::WindowsAndMessaging::*,
     },
@@ -222,11 +223,6 @@ pub fn draw(canvas: &Drawing, x: f32, y: f32, unit: f32, clock: SYSTEMTIME) -> R
 
 pub const WIDTH: f32 = 29.;
 pub const HEIGHT: f32 = 16.;
-#[derive(Clone, Copy, PartialEq)]
-struct Host {
-    parent: HWND,
-    after: HWND,
-}
 
 #[cfg(test)]
 mod tests {
@@ -253,7 +249,9 @@ mod tests {
     }
 }
 
-fn desktop_host(shell_request: &mut HWND, screen: RECT) -> Option<Host> {
+// Only use Explorer as a Z-order reference. A cross-process layered child can
+// still receive mouse events when its parent never composites its pixels.
+fn desktop_anchor() -> Option<HWND> {
     unsafe {
         let shell_window = GetShellWindow();
         let pid = shell::window_owner(shell_window);
@@ -261,63 +259,18 @@ fn desktop_host(shell_request: &mut HWND, screen: RECT) -> Option<Host> {
             return None;
         }
         let view = |h| FindWindowExW(Some(h), None, w!("SHELLDLL_DefView"), None).ok();
-        let mut root = shell_window;
-        let icons = if let Some(v) = view(root) {
-            v
-        } else {
-            let mut next = None;
-            loop {
-                root = FindWindowExW(None, next, w!("WorkerW"), None).ok()?;
-                if shell::window_owner(root) == pid
-                    && let Some(v) = view(root)
-                {
-                    break v;
-                }
-                next = Some(root);
+        if view(shell_window).is_some() {
+            return Some(shell_window);
+        }
+        let mut next = None;
+        while let Ok(worker) = FindWindowExW(None, next, w!("WorkerW"), None) {
+            if shell::window_owner(worker) == pid && view(worker).is_some() {
+                return Some(worker);
             }
-        };
-        // Raised desktop: wallpaper and icons are sibling children of Progman.
-        if FindWindowExW(Some(root), None, w!("WorkerW"), None).is_ok() {
-            return Some(Host {
-                parent: root,
-                after: icons,
-            });
+            next = Some(worker);
         }
-        // Classic desktop: the wallpaper has a separate Explorer window below the icon host.
-        let mut after = Some(root);
-        while let Ok(worker) = FindWindowExW(None, after, w!("WorkerW"), None) {
-            let mut r = RECT::default();
-            if IsWindowVisible(worker).as_bool()
-                && shell::window_owner(worker) == pid
-                && GetWindowRect(worker, &mut r).is_ok()
-                && r.left <= screen.left
-                && r.top <= screen.top
-                && r.right >= screen.right
-                && r.bottom >= screen.bottom
-            {
-                return Some(Host {
-                    parent: worker,
-                    after: HWND_TOP,
-                });
-            }
-            after = Some(worker);
-        }
-        if *shell_request != shell_window {
-            *shell_request = shell_window;
-            // Ask Explorer to create its wallpaper layer if no wallpaper app has done so.
-            let _ = SendMessageTimeoutW(
-                shell_window,
-                0x052c,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG,
-                120,
-                None,
-            );
-        }
-        Some(Host {
-            parent: root,
-            after: icons,
-        })
+        // Some shell layouts hide the icon view or put it in another process.
+        // A top-level widget only needs the shell window as a reference.
+        Some(shell_window)
     }
 }

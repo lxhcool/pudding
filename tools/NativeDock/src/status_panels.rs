@@ -76,6 +76,7 @@ pub(crate) mod tools;
 pub struct Panel {
     content:tools::Content,
     symbols:Option<tools::Symbols>,
+    dock_tint: [u8; 4],
     popup: Popup,
     anchor: POINT,
     work: RECT,
@@ -223,13 +224,16 @@ impl Panel {
     ) -> Result<Self> {
         let today = unsafe { GetLocalTime() };
         let (width, height, title) = match kind {
-            Kind::Tools => (328., content.height(), w!("Pudding Quick Tools")),
+            Kind::Tools => (336., content.height(), w!("Pudding Quick Tools")),
             Kind::Calendar => (328., 371., w!("Pudding Rust Calendar")),
             Kind::Notices => (328., 96., w!("Pudding Rust Notifications")),
         };
         let scale = scale.min(((work.right - work.left) as f32 - 16. * scale) / width);
         let scale=if kind==Kind::Tools{scale.min(((anchor.y-work.top-8) as f32/height).max(0.25))}else{scale};
         let mut popup = Popup::new(instance, title, width, height, scale, Some(tint))?;
+        if kind == Kind::Tools {
+            popup.set_frameless(true);
+        }
         popup.place_above(anchor, work, true);
         let center = |size, weight| -> Result<IDWriteTextFormat> {
             let format = popup::font(size, scale, weight)?;
@@ -240,6 +244,7 @@ impl Panel {
         };
         let mut panel = Self {
             symbols:if kind==Kind::Tools {Some(tools::Symbols::new(&popup)?)}else{None},content,
+            dock_tint: tint,
             popup,
             anchor,
             work,
@@ -635,6 +640,7 @@ impl Panel {
 
     fn paint(&mut self) -> Result<()> {
         self.rows.clear();
+        self.popup.set_frameless(self.kind == Kind::Tools);
         self.popup.surface()?;
         if self.kind==Kind::Tools{return self.paint_tools()}
         let p = &self.popup;
@@ -714,10 +720,6 @@ impl Panel {
             p.tile([18., y, 309., y + 1.], 0., [shade, shade, shade, 24]);
             let today = [15., y + 7., 62., y + 34.];
             let notices = [266., y + 7., 313., y + 34.];
-            if self.content.config.has_tools(){
-                let b=[126.,y+7.,202.,y+34.];
-                button(Hit::Tools,b,false);p.text("快捷工具",b,p.ink(),number);self.rows.push((b,Hit::Tools));
-            }
             button(Hit::Today, today, false);
             button(Hit::Notices, notices, false);
             p.text("今天", today, p.ink(), number);
@@ -1101,7 +1103,7 @@ fn days(year: u16, month: u16) -> u32 {
     }
 }
 
-fn lunar_date(date: SYSTEMTIME) -> Option<String> {
+pub(crate) fn lunar_date(date: SYSTEMTIME) -> Option<String> {
     let mut value = FILETIME::default();
     let date = SYSTEMTIME {
         wHour: 12,

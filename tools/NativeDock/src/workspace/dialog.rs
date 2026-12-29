@@ -13,7 +13,6 @@ use std::{
 pub fn open(
     tool: Tool,
     root: &Path,
-    light: bool,
     anchor: windows::Win32::Foundation::POINT,
     work: windows::Win32::Foundation::RECT,
     scale: f64,
@@ -21,7 +20,8 @@ pub fn open(
     let mode = match tool {
         Tool::Clipboard => "clipboard",
         Tool::Shelf => "shelf",
-        _ => "edit",
+        Tool::Output => "output",
+        _ => return Err(io::Error::other("not a secondary tool")),
     };
     let mut packed = GzEncoder::new(Vec::new(), Compression::fast());
     packed.write_all(include_bytes!("dialog.ps1"))?;
@@ -34,7 +34,7 @@ pub fn open(
             .collect::<Vec<_>>(),
     );
     std::fs::create_dir_all(root)?;
-    let outputs: Vec<_> = if tool == Tool::Edit {
+    let outputs: Vec<_> = if tool == Tool::Output {
         crate::quick_devices::audio_outputs()
             .unwrap_or_default()
             .into_iter()
@@ -70,7 +70,6 @@ pub fn open(
         .env("PUDDING_SCRIPT", data)
         .env("PUDDING_ROOT", root)
         .env("PUDDING_TOOL", mode)
-        .env("PUDDING_LIGHT", if light { "1" } else { "0" })
         .env("PUDDING_OUTPUTS", serde_json::to_string(&outputs)?)
         .creation_flags(0x08000000)
         .spawn()?;

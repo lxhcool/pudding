@@ -15,7 +15,7 @@ use windows::{
     },
     Foundation::IPropertyValue,
     Win32::{
-        Foundation::{ERROR_SUCCESS, HANDLE, PROPERTYKEY},
+        Foundation::{ERROR_SUCCESS, HANDLE, LPARAM, PROPERTYKEY, WPARAM},
         Media::{
             Audio::{Endpoints::IAudioEndpointVolume, *},
             KernelStreaming::{
@@ -30,6 +30,9 @@ use windows::{
             },
             Registry::*,
             SystemInformation::GetSystemTimeAsFileTime,
+        },
+        UI::WindowsAndMessaging::{
+            HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
         },
     },
     core::{
@@ -1020,6 +1023,73 @@ pub fn set_night_light(enabled: bool) -> bool {
         let result = RegSetValueExW(key, w!("Data"), None, REG_BINARY, Some(&bytes));
         let _ = RegCloseKey(key);
         result == ERROR_SUCCESS && night_light() == Some(enabled)
+    }
+}
+
+const PERSONALIZE_KEY: PCWSTR =
+    w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+
+pub fn system_dark_mode() -> Option<bool> {
+    let mut light = 1u32;
+    let mut len = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE_KEY,
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast()),
+            Some(&mut len),
+        )
+    };
+    (status == ERROR_SUCCESS).then_some(light == 0)
+}
+
+pub fn set_system_dark_mode(dark: bool) -> bool {
+    let value: u32 = u32::from(!dark);
+    let bytes = value.to_le_bytes();
+    let mut key = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PERSONALIZE_KEY,
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let r1 = RegSetValueExW(
+            key,
+            w!("AppsUseLightTheme"),
+            None,
+            REG_DWORD,
+            Some(&bytes),
+        );
+        let r2 = RegSetValueExW(
+            key,
+            w!("SystemUsesLightTheme"),
+            None,
+            REG_DWORD,
+            Some(&bytes),
+        );
+        let _ = RegCloseKey(key);
+        if r1 != ERROR_SUCCESS && r2 != ERROR_SUCCESS {
+            return false;
+        }
+        let param = w!("ImmersiveColorSet");
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(param.as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            None,
+        );
+        system_dark_mode() == Some(dark)
     }
 }
 

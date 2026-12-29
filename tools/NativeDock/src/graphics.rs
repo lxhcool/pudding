@@ -37,7 +37,7 @@ use windows::{
     },
     core::{Interface, Result, w},
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Vector2, Vector3};
 
 pub struct IconPixels {
     pub width: u32,
@@ -66,6 +66,21 @@ pub struct DockArtwork {
     levels: Vec<(u32, ID2D1Bitmap)>,
 }
 
+#[test]
+fn dock_cache_stops_at_first_level_covering_maximum_hover() {
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.unwrap();
+    {
+        let drawing = Drawing::new(64, 64).unwrap();
+        for (dpi, expected) in [(1., 84), (1.25, 112), (1.5, 128), (2., 192), (3., 256)] {
+            let art = drawing.dock_brand(dpi).unwrap();
+            assert_eq!(art.levels.last().unwrap().0, expected);
+            assert!(art.levels.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        }
+    }
+    unsafe { RoUninitialize() };
+}
+
 pub struct CroppedIcon {
     pub bitmap: ID2D1Bitmap,
     pub ink_area: f32,
@@ -76,6 +91,7 @@ pub struct Glass {
     root: ContainerVisual,
     rounded: CompositionRoundedRectangleGeometry,
     tint: CompositionColorBrush,
+    multi: std::cell::Cell<bool>,
 }
 
 thread_local! {
@@ -165,6 +181,7 @@ impl Glass {
             root,
             rounded,
             tint: tint_brush,
+            multi: std::cell::Cell::new(false),
         })
     }
 
@@ -185,7 +202,73 @@ impl Glass {
             R: r,
             G: g,
             B: b,
-        })
+        })?;
+        if self.multi.replace(false) {
+            let compositor = compositor()?;
+            let children = self.root.Children()?;
+            children.RemoveAll()?;
+            self.root
+                .SetClip(&compositor.CreateGeometricClipWithGeometry(&self.rounded)?)?;
+            let glass = compositor.CreateSpriteVisual()?;
+            glass.SetRelativeSizeAdjustment(Vector2 { X: 1., Y: 1. })?;
+            glass.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+            children.InsertAtBottom(&glass)?;
+            let tint = compositor.CreateSpriteVisual()?;
+            tint.SetRelativeSizeAdjustment(Vector2 { X: 1., Y: 1. })?;
+            tint.SetBrush(&self.tint)?;
+            children.InsertAtTop(&tint)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_cards(
+        &self,
+        width: i32,
+        height: i32,
+        cards: &[([f32; 4], f32)],
+        rgba: [u8; 4],
+    ) -> Result<()> {
+        let compositor = compositor()?;
+        self.root.SetSize(Vector2 {
+            X: width as f32,
+            Y: height as f32,
+        })?;
+        let [r, g, b, a] = rgba;
+        self.tint.SetColor(Color {
+            A: a,
+            R: r,
+            G: g,
+            B: b,
+        })?;
+        self.root.SetClip(None)?;
+        let children = self.root.Children()?;
+        children.RemoveAll()?;
+        let backdrop_brush = compositor.CreateHostBackdropBrush()?;
+        for &([l, t, right, bottom], radius) in cards {
+            let w = (right - l).max(1.);
+            let h = (bottom - t).max(1.);
+            let container = compositor.CreateContainerVisual()?;
+            container.SetOffset(Vector3 { X: l, Y: t, Z: 0. })?;
+            container.SetSize(Vector2 { X: w, Y: h })?;
+            let geom = compositor.CreateRoundedRectangleGeometry()?;
+            geom.SetSize(Vector2 { X: w, Y: h })?;
+            geom.SetCornerRadius(Vector2 {
+                X: radius,
+                Y: radius,
+            })?;
+            container.SetClip(&compositor.CreateGeometricClipWithGeometry(&geom)?)?;
+            let glass = compositor.CreateSpriteVisual()?;
+            glass.SetRelativeSizeAdjustment(Vector2 { X: 1., Y: 1. })?;
+            glass.SetBrush(&backdrop_brush)?;
+            container.Children()?.InsertAtBottom(&glass)?;
+            let tint = compositor.CreateSpriteVisual()?;
+            tint.SetRelativeSizeAdjustment(Vector2 { X: 1., Y: 1. })?;
+            tint.SetBrush(&self.tint)?;
+            container.Children()?.InsertAtTop(&tint)?;
+            children.InsertAtTop(&container)?;
+        }
+        self.multi.set(true);
+        Ok(())
     }
 
     pub fn set_opacity(&self, opacity: f32) -> Result<()> {
@@ -212,6 +295,73 @@ fn image_converter(bytes: &[u8]) -> Result<(IWICImagingFactory, IWICFormatConver
         )?;
         Ok((factory, converter))
     }
+}
+
+// Cache small, device-independent copies. Each desktop tile owns its own D2D
+// render target, so brushes and ID2D1Bitmap cannot be shared with the gallery.
+fn square_thumbnail(bytes: &[u8]) -> Result<IconPixels> {
+    let (factory, source) = image_converter(bytes)?;
+    unsafe {
+        let (mut w, mut h) = (0, 0);
+        source.GetSize(&mut w, &mut h)?;
+        if w == 0 || h == 0 || w.saturating_mul(h) > 48_000_000 {
+            return Err(E_INVALIDARG.into());
+        }
+        let side = w.min(h);
+        let crop = factory.CreateBitmapClipper()?;
+        crop.Initialize(&source, &WICRect {
+            X: ((w - side) / 2) as i32, Y: ((h - side) / 2) as i32,
+            Width: side as i32, Height: side as i32,
+        })?;
+        let size = side.min(384);
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&crop, size, size, WICBitmapInterpolationModeFant)?;
+        let mut data = vec![0; (size * size * 4) as usize];
+        scaler.CopyPixels(std::ptr::null(), size * 4, &mut data)?;
+        Ok(IconPixels { width: size, height: size, data })
+    }
+}
+
+fn local_thumbnail(path: &str) -> Option<std::rc::Rc<IconPixels>> {
+    use std::{cell::RefCell, io::Read, path::{Component, Path, Prefix}, rc::Rc, time::SystemTime};
+    struct Entry {
+        path: String,
+        modified: SystemTime,
+        pixels: Rc<IconPixels>,
+    }
+    thread_local! {
+        static CACHE: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    }
+    let path = path.trim().trim_matches('"');
+    let file = Path::new(path);
+    if !file.is_absolute()
+        || !matches!(file.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || !matches!(file.extension()?.to_str()?.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "ico" | "bmp")
+    {
+        return None;
+    }
+    const MAX: u64 = 16 * 1024 * 1024;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX {
+        return None;
+    }
+    let modified = metadata.modified().ok()?;
+    if let Some(pixels) = CACHE.with_borrow(|cache| {
+        cache.iter().find(|e| e.path == path && e.modified == modified).map(|e| e.pixels.clone())
+    }) {
+        return Some(pixels);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(file).ok()?.take(MAX).read_to_end(&mut bytes).ok()?;
+    let pixels = Rc::new(square_thumbnail(&bytes).ok()?);
+    CACHE.with_borrow_mut(|cache| {
+        cache.retain(|e| e.path != path);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push(Entry { path: path.into(), modified, pixels: pixels.clone() });
+    });
+    Some(pixels)
 }
 
 fn icon_converter(icon: HICON) -> Result<(IWICImagingFactory, IWICFormatConverter)> {
@@ -476,6 +626,10 @@ impl Drawing {
 
     pub fn opaque(width: i32, height: i32) -> Result<Self> {
         Self::with_alpha(width, height, false)
+    }
+
+    pub fn grayscale_text(&self) {
+        unsafe { self.target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) }
     }
 
     fn with_alpha(width: i32, height: i32, alpha: bool) -> Result<Self> {
@@ -843,11 +997,15 @@ impl Drawing {
             let (factory, converter) = image_converter(bytes)?;
             let bmp = self.target.CreateBitmapFromWicBitmap(&converter, None)?;
             let accent = (|| -> Result<Option<[u8; 3]>> {
+                const N: u32 = 24;
                 let scaler = factory.CreateBitmapScaler()?;
-                scaler.Initialize(&converter, 16, 16, WICBitmapInterpolationModeLinear)?;
-                let mut buf = [0u8; 16 * 16 * 4];
-                scaler.CopyPixels(std::ptr::null(), 16 * 4, &mut buf)?;
-                let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                scaler.Initialize(&converter, N, N, WICBitmapInterpolationModeLinear)?;
+                let mut buf = [0u8; (N * N * 4) as usize];
+                scaler.CopyPixels(std::ptr::null(), N * 4, &mut buf)?;
+                // 12 hue buckets (30° each) prevent complementary colors (e.g. red + cyan)
+                // from canceling out into muddy gray.
+                let mut buckets = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 12];
+                let (mut fr, mut fg, mut fb, mut fw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
                 for px in buf.chunks_exact(4) {
                     let (b, g, r, a) = (px[0] as f32, px[1] as f32, px[2] as f32, px[3] as f32);
                     if a < 128. {
@@ -855,22 +1013,56 @@ impl Drawing {
                     }
                     let max = r.max(g).max(b);
                     let min = r.min(g).min(b);
-                    let sat = if max > 1. { (max - min) / max } else { 0. };
-                    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.;
-                    let lum_w = (1. - (lum - 0.55).abs() * 1.4).max(0.15);
-                    let weight = (sat * sat + 0.08) * lum_w;
-                    sr += r * weight;
-                    sg += g * weight;
-                    sb += b * weight;
-                    sw += weight;
+                    let delta = max - min;
+                    let v = max / 255.;
+                    let s = if max > 1. { delta / max } else { 0. };
+                    fr += r;
+                    fg += g;
+                    fb += b;
+                    fw += 1.;
+                    if s < 0.16 || v < 0.14 || (s < 0.24 && v > 0.90) {
+                        continue;
+                    }
+                    let hue = if delta <= 0.5 {
+                        0.
+                    } else if max == r {
+                        60. * (((g - b) / delta).rem_euclid(6.))
+                    } else if max == g {
+                        60. * ((b - r) / delta + 2.)
+                    } else {
+                        60. * ((r - g) / delta + 4.)
+                    };
+                    let idx = ((hue / 30.).floor() as usize) % 12;
+                    let weight = s * s * (0.35 + 0.65 * v);
+                    buckets[idx].0 += r * weight;
+                    buckets[idx].1 += g * weight;
+                    buckets[idx].2 += b * weight;
+                    buckets[idx].3 += weight;
                 }
-                if sw <= 0.01 {
+                let best = buckets
+                    .iter()
+                    .copied()
+                    .max_by(|a, b| a.3.total_cmp(&b.3))
+                    .filter(|b| b.3 > 0.05);
+                let (mut r, mut g, mut b) = if let Some((sr, sg, sb, sw)) = best {
+                    (sr / sw, sg / sw, sb / sw)
+                } else if fw > 0.5 {
+                    (fr / fw, fg / fw, fb / fw)
+                } else {
                     return Ok(None);
+                };
+                // Lift dark accents so they stay luminous on dark Dock & widget surfaces.
+                let peak = r.max(g).max(b);
+                if peak > 1. && peak < 190. {
+                    let boost = (210. / peak).min(2.4);
+                    r = (r * boost).min(255.);
+                    g = (g * boost).min(255.);
+                    b = (b * boost).min(255.);
                 }
                 Ok(Some([
-                    (sr / sw).clamp(0., 255.) as u8,
-                    (sg / sw).clamp(0., 255.) as u8,
-                    (sb / sw).clamp(0., 255.) as u8,
+                    r.clamp(0., 255.) as u8,
+                    g.clamp(0., 255.) as u8,
+                    b.clamp(0., 255.) as u8,
                 ]))
             })()
             .ok()
@@ -888,6 +1080,33 @@ impl Drawing {
             self.target.CreateBitmapFromWicBitmap(&clipper, None)?
         };
         Ok(CroppedIcon { bitmap, ink_area })
+    }
+
+    pub fn draw_cropped_icon(&self, icon: HICON, [x, y, u, v]: [f32; 4]) -> Result<()> {
+        let (factory, converter) = icon_converter(icon)?;
+        let (bounds, _) = icon_bounds(&converter)?;
+        let box_w = (u - x).round().max(1.);
+        let box_h = (v - y).round().max(1.);
+        let src_w = bounds.Width.max(1) as f32;
+        let src_h = bounds.Height.max(1) as f32;
+        let scale = (box_w / src_w).min(box_h / src_h);
+        let tw = (src_w * scale).round().max(1.) as u32;
+        let th = (src_h * scale).round().max(1.) as u32;
+        let bitmap = unsafe {
+            let clipper = factory.CreateBitmapClipper()?;
+            clipper.Initialize(&converter, &bounds)?;
+            if tw < bounds.Width as u32 || th < bounds.Height as u32 {
+                let scaler = factory.CreateBitmapScaler()?;
+                scaler.Initialize(&clipper, tw, th, WICBitmapInterpolationModeFant)?;
+                self.target.CreateBitmapFromWicBitmap(&scaler, None)?
+            } else {
+                self.target.CreateBitmapFromWicBitmap(&clipper, None)?
+            }
+        };
+        let left = (x + (u - x - tw as f32) * 0.5).round();
+        let top = (y + (v - y - th as f32) * 0.5).round();
+        self.bitmap(&bitmap, [left, top, left + tw as f32, top + th as f32]);
+        Ok(())
     }
 
     pub fn icon_pixels_bitmap(&self, pixels: &IconPixels) -> Result<ID2D1Bitmap> {
@@ -912,22 +1131,24 @@ impl Drawing {
         unsafe { self.target.CreateBitmapFromWicBitmap(&converter, None) }
     }
 
-    pub fn dock_artwork(&self, icon: HICON) -> Result<DockArtwork> {
+    pub fn dock_artwork(&self, icon: HICON, monitor_scale: f64) -> Result<DockArtwork> {
         let (factory, source) = icon_converter(icon)?;
-        self.filtered_artwork(&factory, &source)
+        self.filtered_artwork(&factory, &source, monitor_scale)
     }
 
-    pub fn dock_brand(&self) -> Result<DockArtwork> {
+    pub fn dock_brand(&self, monitor_scale: f64) -> Result<DockArtwork> {
         let (factory, source) = image_converter(include_bytes!("../../../assets/Pudding.png"))?;
-        self.filtered_artwork(&factory, &source)
+        self.filtered_artwork(&factory, &source, monitor_scale)
     }
 
-    fn filtered_artwork(&self, factory: &IWICImagingFactory, source: &IWICFormatConverter) -> Result<DockArtwork> {
+    fn filtered_artwork(
+        &self, factory: &IWICImagingFactory, source: &IWICFormatConverter, monitor_scale: f64,
+    ) -> Result<DockArtwork> {
         unsafe {
             let (mut width, mut height) = (0, 0);
             source.GetSize(&mut width, &mut height)?;
             let longest = width.max(height);
-            let original = self.target.CreateBitmapFromWicBitmap(source, None)?;
+            let limit = crate::appearance::max_icon_pixels(monitor_scale);
             let mut levels = Vec::new();
             // Cache area-filtered sizes once. During hover and resizing, use the closest
             // larger bitmap to stay near 1:1 sampling without doing WIC work on each frame.
@@ -943,8 +1164,13 @@ impl Drawing {
                 });
                 if let Ok(bitmap) = filtered {
                     levels.push((size, bitmap));
+                    // Keep the first level that covers the largest possible hover on this monitor.
+                    if size >= limit {
+                        return Ok(DockArtwork { levels });
+                    }
                 }
             }
+            let original = self.target.CreateBitmapFromWicBitmap(source, None)?;
             levels.push((longest, original));
             Ok(DockArtwork { levels })
         }
@@ -996,23 +1222,65 @@ impl Drawing {
         }
     }
 
+    pub fn local_artwork(&self, path: &str, bounds: [f32; 4], radius: f32) -> bool {
+        let Some(bitmap) = local_thumbnail(path).and_then(|p| self.icon_pixels_bitmap(&p).ok()) else {
+            return false;
+        };
+        self.rounded_bitmap(&bitmap, bounds, radius);
+        true
+    }
+
     pub fn rounded_bitmap(&self, bitmap: &ID2D1Bitmap, bounds: [f32; 4], radius: f32) {
+        self.rounded_bitmap_inner(bitmap, bounds, radius, 1., false);
+    }
+
+    pub fn rounded_bitmap_cover(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        bounds: [f32; 4],
+        radius: f32,
+        opacity: f32,
+    ) {
+        self.rounded_bitmap_inner(bitmap, bounds, radius, opacity, true);
+    }
+
+    fn rounded_bitmap_inner(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        bounds: [f32; 4],
+        radius: f32,
+        opacity: f32,
+        cover: bool,
+    ) {
         use windows_numerics::Matrix3x2;
         let size = unsafe { bitmap.GetSize() };
-        let sx = (bounds[2] - bounds[0]) / size.width.max(1.);
-        let sy = (bounds[3] - bounds[1]) / size.height.max(1.);
+        let w = (bounds[2] - bounds[0]).max(1.);
+        let h = (bounds[3] - bounds[1]).max(1.);
+        let bw = size.width.max(1.);
+        let bh = size.height.max(1.);
+        let (sx, sy, ox, oy) = if cover {
+            let s = (w / bw).max(h / bh);
+            (
+                s,
+                s,
+                bounds[0] + (w - bw * s) * 0.5,
+                bounds[1] + (h - bh * s) * 0.5,
+            )
+        } else {
+            (w / bw, h / bh, bounds[0], bounds[1])
+        };
         let props = D2D1_BITMAP_BRUSH_PROPERTIES {
             extendModeX: D2D1_EXTEND_MODE_CLAMP,
             extendModeY: D2D1_EXTEND_MODE_CLAMP,
             interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         };
         let brush_props = D2D1_BRUSH_PROPERTIES {
-            opacity: 1.,
+            opacity: opacity.clamp(0., 1.),
             transform: Matrix3x2 {
                 M11: sx,
                 M22: sy,
-                M31: bounds[0],
-                M32: bounds[1],
+                M31: ox,
+                M32: oy,
                 ..Default::default()
             },
         };
@@ -1065,6 +1333,16 @@ impl Drawing {
     }
 
     // Test previews read the application-owned top-down DIB, never the desktop.
+    #[cfg(test)]
+    pub(crate) fn has_visible_pixels(&self) -> bool {
+        let len = self.size.cx as usize * self.size.cy as usize;
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(self.dib.pixels.cast::<u32>(), len)
+                .iter().any(|pixel| pixel >> 24 >= 128)
+        }
+    }
+
     pub fn preview_bmp(&self,path:&std::path::Path)->std::io::Result<()> {
         use std::io::Write;
         let mut f=std::fs::File::create(path)?;

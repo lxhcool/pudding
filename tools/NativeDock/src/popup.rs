@@ -2,7 +2,10 @@ use crate::{
     desktop::{self, Window},
     graphics::{self, Drawing, Glass},
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, POINT, RECT},
@@ -17,9 +20,25 @@ use windows::{
 };
 
 pub const POPUP_GAP: f64 = 8.;
-pub const DARK_SURFACE_TINT: [u8; 4] = [24, 26, 31, 208];
+pub const DARK_SURFACE_TINT: [u8; 4] = [14, 18, 22, 132];
 pub const SPOTLIGHT_SURFACE_TINT: [u8; 4] = [24, 27, 35, 174];
+pub const PLAIN_DARK_TOP: [u8; 4] = [26, 31, 37, 244];
+pub const PLAIN_DARK_BOTTOM: [u8; 4] = [16, 20, 25, 244];
+pub const PLAIN_DARK_BORDER: [u8; 4] = [212, 232, 228, 36];
+pub const PLAIN_LIGHT_TOP: [u8; 4] = [248, 250, 253, 246];
+pub const PLAIN_LIGHT_BOTTOM: [u8; 4] = [238, 241, 247, 246];
+pub const PLAIN_LIGHT_BORDER: [u8; 4] = [0, 0, 0, 20];
 const MENU_TINT: [u8; 4] = DARK_SURFACE_TINT;
+
+static PLAIN_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_plain_mode(plain: bool) {
+    PLAIN_MODE.store(plain, Ordering::Relaxed);
+}
+
+pub fn plain_mode() -> bool {
+    PLAIN_MODE.load(Ordering::Relaxed)
+}
 pub const OPEN_DURATION: Duration = Duration::from_millis(185);
 pub const CLOSE_DURATION: Duration = Duration::from_millis(130);
 const OPEN_OFFSET_UP: f32 = 12.;
@@ -62,6 +81,8 @@ pub struct Popup {
     pub light: bool,
     status_tint: Option<[u8; 4]>,
     embedded: bool,
+    frameless: bool,
+    glass_cards: Vec<([f32; 4], f32)>,
     slide_factor: f32,
     custom_radius: Option<f32>,
     motion: MotionPhase,
@@ -77,23 +98,28 @@ impl Popup {
         scale: f32,
         status_tint: Option<[u8; 4]>,
     ) -> Result<Self> {
-        let background = Window::new(
-            instance,
-            w!("Pudding Rust Popup Glass"),
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT,
-        )?;
-        let foreground = Window::new(instance, title, WS_EX_LAYERED)?;
         let (w, h) = pixels(width, height, scale);
         let radius = if status_tint.is_some() { 14. } else { 12. };
         let tint = status_tint.unwrap_or(MENU_TINT);
-        let glass = Glass::styled(background.0, w, h, radius * scale, tint).ok();
-        if glass.is_some() {
-            desktop::set_u32(background.0, DWMWA_WINDOW_CORNER_PREFERENCE, 1);
-            desktop::set_u32(background.0, DWMWA_BORDER_COLOR, 0xffff_fffe);
-        }
+        let (background, glass) = if plain_mode() {
+            (None, None)
+        } else {
+            let background = Window::new(
+                instance,
+                w!("Pudding Rust Popup Glass"),
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT,
+            )?;
+            let glass = Glass::styled(background.0, w, h, radius * scale, tint).ok();
+            if glass.is_some() {
+                desktop::set_u32(background.0, DWMWA_WINDOW_CORNER_PREFERENCE, 1);
+                desktop::set_u32(background.0, DWMWA_BORDER_COLOR, 0xffff_fffe);
+            }
+            (Some(background), glass)
+        };
+        let foreground = Window::new(instance, title, WS_EX_LAYERED)?;
         Ok(Self {
             glass,
-            background: Some(background),
+            background,
             foreground,
             canvas: Drawing::new(w, h)?,
             scale,
@@ -103,6 +129,8 @@ impl Popup {
             light: false,
             status_tint,
             embedded: false,
+            frameless: false,
+            glass_cards: Vec::new(),
             slide_factor: 1.,
             custom_radius: None,
             motion: MotionPhase::Unshown,
@@ -149,6 +177,8 @@ impl Popup {
             light,
             status_tint: None,
             embedded: true,
+            frameless: false,
+            glass_cards: Vec::new(),
             slide_factor: 1.,
             custom_radius: None,
             motion: MotionPhase::Open,
@@ -202,13 +232,17 @@ impl Popup {
         let (width, pixels_high) = pixels(self.width, height, self.scale);
         self.canvas.resize(width, pixels_high)?;
         if let Some(glass) = &self.glass {
-            let radius = self.radius();
-            glass.update(
-                width,
-                pixels_high,
-                radius * self.scale,
-                self.status_tint.unwrap_or(MENU_TINT),
-            )?;
+            if self.frameless {
+                self.glass_cards.clear();
+            } else {
+                let radius = self.radius();
+                glass.update(
+                    width,
+                    pixels_high,
+                    radius * self.scale,
+                    self.status_tint.unwrap_or(MENU_TINT),
+                )?;
+            }
         }
         self.height = height;
         Ok(())
@@ -374,26 +408,32 @@ impl Popup {
         if self.glass.is_some()
             && let Some(background) = &self.background
         {
-            let flags = SWP_NOACTIVATE | if self.shown { SWP_NOZORDER } else { SWP_SHOWWINDOW };
+            let first = !self.shown;
             self.shown = true;
+            let fg_flags = SWP_NOACTIVATE | if first { SWP_SHOWWINDOW } else { SWP_NOZORDER };
+            let bg_flags = SWP_NOACTIVATE | if first { SWP_SHOWWINDOW } else { SET_WINDOW_POS_FLAGS(0) };
             unsafe {
                 let mut batch = BeginDeferWindowPos(2)?;
-                for window in [background.0, self.foreground.0] {
-                    batch = DeferWindowPos(
-                        batch,
-                        window,
-                        if flags.0 & SWP_NOZORDER.0 != 0 {
-                            None
-                        } else {
-                            Some(HWND_TOPMOST)
-                        },
-                        origin.x,
-                        origin.y,
-                        width,
-                        height,
-                        flags,
-                    )?;
-                }
+                batch = DeferWindowPos(
+                    batch,
+                    self.foreground.0,
+                    if first { Some(HWND_TOPMOST) } else { None },
+                    origin.x,
+                    origin.y,
+                    width,
+                    height,
+                    fg_flags,
+                )?;
+                batch = DeferWindowPos(
+                    batch,
+                    background.0,
+                    Some(self.foreground.0),
+                    origin.x,
+                    origin.y,
+                    width,
+                    height,
+                    bg_flags,
+                )?;
                 return EndDeferWindowPos(batch);
             }
         }
@@ -486,52 +526,146 @@ impl Popup {
             .unwrap_or(if self.status_tint.is_some() { 14. } else { 12. })
     }
 
+    pub fn set_radius(&mut self, radius: f32) {
+        self.custom_radius = Some(radius);
+        if !self.frameless
+            && let Some(glass) = &self.glass
+        {
+            let (width, height) = pixels(self.width, self.height, self.scale);
+            let _ = glass.update(
+                width,
+                height,
+                radius * self.scale,
+                self.status_tint.unwrap_or(MENU_TINT),
+            );
+        }
+    }
+
+    pub fn has_glass(&self) -> bool {
+        self.glass.is_some()
+    }
+
+    pub fn set_frameless(&mut self, frameless: bool) {
+        if self.frameless != frameless {
+            self.frameless = frameless;
+            self.glass_cards.clear();
+            if !frameless
+                && let Some(glass) = &self.glass
+            {
+                let (width, height) = pixels(self.width, self.height, self.scale);
+                let _ = glass.update(
+                    width,
+                    height,
+                    self.radius() * self.scale,
+                    self.status_tint.unwrap_or(MENU_TINT),
+                );
+            }
+        }
+    }
+
+    pub fn set_glass_cards(&mut self, cards: &[([f32; 4], f32)], tint: [u8; 4]) {
+        if !self.frameless {
+            return;
+        }
+        let px: Vec<([f32; 4], f32)> = cards
+            .iter()
+            .map(|&(bounds, radius)| (self.rect(bounds), self.pixel(radius)))
+            .collect();
+        if self.glass_cards == px {
+            return;
+        }
+        if let Some(glass) = &self.glass {
+            let (width, height) = pixels(self.width, self.height, self.scale);
+            let _ = glass.update_cards(width, height, &px, tint);
+        }
+        self.glass_cards = px;
+    }
+
     pub fn surface(&mut self) -> Result<()> {
         self.canvas.begin(None, graphics::color(0, 0, 0, 0))?;
-        let ink = if self.glass.is_some() {
-            [0, 0, 0, 1]
-        } else if let Some(tint) = self.status_tint {
-            tint
-        } else if self.light {
-            [244, 247, 251, 244]
-        } else {
-            [24, 26, 31, 238]
-        };
+        if self.frameless {
+            return Ok(());
+        }
         let radius = self.radius();
-        self.canvas.tile(
-            self.rect([0., 0., self.width, self.height]),
-            self.pixel(radius),
-            graphics::rgba_color(ink),
-        );
         let w = self.pixel(self.width);
         let h = self.pixel(self.height);
         let r = self.pixel(radius);
+        if self.glass.is_none() {
+            let (top, bottom) = if self.light {
+                (PLAIN_LIGHT_TOP, PLAIN_LIGHT_BOTTOM)
+            } else {
+                (PLAIN_DARK_TOP, PLAIN_DARK_BOTTOM)
+            };
+            let brush = self.canvas.gradient(0., h, &[(0., top), (1., bottom)])?;
+            self.canvas.fill_gradient([0., 0., w, h], r, &brush);
+            let sheen_stops = if self.light {
+                [
+                    (0., [255, 255, 255, 46]),
+                    (0.32, [255, 255, 255, 10]),
+                    (1., [0, 0, 0, 4]),
+                ]
+            } else {
+                [
+                    (0., [228, 248, 238, 12]),
+                    (0.35, [228, 248, 238, 2]),
+                    (1., [0, 0, 0, 14]),
+                ]
+            };
+            let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
+            self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
+            let border_stops = if self.light {
+                [
+                    (0., [255, 255, 255, 120]),
+                    (0.45, PLAIN_LIGHT_BORDER),
+                    (1., [0, 0, 0, 26]),
+                ]
+            } else {
+                [
+                    (0., [243, 255, 249, 58]),
+                    (0.45, [191, 212, 213, 34]),
+                    (1., [230, 250, 240, 24]),
+                ]
+            };
+            let border = self.canvas.gradient(0., h, &border_stops)?;
+            self.canvas.outline(
+                [0.5, 0.5, w - 0.5, h - 0.5],
+                (r - 0.5).max(0.),
+                1.,
+                &border,
+            );
+            return Ok(());
+        }
+        self.canvas.tile(
+            self.rect([0., 0., self.width, self.height]),
+            r,
+            graphics::rgba_color([0, 0, 0, 1]),
+        );
         let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 48]),
-                (0.4, [255, 255, 255, 16]),
+                (0., [255, 255, 255, 54]),
+                (0.38, [255, 255, 255, 16]),
                 (1., [255, 255, 255, 6]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 20]),
-                (0.32, [255, 255, 255, 6]),
-                (1., [0, 0, 0, 18]),
+                (0., [228, 248, 238, 12]),
+                (0.35, [228, 248, 238, 2]),
+                (1., [0, 0, 0, 14]),
             ]
         };
         let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
         self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
         let stops = if self.light {
             [
-                (0., [255, 255, 255, 76]),
-                (0.5, [255, 255, 255, 36]),
-                (1., [255, 255, 255, 48]),
+                (0., [255, 255, 255, 92]),
+                (0.45, [255, 255, 255, 42]),
+                (1., [255, 255, 255, 54]),
             ]
         } else {
             [
-                (0., [255, 255, 255, 42]),
-                (0.5, [255, 255, 255, 18]),
-                (1., [255, 255, 255, 24]),
+                (0., [243, 255, 249, 58]),
+                (0.45, [191, 212, 213, 34]),
+                (1., [230, 250, 240, 24]),
             ]
         };
         let border = self.canvas.gradient(0., h, &stops)?;
@@ -594,10 +728,24 @@ impl Popup {
 }
 
 pub fn font(size: f32, scale: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+    font_named(None, size, scale, weight)
+}
+
+pub fn ui_font(size: f32, scale: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+    font_named(Some("Microsoft YaHei UI"), size, scale, weight)
+}
+
+pub fn font_named(
+    family: Option<&str>,
+    size: f32,
+    scale: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> Result<IDWriteTextFormat> {
     unsafe {
         let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let custom = family.map(str::trim).filter(|s| !s.is_empty()).map(windows::core::HSTRING::from);
         let format = factory.CreateTextFormat(
-            w!("Segoe UI"),
+            custom.as_ref().map_or(w!("Segoe UI"), |s| PCWSTR(s.as_ptr())),
             None,
             weight,
             DWRITE_FONT_STYLE_NORMAL,

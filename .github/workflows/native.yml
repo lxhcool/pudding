@@ -10,3 +10,13 @@ jobs:
       - run: rustup default stable-x86_64-pc-windows-msvc
       - run: ./tools/NativeDock/Build.ps1 -Test
       - run: ./tools/NativeDock/Build.ps1
+      - name: Package MSVC release
+        shell: pwsh
+        run: |
+          $toml = Get-Content -LiteralPath tools/NativeDock/Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw 'Invalid version' }
+          ./tools/NativeDock/Publish-Native.ps1 -Binary obj/NativeDock/target/release/pudding-native-dock.exe -Version $Matches[1]
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Pudding-Rust-msvc-win-x64
+          path: bin/Pudding-Rust-*-win-x64.zip

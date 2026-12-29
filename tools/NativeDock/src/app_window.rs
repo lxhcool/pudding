@@ -1,4 +1,12 @@
 mod view;
+mod selection;
+mod picker;
+mod editor;
+mod form_input;
+mod widget_images;
+use editor::{Editor, Field, FormAction};
+use selection::Marquee;
+use crate::desktop_clock::layout::Selection;
 use crate::desktop_clock::layout::{Corner, Grid, Widget, Layout as DesktopLayout};
 use crate::workspace::backup::design::{Command as DesignCommand,Design};
 pub(crate) use view::lighting_surfaces;
@@ -12,9 +20,28 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, Receiver, TryRecvError},
+    },
     time::Instant,
 };
+
+static CATALOG_CACHE: OnceLock<Mutex<Option<PinCatalog>>> = OnceLock::new();
+
+fn cached_catalog() -> Option<PinCatalog> {
+    CATALOG_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
+
+fn store_catalog(catalog: &PinCatalog) {
+    if let Ok(mut guard) = CATALOG_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(catalog.clone());
+    }
+}
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -40,6 +67,7 @@ const CLASS: PCWSTR = w!("PuddingNativeMainWindow");
 const UPDATED: u32 = WM_APP + 211;
 const SEARCH_CHANGED: u32 = WM_APP + 212;
 pub const CLOSED: u32 = WM_APP + 213;
+const INPUT_CHANGED: u32 = WM_APP + 214;
 const MIN_WIDTH: f32 = 820.;
 const MIN_HEIGHT: f32 = 640.;
 
@@ -76,22 +104,40 @@ enum Hit {
     Dock,
     LightingEnabled,
     SelectCard(Widget),
+    Canvas,
+    Names,
+    PickApps(Option<Widget>),
+    ChooseApp(usize),
+    RemoveChoice(usize),
+    CancelApps,
+    DeleteApp,
+    RenameFolder,
+    AddApps(bool),
+    DeleteSelected,
+    MergeSelected,
     Place(Widget),
     Design(DesignCommand),
     CancelDesign,
     ToggleCard(Widget),
-    LayoutMode(bool),
-    Corner(Corner),
     Density(u8),
     Resize(Widget),
     SizeStep(i8),
-    Template(u8),
+    Template(crate::desktop_clock::layout::Shape),
     ResetGrid,
+    Preset(crate::desktop_clock::layout::LayoutPreset),
     ToggleLayout,
+    WidgetTab(u8),
+    WidgetCategory(crate::desktop_clock::layout::Category),
+    StoreSelect(Widget),
+    Input(Field),
+    Form(FormAction),
     Taskbar,
     Bell,
+    RecycleBin,
+    MusicPlayer,
     Startup,
     Theme(u8),
+    PlainSurface(bool),
     DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
@@ -112,6 +158,12 @@ enum Hit {
     RefreshLight,
 }
 
+impl Model<'_> {
+    fn desktop_layout(&self) -> DesktopLayout {
+        DesktopLayout::current(&self.settings.preferences).with_launchers(&self.info.launchers)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Area {
     hit: Hit,
@@ -123,7 +175,16 @@ pub enum Action {
     Tool(crate::workspace::Tool),
     CheckUpdates,
     InstallUpdate,
+    NoWidgetSpace,
     WidgetLayout(DesktopLayout),
+    SaveWidget {
+        kind: Widget,
+        details: Box<crate::workspace::info::Details>,
+        layout: Option<DesktopLayout>,
+        translate: bool,
+    },
+    RefreshWidget(Widget),
+    DesktopApps(DesktopLayout,Vec<crate::desktop_clock::launcher::Entry>),
     Design(DesignCommand),
     Exit,
     Close,
@@ -131,8 +192,11 @@ pub enum Action {
     LightingEnabled,
     Taskbar,
     Bell,
+    RecycleBin,
+    MusicPlayer,
     Startup,
     Theme(u8),
+    PlainSurface(bool),
     DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
@@ -155,6 +219,8 @@ pub struct Model<'a> {
 
 #[derive(Clone, Copy)]
 struct WidgetDrag {
+    group: Selection,
+    additive:bool,
     kind: Widget,
     resize: bool,
     gallery: bool,
@@ -171,26 +237,27 @@ impl WidgetDrag {
     fn proposal(self,mut layout:DesktopLayout,display:crate::desktop_clock::layout::Display,
         stage:[f32;4]) -> Option<(DesktopLayout,Grid,bool)> {
         if !self.moving { return None; }
-        let corner = Corner::at(stage,self.point)?;
+        let _ = Corner::at(stage,self.point)?;
         let scale = (stage[2]-stage[0])/(display.1.right-display.1.left).max(1) as f32;
         let pointer=[(self.point[0]-stage[0])/scale,(self.point[1]-stage[1])/scale];
-        if !layout.arrangement.custom {
-            layout.drop_fixed(self.kind,corner,pointer,display);
-        }
+        layout.arrangement.custom = true;
         if self.gallery && !layout.get(self.kind).enabled {
             let mut config=layout.get(self.kind);
             config.enabled=true;
             layout.change(self.kind,config);
         }
         let mut grid=layout.arrange(display);
-        if !layout.arrangement.custom { return Some((layout,grid,true)); }
         let [a,b,c,d]=grid.get(self.kind)?;
         let (dx,dy) = if self.gallery {
             (pointer[0]-(a+c)*0.5,pointer[1]-(b+d)*0.5)
         } else {
             ((self.point[0]-self.start[0])/scale,(self.point[1]-self.start[1])/scale)
         };
-        let ok=grid.edit(self.kind,dx/grid.space.dpi,dy/grid.space.dpi,self.resize);
+        let ok=if self.group.len()>1 {
+            grid.translate(self.group,dx/grid.space.dpi,dy/grid.space.dpi)
+        } else {
+            grid.drag(self.kind,dx/grid.space.dpi,dy/grid.space.dpi,self.resize)
+        };
         if ok { layout.remember(&grid); }
         Some((layout,grid,ok))
     }
@@ -205,7 +272,16 @@ struct State {
     pressed: Option<Hit>,
     slide: Option<(usize, Controls)>,
     layout_open: bool,
+    widget_tab: u8,
+    widget_category: crate::desktop_clock::layout::Category,
+    widget_search: String,
+    editor: Option<Editor>,
+    drafts: Vec<Editor>,
+    input: Option<Field>,
     selected_card:Widget,
+    selection: Selection,
+    marquee: Option<Marquee>,
+    picker: Option<picker::Picker>,
     pending:Option<Design>,
     widget_drag: Option<WidgetDrag>,
     widget_tick: Option<u16>,
@@ -220,6 +296,45 @@ struct State {
     pinned_indices: Vec<usize>,
     match_indices: Vec<usize>,
     catalog: PinCatalog,
+}
+
+impl State {
+    fn new(feature: Feature) -> Self {
+        Self {
+            recording:false,
+            feature,
+            section: Section::General,
+            hover: None,
+            focus: None,
+            pressed: None,
+            slide: None,
+            layout_open: true,
+            widget_tab: 0,
+            widget_category: crate::desktop_clock::layout::Category::All,
+            widget_search: String::new(),
+            editor: None,
+            drafts: Vec::new(),
+            input: None,
+            selected_card:Widget::Clock,
+            selection: Selection::default(),
+            marquee: None,
+            picker: None,
+            pending:None,
+            widget_drag: None,
+            widget_tick: None,
+            preview_x: f32::INFINITY,
+            pinned: None,
+            pinned_offset: 0,
+            available_offset: 0,
+            pin_scroll_drag: None,
+            scroll: 0.,
+            query: String::new(),
+            group: AppGroup::All,
+            pinned_indices: Vec::new(),
+            match_indices: Vec::new(),
+            catalog: cached_catalog().unwrap_or_default(),
+        }
+    }
 }
 
 struct SendIcon(usize);
@@ -250,6 +365,8 @@ pub struct AppWindow {
     window: Window,
     _icon: Icon,
     edit: Window,
+    form_input: Option<form_input::Input>,
+    accepts_images: bool,
     edit_font: Option<(f32, HFONT)>,
     instance: HINSTANCE,
     frame: Option<view::Frame>,
@@ -263,7 +380,6 @@ pub struct AppWindow {
     lighting: Option<Panel>,
     light_layout: Option<([f32; 4], f32, bool)>,
     light_status: Option<(Option<bool>, Option<u32>, Option<u32>, Option<u32>, String)>,
-    paint_pending: bool,
 }
 
 impl AppWindow {
@@ -352,35 +468,13 @@ impl AppWindow {
             window,
             _icon: icon,
             edit,
+            form_input: None,
+            accepts_images: false,
             edit_font: None,
             instance,
             frame: None,
             areas: Vec::new(),
-            state: State {
-                recording:false,
-                feature,
-                section: Section::General,
-                hover: None,
-                focus: None,
-                pressed: None,
-                slide: None,
-                layout_open: false,
-                selected_card:Widget::Clock,
-                pending:None,
-                widget_drag: None,
-                widget_tick: None,
-                preview_x: f32::INFINITY,
-                pinned: None,
-                pinned_offset: 0,
-                available_offset: 0,
-                pin_scroll_drag: None,
-                scroll: 0.,
-                query: String::new(),
-                group: AppGroup::All,
-                pinned_indices: Vec::new(),
-                match_indices: Vec::new(),
-                catalog: PinCatalog::default(),
-            },
+            state: State::new(feature),
             icons: HashMap::new(),
             icon_tx: None,
             icon_rx: None,
@@ -389,7 +483,6 @@ impl AppWindow {
             lighting: None,
             light_layout: None,
             light_status: None,
-            paint_pending: false,
         };
         app.set_theme(light);
         app.raise();
@@ -412,15 +505,11 @@ impl AppWindow {
         self.state.catalog.apps.len()
     }
 
-    pub fn set_theme(&mut self, light: bool) {
+    pub fn set_theme(&mut self, _light: bool) {
         unsafe {
-            let _ = SetWindowLongPtrW(self.hwnd(), GWLP_USERDATA, isize::from(light));
+            let _ = SetWindowLongPtrW(self.hwnd(), GWLP_USERDATA, 0);
         }
-        crate::desktop::set_u32(
-            self.hwnd(),
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            u32::from(!light),
-        );
+        crate::desktop::set_u32(self.hwnd(), DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     }
 
     pub fn raise(&mut self) {
@@ -455,9 +544,13 @@ impl AppWindow {
     }
 
     fn reset_page(&mut self) {
+        self.blur_input();
         self.state.recording=false;
         self.state.pending=None;
+        if self.state.picker.take().is_some() { self.set_search(""); }
         self.state.layout_open=false;
+        self.state.selection = Selection::default();
+        self.state.marquee = None;
         self.state.widget_drag = None;
         self.state.hover = None;
         self.state.pressed = None;
@@ -477,10 +570,7 @@ impl AppWindow {
 
     pub fn pending_design(&mut self)->&mut Option<Design>{ &mut self.state.pending }
     pub fn invalidate(&mut self) {
-        if !self.paint_pending {
-            self.paint_pending =
-                unsafe { InvalidateRect(Some(self.hwnd()), None, false).as_bool() };
-        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd()), None, false) };
     }
 
     fn bounds(&self) -> Result<(RECT, f32)> {
@@ -505,14 +595,25 @@ impl AppWindow {
     }
 
     pub fn poll(&mut self, now: Instant, model: &Model<'_>) -> Result<()> {
-        if self.state.feature == Feature::Widgets && !unsafe { IsIconic(self.hwnd()).as_bool() } {
+        let minimized = unsafe { IsIconic(self.hwnd()).as_bool() };
+        if minimized {
+            // Restore repaints from State, including unsaved edits.
+            self.frame = None;
+            self.icons.clear();
+            self.icon_tx = None;
+            self.icon_rx = None;
+            self.icon_pending.clear();
+        }
+        if self.state.feature == Feature::Widgets && !minimized {
             let time = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
             let tick = time.wMinute * 60 + time.wSecond;
             if self.state.widget_tick.replace(tick) != Some(tick) {
                 self.invalidate();
             }
         }
-        if self.state.widget_drag.is_some() && unsafe { GetCapture() } != self.hwnd() {
+        if (self.state.widget_drag.is_some() || self.state.marquee.is_some()) && unsafe { GetCapture() } != self.hwnd() {
+            self.state.marquee = None;
+            self.state.pressed = None;
             self.state.widget_drag = None;
             self.invalidate();
         }
@@ -524,7 +625,7 @@ impl AppWindow {
             && model.settings.preferences.dock_season() != Season::Off
             && self.state.feature == Feature::Dock
             && self.state.section == Section::Appearance
-            && !unsafe { IsIconic(self.hwnd()).as_bool() }
+            && !minimized
         {
             self.invalidate();
         }
@@ -562,27 +663,10 @@ impl AppWindow {
                 self.invalidate();
             }
         }
-        if self.state.feature == Feature::Dock
-            && self.state.section == Section::Pins
-            && self.icon_pending.is_empty()
-            && !self.state.catalog.apps.is_empty()
-        {
-            let batch: Vec<_> = self
-                .state
-                .catalog
-                .apps
-                .iter()
-                .filter(|app| !self.icons.contains_key(self.state.catalog.icon_source(app)))
-                .take(8)
-                .map(|app| (self.state.catalog.icon_source(app).to_owned(), app.launch_item.clone(), app.image_path.clone()))
-                .collect();
-            if !batch.is_empty() {
-                self.queue_icons(batch);
-            }
-        }
         if let Some(job) = &self.catalog_job {
             match job.try_recv() {
                 Ok(apps) => {
+                    store_catalog(&apps);
                     self.state.catalog = apps;
                     self.catalog_job = None;
                     self.filter(model.settings);
@@ -648,7 +732,7 @@ impl AppWindow {
     }
 
     fn filter(&mut self, settings: &Settings) {
-        if self.state.feature != Feature::Dock || self.state.section != Section::Pins {
+        if self.state.picker.is_none() && (self.state.feature != Feature::Dock || self.state.section != Section::Pins) {
             return;
         }
         let catalog = &self.state.catalog;
@@ -675,7 +759,12 @@ impl AppWindow {
     }
 
     fn repaint(&mut self, model: &Model<'_>) -> Result<()> {
-        self.paint_pending = false;
+        self.prepare_editor(model);
+        let images = self.state.accepts_images();
+        if images != self.accepts_images {
+            unsafe { windows::Win32::UI::Shell::DragAcceptFiles(self.hwnd(), images) };
+            self.accepts_images = images;
+        }
         let (rect, scale) = self.bounds()?;
         if rect.right <= 1 || rect.bottom <= 1 || unsafe { IsIconic(self.hwnd()).as_bool() } {
             // A pending WM_PAINT takes priority over the Dock's hover timer.
@@ -718,6 +807,7 @@ impl AppWindow {
         }
         self.queue_icons(layout.missing_icons);
         self.place_edit(layout.search, scale)?;
+        self.place_input(scale)?;
         self.place_lighting(layout.light, scale, model)?;
         Ok(())
     }
@@ -798,7 +888,7 @@ impl AppWindow {
         scale: f32,
         model: &Model<'_>,
     ) -> Result<()> {
-        let next = bounds.map(|bounds| (bounds, scale, model.light));
+        let next = bounds.map(|bounds| (bounds, scale, false));
         if self.light_layout == next {
             return Ok(());
         }
@@ -827,32 +917,34 @@ impl AppWindow {
             WM_PAINT => self.repaint(model)?,
             UPDATED => self.invalidate(),
             CLOSED | WM_CLOSE => result = Some(Action::Close),
+            INPUT_CHANGED => self.read_input(),
+            WM_DROPFILES => {
+                let files = crate::pins::dropped_files(windows::Win32::UI::Shell::HDROP(msg.wParam.0 as *mut _));
+                self.blur_input();
+                if self.state.accepts_images() && let Some(e) = self.state.editor.as_mut() {
+                    e.attach_files(files);
+                }
+                self.invalidate();
+            }
             SEARCH_CHANGED => {
                 let mut text = [0u16; 129];
                 let length = unsafe { GetWindowTextW(self.edit.0, &mut text) }.max(0) as usize;
                 self.state.query = String::from_utf16_lossy(&text[..length]);
                 self.state.available_offset = 0;
+                if self.state.picker.is_some(){self.state.scroll=0.;}
                 self.filter(model.settings);
                 self.invalidate();
             }
             WM_LBUTTONDOWN => {
+                self.blur_input();
                 self.state.recording=false;
                 self.state.pressed = self.hit(x, y).map(|area| area.hit);
                 if matches!(self.state.pressed,Some(Hit::Reorder(_))) {
                     unsafe {SetCapture(self.hwnd())};
                 } else if let Some(Hit::Place(kind) | Hit::Resize(kind) | Hit::SelectCard(kind)) = self.state.pressed {
-                    self.state.selected_card = kind;
-                    self.state.focus = Some(Hit::Place(kind));
-                    let gallery=matches!(self.state.pressed,Some(Hit::SelectCard(_)));
-                    if gallery || kind != Widget::Clock || model.settings.preferences.workspace.arrangement.custom {
-                        self.state.widget_drag = Some(WidgetDrag {
-                            kind, resize: matches!(self.state.pressed, Some(Hit::Resize(_))),
-                            start: [x,y], point: [x,y],
-                            gallery, moving:false,
-                        });
-                        unsafe { SetCapture(self.hwnd()) };
-                    }
-                    self.invalidate();
+                    self.begin_card(kind,x,y,model);
+                } else if self.state.pressed == Some(Hit::Canvas) {
+                    self.begin_marquee(x,y);
                 } else if self.state.pressed == Some(Hit::PinScroll) {
                     if let Some((_, thumb_y, thumb_h, _, _)) =
                         self.frame.as_ref().and_then(|f| f.pin_scroll.get())
@@ -879,20 +971,32 @@ impl AppWindow {
                     result = self.adjust(x, false);
                 }
             }
+            WM_RBUTTONUP if self.state.feature==Feature::Widgets && self.state.pending.is_none() => {
+                if let Some(Hit::Place(kind) | Hit::SelectCard(kind) | Hit::StoreSelect(kind)) = self.hit(x,y).map(|area|area.hit) {
+                    if kind.app(){result=self.pick_apps(Hit::PickApps(Some(kind)),model);}
+                    else if kind.configurable(){result=Some(Action::Tool(crate::workspace::Tool::Configure(kind)));}
+                }
+            }
             WM_LBUTTONUP => {
-                if let Some(Hit::Reorder(i))=self.state.pressed {
+                if self.state.marquee.is_some() {
+                    self.update_marquee(x,y);
+                    self.state.marquee=None;
+                    let _=unsafe {ReleaseCapture()};
+                } else if let Some(Hit::Reorder(i))=self.state.pressed {
                     if let Some(Hit::Reorder(j))=self.hit(x,y).map(|a|a.hit) && i!=j {
                         result=Some(Action::Tool(crate::workspace::Tool::Move(i,j)));
                     }
                     let _=unsafe{ReleaseCapture()};
                 } else if let Some(mut drag) = self.state.widget_drag.take() {
                     drag.update(x,y);
-                    if !drag.moving && drag.gallery {
+                    if !drag.moving && !drag.gallery && !drag.additive {
+                        self.state.select(Selection::one(drag.kind),drag.kind);
+                    } else if !drag.moving && !drag.resize && drag.gallery {
                         result=self.action(Hit::SelectCard(drag.kind),model)?;
                     } else if let Some(stage)=self.frame.as_ref().and_then(|f|if drag.gallery {f.gallery_stage.get()} else {f.widget_stage.get()})
                         && let Some((layout,_,true))=drag.proposal(
-                            DesktopLayout::current(&model.settings.preferences),
-                            crate::appearance_preview::display_info(),stage)
+                            model.desktop_layout(),
+                            crate::desktop_clock::layout::desktop_display(),stage)
                     {
                         self.state.layout_open=true;
                         result=Some(Action::WidgetLayout(layout));
@@ -917,7 +1021,7 @@ impl AppWindow {
             }
             WM_CAPTURECHANGED => {
                 if matches!(self.state.pressed, Some(Hit::Reorder(_))) {self.state.pressed=None;self.invalidate();}
-                if self.state.widget_drag.take().is_some() {
+                if self.state.marquee.take().is_some() || self.state.widget_drag.take().is_some() {
                     self.state.pressed = None;
                     self.invalidate();
                 }
@@ -927,6 +1031,7 @@ impl AppWindow {
                 }
             }
             WM_MOUSEMOVE => {
+                self.update_marquee(x,y);
                 if let Some(drag) = &mut self.state.widget_drag {
                     drag.update(x,y);
                     if drag.gallery && drag.moving {
@@ -946,7 +1051,6 @@ impl AppWindow {
                     let cursor = match (self.state.widget_drag, hover) {
                         (Some(WidgetDrag{resize:true,..}),_)| (None,Some(Hit::Resize(_)))=>IDC_SIZENWSE,
                         (Some(_),_)=>IDC_SIZEALL,
-                        (_,Some(Hit::Place(Widget::Clock))) if !model.settings.preferences.workspace.arrangement.custom=>IDC_ARROW,
                         (_,Some(Hit::Place(_) | Hit::SelectCard(_)))=>IDC_HAND,
                         _=>IDC_ARROW,
                     };
@@ -976,7 +1080,7 @@ impl AppWindow {
                 self.state.preview_x = f32::INFINITY;
                 self.invalidate();
             }
-            WM_MOUSEWHEEL if self.state.widget_drag.is_some() => {}
+            WM_MOUSEWHEEL if self.state.widget_drag.is_some() || self.state.marquee.is_some() => {}
             WM_MOUSEWHEEL => {
                 let mut location = POINT {
                     x: (msg.lParam.0 as i16).into(),
@@ -1004,6 +1108,14 @@ impl AppWindow {
                 self.invalidate();
             }
             WM_KILLFOCUS=>{self.state.recording=false;self.invalidate();}
+            WM_KEYDOWN if self.paste_image_key(msg) => {
+                self.blur_input();
+                result = self.form_action(FormAction::PasteImage,model);
+                self.invalidate();
+            }
+            WM_KEYDOWN if msg.hwnd != self.hwnd() => {
+                result = self.input_key(msg.wParam.0 as u32, model)?;
+            }
             WM_KEYDOWN => result = self.key(msg.wParam.0 as u32, model)?,
             _ => (),
         }
@@ -1127,6 +1239,15 @@ impl AppWindow {
     }
 
     fn key(&mut self, key: u32, model: &Model<'_>) -> Result<Option<Action>> {
+        if key==27 && self.state.picker.is_some(){return self.action(Hit::CancelApps,model);}
+        if key == 27 && self.state.in_store() {
+            self.state.widget_tab = 0;
+            self.state.scroll = 0.;
+            self.state.focus = None;
+            self.invalidate();
+            return Ok(None);
+        }
+        if self.selection_key(key,model) {self.invalidate();return Ok(None);}
         let result = match key {
             9 => {
                 let mut items = self
@@ -1160,31 +1281,26 @@ impl AppWindow {
                     None
                 }
             }
+            8 | 46 if self.free_editor(model) && self.state.selection.len() > 0 => {
+                self.action(Hit::DeleteSelected, model)?
+            }
             37..=40 if matches!(self.state.focus,Some(Hit::Place(_))) && self.state.pending.is_none() => {
                 let Some(Hit::Place(kind))=self.state.focus else{return Ok(None)};
-                let mut layout=DesktopLayout::current(&model.settings.preferences);
-                if layout.arrangement.custom {
-                    let mut grid = layout.arrange(crate::appearance_preview::display_info());
-                    let step = layout.arrangement.step();
-                    let (dx,dy) = match key {
-                        37 => (-step,0.), 38 => (0.,-step), 39 => (step,0.), _ => (0.,step)
-                    };
-                    if grid.edit(kind,dx,dy,false) {
-                        self.state.selected_card = kind;
-                        layout.remember(&grid);
-                        self.invalidate();
-                        return Ok(Some(Action::WidgetLayout(layout)));
-                    }
-                    return Ok(None);
+                let mut layout=model.desktop_layout();
+                layout.arrangement.custom = true;
+                let mut grid = layout.arrange(crate::desktop_clock::layout::desktop_display());
+                let step = layout.arrangement.step();
+                let (dx,dy) = match key {
+                    37 => (-step,0.), 38 => (0.,-step), 39 => (step,0.), _ => (0.,step)
+                };
+                let group = if self.state.selection.contains(kind) { self.state.selection } else { Selection::one(kind) };
+                if grid.translate(group,dx,dy) {
+                    self.state.selected_card = kind;
+                    layout.remember(&grid);
+                    self.invalidate();
+                    return Ok(Some(Action::WidgetLayout(layout)));
                 }
-                let visible:Vec<_>=layout.order().0.into_iter().filter(|&k|layout.get(k).enabled && layout.arrangement.corner(k)==layout.arrangement.corner(kind)).collect();
-                let neighbor=visible.iter().position(|&k|k==kind)
-                    .and_then(|i|i.checked_add_signed(if key==37||key==38{-1}else{1}))
-                    .and_then(|i|visible.get(i));
-                if let Some(&target)=neighbor && layout.swap(kind,target){
-                    self.state.selected_card=kind;
-                    Some(Action::WidgetLayout(layout))
-                }else{None}
+                None
             }
             37 | 39 if matches!(self.state.focus, Some(Hit::Slider(_))) => {
                 let Some(Hit::Slider(index)) = self.state.focus else {
@@ -1218,9 +1334,10 @@ impl AppWindow {
 
     fn toggle_layout(&mut self, model: &Model<'_>) {
         self.state.layout_open = !self.state.layout_open;
+        self.state.selection = Selection::default();
         self.state.scroll = 0.;
         self.state.focus = None;
-        let layout = DesktopLayout::current(&model.settings.preferences);
+        let layout = model.desktop_layout();
         if self.state.layout_open && !layout.get(self.state.selected_card).enabled
             && let Some(active) = crate::desktop_clock::layout::GALLERY.into_iter().find(|&k| layout.get(k).enabled)
         {
@@ -1261,46 +1378,176 @@ impl AppWindow {
                 self.toggle_layout(model);
                 None
             }
-            Hit::SelectCard(kind) | Hit::Place(kind) => {
+            Hit::WidgetTab(tab) => {
+                self.state.widget_tab = tab;
+                self.state.layout_open = tab == 0;
+                self.state.widget_category = crate::desktop_clock::layout::Category::All;
+                self.state.widget_search.clear();
+                self.state.focus = None;
+                self.state.scroll = 0.;
+                if tab == 1 && self.state.selected_card.app() {
+                    self.state.selected_card = Widget::Weather;
+                }
+                None
+            }
+            Hit::WidgetCategory(cat) => {
+                self.state.widget_category = cat;
+                self.state.widget_search.clear();
+                if !self.state.in_category(self.state.selected_card)
+                    && let Some(kind) = crate::desktop_clock::layout::GALLERY.into_iter().find(|&k| self.state.in_category(k))
+                {
+                    self.state.selected_card = kind;
+                }
+                self.state.scroll = 0.;
+                None
+            }
+            Hit::StoreSelect(kind) => {
                 self.state.selected_card = kind;
+                None
+            }
+            Hit::Input(field) => { self.state.input = Some(field); None }
+            Hit::Form(command) => self.form_action(command, model),
+            Hit::PickApps(_)
+            | Hit::ChooseApp(_)
+            | Hit::CancelApps
+            | Hit::AddApps(_)
+            | Hit::DeleteApp
+            | Hit::RenameFolder
+            | Hit::RemoveChoice(_) => self.pick_apps(hit, model),
+            Hit::DeleteSelected => {
+                let mut layout = model.desktop_layout();
+                let mut targets: Vec<Widget> = self.state.selection.members().collect();
+                if targets.is_empty() && layout.get(self.state.selected_card).enabled {
+                    targets.push(self.state.selected_card);
+                }
+                if targets.is_empty() {
+                    return Ok(None);
+                }
+                let mut touched_app = false;
+                for k in targets {
+                    if k.app() {
+                        layout.arrangement.assign(k, 0);
+                        touched_app = true;
+                    } else {
+                        let mut c = layout.get(k);
+                        c.enabled = false;
+                        layout.change(k, c);
+                    }
+                }
+                layout.arrangement.custom = true;
+                layout.remember(&layout.arrange(crate::desktop_clock::layout::desktop_display()));
+                self.state.selection = Selection::default();
+                self.state.selected_card = Widget::Clock;
+                self.state.focus = None;
+                if touched_app {
+                    Some(Action::DesktopApps(layout, Vec::new()))
+                } else {
+                    Some(Action::WidgetLayout(layout))
+                }
+            }
+            Hit::MergeSelected => {
+                let mut layout = model.desktop_layout();
+                let selected_apps: Vec<Widget> = self
+                    .state
+                    .selection
+                    .members()
+                    .filter(|k| k.app() && layout.get(*k).enabled)
+                    .collect();
+                if selected_apps.len() < 2 {
+                    return Ok(None);
+                }
+                let mut items = Vec::new();
+                let mut folder_name = None;
+                for &k in &selected_apps {
+                    let id = layout.arrangement.app_id(k);
+                    if let Some(entry) = model.info.launchers.get(id) {
+                        if entry.folder && folder_name.is_none() {
+                            folder_name = Some(entry.name.clone());
+                        }
+                        for item in &entry.items {
+                            if !items.iter().any(|s: &crate::desktop_clock::launcher::Shortcut| s.app.id == item.app.id) {
+                                items.push(item.clone());
+                            }
+                        }
+                    }
+                }
+                if items.len() < 2 || items.len() > crate::desktop_clock::launcher::MAX_FOLDER_ITEMS {
+                    return Ok(None);
+                }
+                let target = selected_apps[0];
+                for &k in &selected_apps[1..] {
+                    layout.arrangement.assign(k, 0);
+                }
+                let entry = crate::desktop_clock::launcher::Entry {
+                    name: folder_name.unwrap_or_else(|| "应用文件夹".into()),
+                    folder: true,
+                    items,
+                };
+                if crate::desktop_clock::launcher::add(&mut layout, std::slice::from_ref(&entry), Some(target)).is_none() {
+                    return Ok(None);
+                }
+                layout.arrangement.custom = true;
+                layout.remember(&layout.arrange(crate::desktop_clock::layout::desktop_display()));
+                self.state.select(Selection::one(target), target);
+                Some(Action::DesktopApps(layout, vec![entry]))
+            }
+            Hit::Names=>{
+                let mut layout=model.desktop_layout();
+                layout.arrangement.names ^= true;
+                Some(Action::WidgetLayout(layout))
+            }
+            Hit::Canvas => None,
+            Hit::SelectCard(kind) | Hit::Place(kind) => {
+                self.state.select(Selection::one(kind),kind);
                 self.state.layout_open = true;
                 self.state.scroll = 0.;
                 None
             }
             Hit::ToggleCard(kind) => {
                 self.state.selected_card = kind;
-                let mut layout=DesktopLayout::current(&model.settings.preferences);
+                let mut layout=model.desktop_layout();
                 let mut config = layout.get(kind);
                 config.enabled ^= true;
+                self.state.select(if config.enabled { Selection::one(kind) } else { Selection::default() }, kind);
                 layout.change(kind, config);
                 if layout.arrangement.custom {
-                    layout.remember(&layout.arrange(crate::appearance_preview::display_info()));
+                    layout.remember(&layout.arrange(crate::desktop_clock::layout::desktop_display()));
                 }
                 Some(Action::WidgetLayout(layout))
             }
             Hit::Template(size) => {
-                let kind=self.state.selected_card;
-                let mut layout=DesktopLayout::current(&model.settings.preferences);
-                let mut config=layout.get(kind);
-                config.size=size;
-                layout.change(kind,config);
-                Some(Action::WidgetLayout(layout))
+                let kind = self.state.selected_card;
+                let mut layout = model.desktop_layout();
+                if !layout.get(kind).enabled {
+                    layout.arrangement.set_shape(kind, Some(size));
+                    return Ok(Some(Action::WidgetLayout(layout)));
+                }
+                self.state.focus = Some(Hit::Place(kind));
+                if layout.apply_shape(kind, size, crate::desktop_clock::layout::desktop_display()) {
+                    Some(Action::WidgetLayout(layout))
+                } else {
+                    Some(Action::NoWidgetSpace)
+                }
             }
             Hit::Resize(_) => None,
-            Hit::LayoutMode(_) | Hit::Corner(_) | Hit::Density(_) | Hit::ResetGrid | Hit::SizeStep(_) => {
-                let mut layout = DesktopLayout::current(&model.settings.preferences);
-                let display = crate::appearance_preview::display_info();
+            Hit::Density(_) | Hit::ResetGrid | Hit::Preset(_) | Hit::SizeStep(_) => {
+                let mut layout = model.desktop_layout();
+                layout.arrangement.custom = true;
+                let display = crate::desktop_clock::layout::desktop_display();
                 match hit {
-                    Hit::LayoutMode(custom) => {
-                        layout.arrangement.custom = custom;
-                        if !self.state.layout_open { self.toggle_layout(model); }
+                    Hit::Density(level) => {
+                        layout.arrangement.density = level;
+                        layout.remember(&layout.arrange(display));
                     }
-                    Hit::Corner(corner) => layout.arrangement.anchor(self.state.selected_card, corner),
-                    Hit::Density(level) => layout.arrangement.density = level,
-                    Hit::ResetGrid => layout.arrangement.clear(),
+                    Hit::ResetGrid => {
+                        layout.apply_preset(crate::desktop_clock::layout::LayoutPreset::RightDock, display);
+                    }
+                    Hit::Preset(preset) => {
+                        layout.apply_preset(preset, display);
+                    }
                     Hit::SizeStep(dir) => {
                         let mut grid = layout.arrange(display);
-                        if !grid.edit(self.state.selected_card, dir as f32 * layout.arrangement.step(), 0., true) {
+                        if !grid.edit(self.state.selected_card, dir as f32 * grid.resize_step(self.state.selected_card), 0., true) {
                             return Ok(None);
                         }
                         layout.remember(&grid);
@@ -1308,16 +1555,16 @@ impl AppWindow {
                     }
                     _ => unreachable!(),
                 }
-                if layout.arrangement.custom {
-                    layout.remember(&layout.arrange(display));
-                }
                 self.state.scroll = 0.;
                 Some(Action::WidgetLayout(layout))
             }
             Hit::Taskbar => Some(Action::Taskbar),
             Hit::Bell => Some(Action::Bell),
+            Hit::RecycleBin => Some(Action::RecycleBin),
+            Hit::MusicPlayer => Some(Action::MusicPlayer),
             Hit::Startup => Some(Action::Startup),
             Hit::Theme(theme) => Some(Action::Theme(theme)),
+            Hit::PlainSurface(plain) => Some(Action::PlainSurface(plain)),
             Hit::DockSeason(season) => Some(Action::DockSeason(season)),
             Hit::WaveStyle(style) => Some(Action::WaveStyle(style)),
             Hit::WaveColorFromCover => Some(Action::WaveColorFromCover),
@@ -1366,7 +1613,7 @@ impl AppWindow {
                 let mut next = model.settings.pins.clone();
                 if let Some(pos) = next
                     .iter()
-                    .position(|pin| pin.id.eq_ignore_ascii_case(&app.id))
+                    .position(|pin| shell::identity::same_app_pin(pin, app))
                 {
                     let removed = next.remove(pos);
                     if self.state.pinned.as_deref() == Some(removed.id.as_str()) {
@@ -1543,28 +1790,29 @@ unsafe extern "system" fn procedure(
                 let _ = PostMessageW(Some(hwnd), SEARCH_CHANGED, WPARAM(0), LPARAM(0));
                 return LRESULT(0);
             }
+            WM_COMMAND if (wparam.0 & 0xffff) == 101 && (wparam.0 >> 16) == EN_CHANGE as usize => {
+                let _ = PostMessageW(Some(hwnd), INPUT_CHANGED, WPARAM(0), LPARAM(0));
+                return LRESULT(0);
+            }
             WM_CTLCOLOREDIT => {
-                let light = GetWindowLongPtrW(hwnd, GWLP_USERDATA) != 0;
-                let (text, bg) = if light {
-                    (0x1f1a18, 0xffffff)
-                } else {
-                    (0xf6f4f4, 0x2e2727)
-                };
+                let (text, bg) = (0xf8f4f3, 0x332521);
                 let dc = HDC(wparam.0 as *mut _);
                 SetTextColor(dc, COLORREF(text));
                 SetBkColor(dc, COLORREF(bg));
                 use std::sync::OnceLock;
-                static LIGHT: OnceLock<usize> = OnceLock::new();
                 static DARK: OnceLock<usize> = OnceLock::new();
-                let brush = if light { &LIGHT } else { &DARK };
+                let brush = &DARK;
                 return LRESULT(
                     *brush.get_or_init(|| CreateSolidBrush(COLORREF(bg)).0 as usize) as isize,
                 );
             }
+            WM_PAINT => {
+                let result = DefWindowProcW(hwnd, msg, wparam, lparam);
+                let _ = PostMessageW(Some(hwnd), UPDATED, WPARAM(0), LPARAM(0));
+                return result;
+            }
             _ => (),
         }
-        // WM_PAINT is normally received by the app's message loop; a synchronous child
-        // redraw still asks that loop to repaint the newly exposed client area.
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 }

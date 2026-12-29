@@ -1,40 +1,185 @@
 use super::{Config, Module, monitor};
-use crate::media_control::Track;
+use crate::{desktop_clock::layout::Widget, media_control::Track};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     path::Path,
     sync::mpsc::{self, Receiver},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Default, Debug, Clone, Deserialize, Serialize)]
+mod feeds;
+mod moment;
+mod providers;
+mod weather;
+pub use moment::MomentEntry;
+pub use weather::{City, Outlook, condition, search_cities};
+
+pub fn updated_at() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}/{:02} {:02}:{:02}", t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct TodoItem {
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SnippetItem {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct HotItem {
+    pub title: String,
+    pub hot: String,
+    pub url: String,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+pub struct GithubData {
+    pub username: String,
+    pub total: u32,
+    pub levels: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CopyItem {
+    Quote,
+    Note,
+    Snippet(usize),
+    Seconds,
+    Milliseconds,
+    Uuid,
+    Password,
+    Translation,
+}
+
+#[derive(Default, Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Details {
     pub task: String,
     pub started: u64,
     pub minutes: u32,
+    pub paused_at: u64,
+    pub player: String,
+    pub coordinates: Option<[f64; 2]>,
     pub city: String,
+    pub weather_auto: bool,
     pub output: String,
     pub work_start: String,
     pub work_end: String,
     pub pay_day: u8,
     pub deadline: String,
     pub event: String,
+    pub anniversary: bool,
     pub sticker: String,
+    pub sticker_style: String,
+    pub sticker_overflow: String,
+    pub calendar_hide_lunar: bool,
+    pub bookmark_title: String,
+    pub bookmark_url: String,
+    pub bookmark_icon: String,
+    pub bookmark_hide_title: bool,
+    pub font: String,
+    pub fonts: HashMap<String, String>,
+    pub todo_title: String,
+    pub todo_updated_at: String,
+    #[serde(default = "Details::default_todos")]
+    pub todos: Vec<TodoItem>,
+    pub note: String,
+    pub note_title: String,
+    pub note_updated_at: String,
+    pub hotboard_platform: String,
+    pub github_user: String,
+    pub moment_text: String,
+    pub moment_location: String,
+    pub moment_image: String,
+    pub moment_author: String,
+    pub moment_liked: bool,
+    pub moment_timestamp: u64,
+    pub moment_index: usize,
+    pub moment_image_index: usize,
+    pub moment_history: Vec<MomentEntry>,
+    pub snippet_title: String,
+    #[serde(default = "Details::default_snippets")]
+    pub snippets: Vec<SnippetItem>,
+    pub devtools_title: String,
+    pub translate_direction: String,
+    pub translate_source: String,
+    pub translate_result: String,
 }
 impl Details {
+    pub fn default_todos() -> Vec<TodoItem> {
+        [
+            ("拒绝焦虑保持心情", true),
+            ("早睡早起少熬夜", true),
+            ("坚持运动一小时", false),
+            ("每天八杯水~", false),
+        ]
+        .map(|(text, done)| TodoItem { text: text.into(), done })
+        .into()
+    }
+    pub fn default_snippets() -> Vec<SnippetItem> {
+        [
+            ("发票税号", "91350200MA3XXXXXX"),
+            ("常用邮箱", "developer@example.com"),
+            ("收货地址", "福建省厦门市思明区软件园二期"),
+            ("Git提交", "git add -A && git commit -m \"update\" && git push"),
+            ("常用电话", "13800138000"),
+        ]
+        .map(|(label, value)| SnippetItem { label: label.into(), value: value.into() })
+        .into()
+    }
+    pub fn todo_list(&self) -> Vec<TodoItem> {
+        self.todos.clone()
+    }
+    pub fn snippet_list(&self) -> Vec<SnippetItem> {
+        self.snippets.clone()
+    }
+    pub fn try_save(&self, root: &Path) -> std::io::Result<()> {
+        crate::appearance::Settings::save_json_at(root, "desktop-info.json", self)
+    }
+    pub fn widget_font(&self, kind: crate::desktop_clock::layout::Widget) -> Option<&str> {
+        let key = format!("{kind:?}");
+        if let Some(name) = self.fonts.get(&key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            return Some(name);
+        }
+        let global = self.font.trim();
+        if !global.is_empty() {
+            Some(global)
+        } else {
+            None
+        }
+    }
     pub fn load(root: &Path) -> Self {
-        std::fs::read_to_string(root.join("desktop-info.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-            .unwrap_or_default()
+        Self::try_load(root).unwrap_or_else(|_| Self::initial())
+    }
+    fn initial() -> Self {
+        Self {
+            todos: Self::default_todos(),
+            snippets: Self::default_snippets(),
+            ..Default::default()
+        }
+    }
+    pub fn try_load(root: &Path) -> std::io::Result<Self> {
+        match std::fs::read_to_string(root.join("desktop-info.json")) {
+            Ok(data) => Ok(serde_json::from_str(data.trim_start_matches('\u{feff}'))?),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::initial()),
+            Err(err) => Err(err),
+        }
     }
     pub fn line(&self, now: u64) -> String {
         if self.task.trim().is_empty() {
             return "请在组件中编辑待办".into();
         }
-        let elapsed = now.saturating_sub(self.started);
+        let paused = self.paused_at != 0;
+        let elapsed = if paused { self.paused_at } else { now }.saturating_sub(self.started);
         let t = if self.minutes > 0 {
             (self.minutes as u64 * 60).saturating_sub(elapsed)
         } else {
@@ -45,7 +190,8 @@ impl Details {
         } else {
             format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
         };
-        format!("{time}  {}", self.task)
+        let prefix = if paused { "已暂停 · " } else { "" };
+        format!("{time}  {prefix}{}", self.task)
     }
 }
 pub fn daily(day: u16) -> &'static str {
@@ -82,32 +228,6 @@ fn request(url: &str) -> Option<Value> {
         return None;
     }
     serde_json::from_slice(&p.stdout).ok()
-}
-fn weather(city: &str) -> Option<String> {
-    let encoded: String = city
-        .as_bytes()
-        .iter()
-        .take(128)
-        .map(|b| format!("%{b:02X}"))
-        .collect();
-    let geo = request(&format!(
-        "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=1&language=zh"
-    ))?;
-    let lat = geo["results"][0]["latitude"].as_f64()?;
-    let lon = geo["results"][0]["longitude"].as_f64()?;
-    let current = request(&format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,weather_code"
-    ))?;
-    let temp = current["current"]["temperature_2m"].as_f64()?;
-    let condition = match current["current"]["weather_code"].as_u64()? {
-        0 => "晴",
-        1..=3 => "多云",
-        45 | 48 => "雾",
-        71..=77 | 85 | 86 => "雪",
-        95.. => "雷雨",
-        _ => "雨",
-    };
-    Some(format!("{city}   {temp:.0} °C   {condition}"))
 }
 
 fn lrc(text: &str) -> Vec<(u64, String)> {
@@ -150,40 +270,86 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Receiver<
 }
 #[derive(Default)]
 pub struct Info {
+    pub launchers: crate::desktop_clock::launcher::Library,
     pub text: String,
     pub task: String,
     pub weather: String,
+    pub outlook: std::sync::Arc<Outlook>,
     pub load: monitor::Sample,
     pub gpu: String,
+    pub active_scene: u8,
     pub details: Details,
+    details_modified: Option<SystemTime>,
+    pub players: Vec<String>,
+    pub selected_track: Option<Track>,
+    coordinates: Option<[f64; 2]>,
     next: Option<Instant>,
     counters: monitor::Counters,
     gpu_job: Option<Receiver<Option<String>>>,
     gpu_due: Option<Instant>,
     city: String,
-    forecast: Option<Receiver<Option<String>>>,
+    weather_auto: bool,
+    forecast: Option<Receiver<Option<(String, Outlook)>>>,
     due: Option<Instant>,
+    pub quote: String,
+    pub quote_source: String,
+    quote_job: Option<Receiver<(String, String)>>,
+    quote_due: Option<Instant>,
     song: u64,
     words: Vec<(u64, String)>,
     lyrics: Option<Receiver<Vec<(u64, String)>>>,
+    pub hotboard: Vec<HotItem>,
+    pub hotboard_platform: String,
+    hotboard_job: Option<Receiver<Vec<HotItem>>>,
+    hotboard_due: Option<Instant>,
+    hotboard_cache: HashMap<String, (Instant, Vec<HotItem>)>,
+    pub github: GithubData,
+    github_job: Option<Receiver<Option<GithubData>>>,
+    github_due: Option<Instant>,
+    pub translate_result: String,
+    pub translate_error: String,
+    pub translating: bool,
+    translate_source: String,
+    translate_direction: String,
+    translate_job: Option<Receiver<Option<String>>>,
+    pub unix_now: u64,
+    pub unix_ms: u64,
+    pub toast: Option<(CopyItem, Instant)>,
 }
+
 impl Info {
+    fn sync_details(&mut self, root: &Path) {
+        // The gallery needs saved content even before the first widget is enabled.
+        let modified = match std::fs::metadata(root.join("desktop-info.json")) {
+            Ok(meta) => meta.modified().ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(UNIX_EPOCH),
+            Err(_) => return,
+        };
+        if modified.is_some() && modified == self.details_modified {
+            return;
+        }
+        let next = Details::load(root);
+        if next.player != self.details.player {
+            self.selected_track = None;
+        }
+        self.details = next;
+        self.details_modified = modified;
+    }
+
     pub fn tick(&mut self, root: &Path, c: Config, track: Option<&Track>, now: Instant) {
         use crate::desktop_clock::layout::Widget::*;
         let active = |kind| c.cards[kind as usize].enabled;
-        let task = active(Task);
-        let weather_on = active(Weather);
-        let load = active(Monitor) || c.contains(Module::Load);
-        let details = task || weather_on || active(Work) || active(Countdown) || active(Sticker);
-        let timer = task || c.contains(Module::Text);
-        if !timer && !details && !load {
-            return;
+        if self.toast.is_some_and(|(_, until)| until <= now) {
+            self.toast = None;
         }
+        self.poll_translation(root);
         if self.next.is_none_or(|t| t <= now) {
             self.next = Some(now + Duration::from_secs(1));
-            if details || (timer && c.text == 1) {
-                self.details = Details::load(root);
-            }
+            let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            self.unix_now = elapsed.as_secs();
+            self.unix_ms = elapsed.as_millis() as u64;
+            self.sync_details(root);
+            let load = active(Monitor) || c.contains(Module::Load);
             if load {
                 self.load = self.counters.sample();
                 if c.gpu
@@ -201,32 +367,11 @@ impl Info {
             } else {
                 self.counters = Default::default();
             }
-            self.task = self.details.line(
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
-            );
-            if weather_on {
-                if self.details.city != self.city {
-                    self.city = self.details.city.clone();
-                    self.forecast = None;
-                    self.due = None;
-                }
-                if self.city.trim().is_empty() {
-                    self.weather = "请在桌面组件中填写城市".into()
-                } else if self.due.is_none_or(|t| t <= now) {
-                    let city = self.city.clone();
-                    self.weather = format!("{city}   正在读取天气");
-                    self.due = Some(now + Duration::from_secs(1800));
-                    self.forecast = Some(spawn(move || weather(&city)));
-                }
-                if let Some(result) = self.forecast.as_ref().and_then(|r| r.try_recv().ok()) {
-                    self.weather =
-                        result.unwrap_or_else(|| format!("{}   天气暂不可用", self.city));
-                    self.forecast = None;
-                }
-            }
+            self.task = self.details.line(self.unix_now);
+            self.poll_weather(now, active(Weather));
+            self.poll_quote(now, active(Quote));
+            self.poll_hotboard(now, active(Hotboard));
+            self.poll_github(now, active(Github));
         }
         if c.contains(Module::Text) {
             self.text = match c.text {
@@ -274,6 +419,102 @@ impl Info {
 mod tests {
     use super::*;
     #[test]
+    fn old_settings_use_samples_only_for_missing_lists() {
+        let old: Details = serde_json::from_str(r#"{"city":"成都","sticker":"圆满"}"#).unwrap();
+        assert_eq!(old.city, "成都");
+        assert_eq!(old.sticker, "圆满");
+        assert!(!old.weather_auto);
+        assert!(!old.todo_list().is_empty());
+        assert!(!old.snippet_list().is_empty());
+        let cleared: Details = serde_json::from_str(r#"{"todos":[],"snippets":[]}"#).unwrap();
+        assert!(cleared.todo_list().is_empty());
+        assert!(cleared.snippet_list().is_empty());
+    }
+
+    #[test]
+    fn gallery_loads_saved_details_without_enabling_network_feeds() {
+        let id = unsafe { windows::Win32::System::Com::CoCreateGuid() }.unwrap().to_u128();
+        let root = std::env::temp_dir().join(format!("pudding-gallery-{id}"));
+        let d = Details {
+            city: "北京".into(),
+            translate_source: "存档".into(),
+            translate_result: "archive".into(),
+            bookmark_url: "https://example.com".into(),
+            fonts: HashMap::from([("Clock".into(), "Arial".into())]),
+            ..Default::default()
+        };
+        d.try_save(&root).unwrap();
+        let mut info = Info::default();
+        let mut config = Config::default();
+        for slot in &mut config.slots {
+            slot.enabled = false;
+        }
+        for card in &mut config.cards {
+            card.enabled = false;
+        }
+        info.tick(&root, config, None, Instant::now());
+        assert_eq!(info.details, d);
+        assert_eq!(info.details.widget_font(Widget::Clock), Some("Arial"));
+        assert_eq!(info.translated_text(), "archive");
+        assert!(info.translate_job.is_none());
+        assert!(info.github_job.is_none());
+        assert!(info.hotboard_job.is_none());
+        assert!(info.quote_job.is_none());
+        assert!(info.forecast.is_none());
+        std::fs::remove_file(root.join("desktop-info.json")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn translation_response_cannot_overwrite_other_text_or_direction() {
+        let mut info = Info::default();
+        info.details.translate_source = "测试".into();
+        info.details.translate_direction = "zh2en".into();
+        info.details.translate_result = "test".into();
+        info.translate_source = "测试".into();
+        info.translate_result = "unrelated preview".into();
+        assert!(info.translation_matches(" 测试 ", "auto"));
+        assert!(!info.translation_matches("测试", "zh2en"));
+        assert_eq!(info.translated_text(), "test");
+        info.translate_direction = "zh2en".into();
+        info.translate_source = "另一个词".into();
+        assert_eq!(info.translated_text(), "test");
+        info.translate("", "auto");
+        assert!(!info.translating);
+        assert!(info.translate_result.is_empty());
+    }
+
+    #[test]
+    fn switching_feeds_does_not_show_the_previous_result() {
+        let now = Instant::now();
+        let mut info = Info::default();
+        let item = HotItem { title: "新闻".into(), ..Default::default() };
+        info.hotboard_cache.insert("weibo".into(), (now + Duration::from_secs(30), vec![item.clone()]));
+        info.poll_hotboard(now, false);
+        assert_eq!(info.hotboard, vec![item]);
+        info.details.hotboard_platform = "zhihu".into();
+        info.poll_hotboard(now, false);
+        assert!(info.hotboard.is_empty());
+        info.details.hotboard_platform = "weibo".into();
+        info.poll_hotboard(now + Duration::from_secs(60), false);
+        assert!(info.hotboard.is_empty());
+    }
+
+    #[test]
+    fn forecast_uses_local_time_across_midnight_and_skips_missing_points() {
+        let forecast = Outlook::read(&serde_json::json!({
+            "current":{"time":"2026-12-16T23:15"},
+            "hourly":{"time":["2026-12-16T23:00","2026-12-17T00:00","2026-12-17T01:00"],
+                "temperature_2m":[2.7,-1.6,null],"weather_code":[0,3,1]},
+            "daily":{"time":["2026-12-16","2026-12-17"],"temperature_2m_min":[-2,0],
+                "temperature_2m_max":[4.7,3],"weather_code":[1]}
+        }));
+        assert_eq!(forecast.hours, vec![("00:00".into(), -2, 3)]);
+        assert_eq!(forecast.days.len(), 1);
+        assert_eq!(forecast.days[0].1, -2);
+        assert_eq!(forecast.days[0].2, 5);
+    }
+    #[test]
     fn elapsed_and_countdown_never_wrap() {
         let mut d = Details {
             started: 100,
@@ -284,6 +525,18 @@ mod tests {
         d.minutes = 1;
         assert_eq!(d.line(120), "00:00:40  读书");
         assert!(d.line(165).contains("已到时"));
+        d.paused_at = 120;
+        assert_eq!(d.line(165), "00:00:40  已暂停 · 读书");
+        assert_eq!(d.line(165), d.line(86400));
+        d.minutes = 0;
+        assert_eq!(d.line(86400), "00:00:20  已暂停 · 读书");
+    }
+    #[test]
+    fn city_search_accepts_both_chinese_forms() {
+        use super::weather::alternate_city;
+        assert_eq!(alternate_city("厦门").as_deref(), Some("厦门市"));
+        assert_eq!(alternate_city("北京市").as_deref(), Some("北京"));
+        assert_eq!(alternate_city("Beijing"), None);
     }
     #[test]
     fn lyric_tags_apply_offset_and_sort() {

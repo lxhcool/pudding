@@ -144,6 +144,8 @@ fn validate(mut b: Bundle, full: bool) -> io::Result<Bundle> {
             })
             || d.details.city.len() > 256
             || d.details.task.len() > 1024
+            || d.details.player.len() > 512
+            || d.details.coordinates.is_some_and(|[lat, lon]| lat.abs() > 90. || lon.abs() > 180.)
         {
             return Err(invalid());
         }

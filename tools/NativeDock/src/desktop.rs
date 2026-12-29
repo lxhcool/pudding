@@ -460,8 +460,8 @@ pub fn activate(window: HWND) -> bool {
         if !IsWindowVisible(window).as_bool() {
             return false;
         }
-        if IsIconic(window).as_bool() && !ShowWindowAsync(window, SW_RESTORE).as_bool() {
-            return false;
+        if IsIconic(window).as_bool() {
+            let _ = ShowWindowAsync(window, SW_RESTORE);
         }
         let target = activation_target(window);
         if GetForegroundWindow() == target && !IsIconic(window).as_bool() {
@@ -472,7 +472,7 @@ pub fn activate(window: HWND) -> bool {
         // foreground request on its UI thread. Raise it within its z-order band.
         let _ = SetWindowPos(target, Some(HWND_TOP), 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS | SWP_NOOWNERZORDER);
-        activated || GetForegroundWindow() == target
+        !IsIconic(window).as_bool() && (activated || GetForegroundWindow() == target)
     }
 }
 
@@ -623,12 +623,15 @@ enum PreviewMotion {
     },
 }
 
+pub const PREVIEW_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub struct Preview {
     pub window: Window,
     sources: Vec<HWND>,
     cards: Vec<PreviewCard>,
     frame: Option<PreviewFrame>,
     spare_frame: Option<PreviewFrame>,
+    hidden_since: Option<Instant>,
     thumbnails: Vec<Thumbnail>,
     app_icon: Option<Icon>,
     app_title: Vec<u16>,
@@ -652,6 +655,7 @@ impl Preview {
             cards: Vec::with_capacity(5),
             frame: None,
             spare_frame: None,
+            hidden_since: None,
             thumbnails: Vec::with_capacity(PREVIEW_THUMBNAIL_CACHE_SIZE),
             app_icon: None,
             app_title: Vec::new(),
@@ -823,6 +827,7 @@ impl Preview {
         self.page_size =
             (((available + PREVIEW_GAP) / (PREVIEW_CARD_WIDTH + PREVIEW_GAP)) as usize).clamp(1, 5);
         self.view = Some((anchor, work, dpi));
+        self.hidden_since = None;
         if self.render_page().is_err() {
             self.hide();
             self.spare_frame = None;
@@ -1343,6 +1348,17 @@ impl Preview {
         let _ = unsafe { ShowWindow(self.window.0, SW_HIDE) };
         self.spare_frame = self.frame.take().or_else(|| self.spare_frame.take());
         self.clear_contents();
+        self.hidden_since.get_or_insert_with(Instant::now);
+    }
+
+    pub fn expire_cache(&mut self, now: Instant) {
+        if self.frame.is_none()
+            && self.hidden_since.is_some_and(|t| now.saturating_duration_since(t) >= PREVIEW_CACHE_TTL)
+        {
+            self.spare_frame = None;
+            self.thumbnails.clear();
+            self.hidden_since = None;
+        }
     }
 
     fn clear_contents(&mut self) {

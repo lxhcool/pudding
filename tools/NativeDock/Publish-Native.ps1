@@ -59,8 +59,10 @@ public static class PuddingExecutableResources {
         uint high = ((uint)parsed.Major << 16) | (uint)parsed.Minor;
         uint low = (uint)parsed.Build << 16;
         var fields = new Dictionary<string, string> {
-            {"FileDescription", "Pudding"}, {"FileVersion", version},
-            {"InternalName", "Pudding"}, {"OriginalFilename", "Pudding.exe"},
+            {"CompanyName", "Pudding"},
+            {"FileDescription", "Pudding Desktop Dock"}, {"FileVersion", version},
+            {"InternalName", "Pudding"}, {"LegalCopyright", "Copyright (C) Pudding Contributors"},
+            {"OriginalFilename", "Pudding.exe"},
             {"ProductName", "Pudding"}, {"ProductVersion", version}
         };
         var strings = new List<byte[]>();
@@ -138,7 +140,9 @@ $exe = Join-Path $publish 'Pudding.exe'
 $staged = Join-Path $publish ('Pudding-' + [guid]::NewGuid().ToString('N') + '.exe')
 try {
     Copy-Item -LiteralPath $binaryPath -Destination $staged
-    [PuddingExecutableResources]::Stamp($staged, (Join-Path $project 'assets\Pudding.ico'), $Version)
+    if ([Diagnostics.FileVersionInfo]::GetVersionInfo($staged).ProductVersion -ne $Version) {
+        [PuddingExecutableResources]::Stamp($staged, (Join-Path $project 'assets\Pudding.ico'), $Version)
+    }
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($staged).ProductVersion -ne $Version) {
         throw 'The packaged executable has incorrect version metadata.'
     }

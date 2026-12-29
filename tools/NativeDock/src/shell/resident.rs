@@ -1,4 +1,8 @@
-use super::{App, absolute_executable, pin_launch_image, shell_item_string};
+use super::{
+    App,
+    identity::{dingtalk_root, image, is_resident, runtime_alias, same_app_pin},
+    shell_item_string,
+};
 use crate::tray_overflow::PIN_PREFIX;
 use std::{
     collections::HashMap,
@@ -48,21 +52,18 @@ pub(super) fn product(path: &str) -> Option<Product> {
     value
 }
 
-pub(crate) fn image(app: &App) -> Option<&str> {
-    app.image_path
-        .as_deref()
-        .filter(|p| absolute_executable(p))
-        .or_else(|| pin_launch_image(app))
-}
-
-pub(crate) fn is_resident(app: &App) -> bool {
-    app.background || app.id.starts_with(PIN_PREFIX)
-}
-
 pub(crate) fn same_install(a: &str, b: &str) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
+    // Do not let product metadata override an explicit client boundary.
+    if dingtalk_root(a).is_some() || dingtalk_root(b).is_some() {
+        return runtime_alias(a, b);
+    }
+    same_product(a, b)
+}
+
+pub(super) fn same_product(a: &str, b: &str) -> bool {
     let a = a.to_lowercase();
     let b = b.to_lowercase();
     let (Some(left), Some(right)) = (Path::new(&a).parent(), Path::new(&b).parent()) else {
@@ -98,7 +99,7 @@ pub(crate) fn same_install(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn same_pin(a: &App, b: &App) -> bool {
-    if a.id.eq_ignore_ascii_case(&b.id) {
+    if same_app_pin(a, b) {
         return true;
     }
     // Distinct tray commands can belong to separate accounts in the same executable.
@@ -122,6 +123,35 @@ mod tests {
         Com::CoCreateGuid,
         WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
     };
+
+    #[test]
+    fn launcher_aliases_require_known_images_and_the_same_installation() {
+        let launcher = r"D:\Apps\DingDing\DingtalkLauncher.exe";
+        let pin = App::new("launcher", "钉钉", launcher);
+        for path in [
+            r"d:\apps\dingding\MAIN\Current\DingTalk.exe",
+            r"D:\Apps\DingDing\main\current_new\DingTalk.exe",
+            r"D:\Apps\DingDing\8.2.13.260209001\DingTalk.exe",
+            r"D:\Apps\DingDing\DingTalk.exe",
+        ] {
+            let client = App::new(path, "DingTalk", path);
+            assert!(same_pin(&pin, &client));
+            assert!(same_app_pin(&client, &pin));
+        }
+        for path in [
+            r"E:\Apps\DingDing\main\current\DingTalk.exe",
+            r"D:\Apps\DingDing\Other\DingTalk.exe",
+            r"D:\Apps\DingDing\main\current\DingTalkHelper.exe",
+            r"D:\Apps\DingDing\Updater.exe",
+            "DingTalk.exe",
+        ] {
+            assert!(!runtime_alias(launcher, path));
+            assert!(!same_pin(&pin, &App::new(path, "钉钉", path)));
+        }
+        let mut shortcut = App::new("profile", "钉钉", r"D:\Work.lnk");
+        shortcut.image_path = Some(r"D:\Apps\DingDing\main\current\DingTalk.exe".into());
+        assert!(!same_pin(&pin, &shortcut));
+    }
 
     #[test]
     fn matches_separate_binaries_of_one_product_only_within_its_install() {
