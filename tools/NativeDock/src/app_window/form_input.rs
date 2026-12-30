@@ -68,6 +68,9 @@ impl AppWindow {
                 self.state.input = Some(fields[(i + step) % fields.len()]);
             }
         } else if key != 27 {
+            if field == Some(Field::DockDateFormat) {
+                return self.action(Hit::ApplyDateFormat, model);
+            }
             let cmd = if field == Some(Field::City) && key == 13 {
                 FormAction::SearchCity
             } else if field == Some(Field::Filter) {
@@ -89,7 +92,12 @@ impl AppWindow {
         let n = unsafe { GetWindowTextW(hwnd, &mut buf) }.max(0) as usize;
         let value = String::from_utf16_lossy(&buf[..n]).replace("\r\n", "\n");
         let f = input.field;
-        if f == Field::Filter {
+        if f == Field::DockDateFormat {
+            if self.state.date_format_draft.as_deref() != Some(value.as_str()) {
+                self.state.date_format_draft = Some(value);
+                self.invalidate();
+            }
+        } else if f == Field::Filter {
             if self.state.widget_search != value {
                 self.state.widget_search = value;
                 if !self.state.in_category(self.state.selected_card)
@@ -145,7 +153,12 @@ impl AppWindow {
             .is_none_or(|i| i.field != field || i.scale != scale)
         {
             let text = if field == Field::Filter {
-                &self.state.widget_search
+                self.state.widget_search.as_str()
+            } else if field == Field::DockDateFormat {
+                self.state
+                    .date_format_draft
+                    .as_deref()
+                    .unwrap_or(crate::appearance::DEFAULT_DATE_FORMAT)
             } else {
                 self.state.editor.as_ref().unwrap().value(field)
             };

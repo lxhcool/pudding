@@ -1,5 +1,19 @@
 [
   {
+    "version": "0.1.443",
+    "date": "2026-12-30",
+    "notes": [
+      "重构快捷控制面板为极简轻量化布局：顶部直接放置灯具与声音扁平胶囊进度条，支持拖动或滚轮调节亮度与音量，底部收拢为单行 Wi-Fi、蓝牙、深色与护眼快捷栏。",
+      "统一弹窗为低透烟熏炭黑质感，并进一步精简输入法切换与系统托盘网格排版。",
+      "新增 Dock 日期格式自定义：在「外观与动效」设置中提供多种预设与自定义格式输入（如 YYYY/MM/DD 周W、M月d日 周W 等），并支持实时预览。"
+    ],
+    "notes_en": [
+      "Redesigned Quick Controls into a lightweight minimalist layout with flat capsule sliders on top for direct lamp brightness and volume control (drag or scroll) and a compact single-row toolbar below for Wi-Fi, Bluetooth, Dark mode, and Night Light.",
+      "Refined popup surfaces to a calmer, lower-transparency smoked charcoal tone and streamlined the input method switcher and tray overflow grid.",
+      "Added customizable Dock date formats in Appearance settings with built-in presets, custom pattern tokens (such as YYYY/MM/DD 周W), and live preview."
+    ]
+  },
+  {
     "version": "0.1.442",
     "date": "2026-12-29",
     "notes": [

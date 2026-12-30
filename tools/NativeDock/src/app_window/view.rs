@@ -986,7 +986,8 @@ impl Paint<'_> {
         let surface_top = y + 172.;
         let controls_top = surface_top + 84.;
         let wave_top = controls_top + 204.;
-        let scroll = self.page_scroll(wave_top + 168.);
+        let date_top = wave_top + 184.;
+        let scroll = self.page_scroll(date_top + 184.);
         let y = y - scroll;
         let stage = [x, y, r, y + 156.];
         self.frame.stage.set(Some(stage));
@@ -1241,6 +1242,99 @@ impl Paint<'_> {
             model.settings.preferences.wave_color_from_cover,
             Hit::WaveColorFromCover,
             true,
+        );
+
+        let date_y = date_top - scroll;
+        self.card([x, date_y, r, date_y + 184.]);
+        let saved_fmt = model.settings.preferences.dock_date_format();
+        let active_fmt = self
+            .state
+            .date_format_draft
+            .as_deref()
+            .unwrap_or(saved_fmt);
+        let now = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        let preview_text = format!(
+            "预览：{}",
+            crate::appearance::format_dock_date(active_fmt, now)
+        );
+        self.text(
+            "Dock 日期格式",
+            [x + 20., date_y + 14., r - 210., date_y + 38.],
+            2,
+            self.c.text,
+        );
+        let preview_box = [r - 204., date_y + 13., r - 20., date_y + 38.];
+        self.box_(preview_box, 6., self.c.elevated, self.c.border);
+        self.center(&preview_text, preview_box, 1, self.c.accent);
+
+        let preset_cols = 3usize;
+        let preset_gap = 8.0f32;
+        let preset_w =
+            ((r - x - 40. - preset_gap * (preset_cols - 1) as f32) / preset_cols as f32).max(90.);
+        for (i, &preset) in crate::appearance::DATE_FORMAT_PRESETS.iter().enumerate() {
+            let row = i / preset_cols;
+            let col = i % preset_cols;
+            let l = x + 20. + col as f32 * (preset_w + preset_gap);
+            let t = date_y + 48. + row as f32 * 34.;
+            let label = crate::appearance::format_dock_date(preset, now);
+            self.segment(
+                &label,
+                [l, t, l + preset_w, t + 28.],
+                Hit::DockDatePreset(i),
+                active_fmt.trim() == preset
+                    || (active_fmt.trim().is_empty()
+                        && preset == crate::appearance::DEFAULT_DATE_FORMAT),
+            );
+        }
+
+        let input_top = date_y + 120.;
+        self.text(
+            "自定义格式",
+            [x + 20., input_top, x + 92., input_top + 32.],
+            1,
+            self.c.text,
+        );
+        let input_rect = [x + 96., input_top, r - 104., input_top + 32.];
+        let input_hit = Hit::Input(super::Field::DockDateFormat);
+        let focused = self.state.input == Some(super::Field::DockDateFormat);
+        self.box_(
+            input_rect,
+            7.,
+            self.c.elevated,
+            if focused {
+                self.c.accent
+            } else {
+                self.c.control_border
+            },
+        );
+        if !focused {
+            self.text(
+                active_fmt,
+                [
+                    input_rect[0] + 10.,
+                    input_rect[1],
+                    input_rect[2] - 10.,
+                    input_rect[3],
+                ],
+                0,
+                self.c.text,
+            );
+        }
+        self.focus(input_hit, input_rect);
+        self.hit(input_hit, input_rect, true);
+        let dirty = active_fmt.trim() != saved_fmt;
+        self.button(
+            "应用",
+            [r - 94., input_top, r - 20., input_top + 32.],
+            Hit::ApplyDateFormat,
+            true,
+            dirty,
+        );
+        self.text(
+            "占位符：YYYY / YY（年）  MM / M（月）  DD / D（日）  周W / 星期W / EEE（星期）",
+            [x + 20., date_y + 156., r - 20., date_y + 178.],
+            1,
+            self.c.quiet,
         );
     }
 

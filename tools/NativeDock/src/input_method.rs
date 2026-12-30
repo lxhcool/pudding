@@ -1,16 +1,10 @@
-use crate::{
-    glyphs::Glyph,
-    graphics::rgba_color,
-    popup::{self, Popup},
-};
+use crate::popup::{self, Popup};
 use std::time::Instant;
 use windows::{
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
         Globalization::{GetLocaleInfoW, LOCALE_SLOCALIZEDDISPLAYNAME},
-        Graphics::DirectWrite::{
-            DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, IDWriteTextFormat,
-        },
+        Graphics::DirectWrite::{DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, IDWriteTextFormat},
         System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
         UI::{
             Input::{
@@ -284,9 +278,9 @@ enum Hit {
     Profile(usize),
 }
 
-const PANEL_WIDTH: f32 = 204.;
+const PANEL_WIDTH: f32 = 196.;
 const PAD: f32 = 8.;
-const SEG_HEIGHT: f32 = 32.;
+const SEG_HEIGHT: f32 = 30.;
 const DIVIDER_GAP: f32 = 10.;
 const ROW_HEIGHT: f32 = 34.;
 const ROW_GAP: f32 = 2.;
@@ -314,8 +308,9 @@ pub struct Panel {
     hover: Option<Hit>,
     pressed: Option<Hit>,
     item_font: IDWriteTextFormat,
+    item_active_font: IDWriteTextFormat,
     seg_font: IDWriteTextFormat,
-    check_glyph: Glyph,
+    seg_active_font: IDWriteTextFormat,
 }
 
 impl Panel {
@@ -341,16 +336,19 @@ impl Panel {
             scale,
             Some(tint),
         )?;
-        popup.set_radius(16.);
+        popup.set_radius(14.);
         let mut centered = anchor;
         centered.x -= (PANEL_WIDTH * scale * 0.5).round() as i32;
         popup.place_above(centered, work, false);
 
         let item_font = popup::ui_font(12.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        let item_active_font = popup::ui_font(12.5, scale, DWRITE_FONT_WEIGHT_NORMAL)?;
         let seg_font = popup::ui_font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
-        unsafe { seg_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)? };
-        let check_glyph = Glyph::new(&popup.canvas, "M 5,12.5 L 10,17.5 L 19,7.5")?;
-
+        let seg_active_font = popup::ui_font(12., scale, DWRITE_FONT_WEIGHT_NORMAL)?;
+        unsafe {
+            seg_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            seg_active_font.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+        }
         let mut panel = Self {
             popup,
             target,
@@ -360,8 +358,9 @@ impl Panel {
             hover: None,
             pressed: None,
             item_font,
+            item_active_font,
             seg_font,
-            check_glyph,
+            seg_active_font,
         };
         panel.paint()?;
         Ok(Some(panel))
@@ -453,24 +452,24 @@ impl Panel {
         let muted = p.muted();
         let shade = if p.light { 0 } else { 255 };
         let soft_ink = if p.light {
-            [54, 60, 72, 232]
+            [54, 60, 72, 215]
         } else {
-            [226, 230, 238, 224]
+            [184, 192, 204, 198]
         };
-        let check_accent = if p.light {
-            [24, 152, 114, 255]
+        let dot_color = if p.light {
+            [40, 46, 56, 225]
         } else {
-            [148, 232, 200, 245]
+            [232, 238, 244, 225]
         };
         let mut y = PAD;
 
         if let Some(is_cn) = self.chinese {
             let trough = [PAD, y, PANEL_WIDTH - PAD, y + SEG_HEIGHT];
-            p.tile(trough, 10., if p.light { [0, 0, 0, 14] } else { [0, 0, 0, 52] });
+            p.tile(trough, 8., if p.light { [0, 0, 0, 10] } else { [255, 255, 255, 8] });
             let mid = PANEL_WIDTH * 0.5;
             let modes = [
-                (true, "中文", [PAD + 3., y + 3., mid - 1.5, y + SEG_HEIGHT - 3.]),
-                (false, "英文", [mid + 1.5, y + 3., PANEL_WIDTH - PAD - 3., y + SEG_HEIGHT - 3.]),
+                (true, "中文", [PAD + 2., y + 2., mid - 1., y + SEG_HEIGHT - 2.]),
+                (false, "英文", [mid + 1., y + 2., PANEL_WIDTH - PAD - 2., y + SEG_HEIGHT - 2.]),
             ];
             for (cn_mode, label, rect) in modes {
                 let hit = Hit::Mode(cn_mode);
@@ -478,30 +477,22 @@ impl Panel {
                 let hover = self.hover == Some(hit);
                 let pressed = self.pressed == Some(hit);
                 if active {
-                    let px = p.rect(rect);
-                    let stops = if p.light {
-                        [
-                            (0., [255, 255, 255, if pressed { 225 } else { 248 }]),
-                            (1., [244, 246, 250, if pressed { 215 } else { 240 }]),
-                        ]
-                    } else {
-                        [
-                            (0., [236, 248, 244, if pressed { 30 } else if hover { 46 } else { 38 }]),
-                            (1., [236, 248, 244, if pressed { 16 } else if hover { 28 } else { 22 }]),
-                        ]
-                    };
-                    if let Ok(brush) = p.canvas.gradient(px[1], px[3], &stops) {
-                        p.canvas.fill_gradient(px, p.pixel(7.5), &brush);
-                    } else {
-                        p.tile(rect, 7.5, stops[0].1);
-                    }
-                    p.text(label, rect, ink, &self.seg_font);
+                    p.tile(
+                        rect,
+                        6.5,
+                        if p.light {
+                            [255, 255, 255, if pressed { 210 } else { 235 }]
+                        } else {
+                            [255, 255, 255, if pressed { 16 } else if hover { 26 } else { 20 }]
+                        },
+                    );
+                    p.text(label, rect, ink, &self.seg_active_font);
                 } else {
                     if hover || pressed {
                         p.tile(
                             rect,
-                            7.5,
-                            [shade, shade, shade, if pressed { 20 } else { 12 }],
+                            6.5,
+                            [shade, shade, shade, if pressed { 18 } else { 10 }],
                         );
                     }
                     p.text(
@@ -516,9 +507,9 @@ impl Panel {
             y += SEG_HEIGHT;
             if !self.profiles.is_empty() {
                 p.tile(
-                    [PAD + 6., y + 4.5, PANEL_WIDTH - PAD - 6., y + 5.5],
+                    [PAD + 4., y + 4.5, PANEL_WIDTH - PAD - 4., y + 5.25],
                     0.,
-                    [shade, shade, shade, if p.light { 12 } else { 18 }],
+                    [shade, shade, shade, if p.light { 10 } else { 14 }],
                 );
                 y += DIVIDER_GAP;
             }
@@ -532,26 +523,24 @@ impl Panel {
                 let hover = self.hover == Some(hit);
                 let pressed = self.pressed == Some(hit);
                 if pressed {
-                    p.tile(row_rect, 9., if p.light { [0, 0, 0, 24] } else { [236, 248, 244, 28] });
+                    p.tile(row_rect, 8., [shade, shade, shade, if p.light { 18 } else { 24 }]);
                 } else if hover {
-                    p.tile(row_rect, 9., if p.light { [0, 0, 0, 16] } else { [236, 248, 244, 20] });
+                    p.tile(row_rect, 8., [shade, shade, shade, if p.light { 12 } else { 18 }]);
                 } else if profile.checked {
-                    p.tile(row_rect, 9., if p.light { [0, 0, 0, 10] } else { [236, 248, 244, 14] });
+                    p.tile(row_rect, 8., [shade, shade, shade, if p.light { 9 } else { 14 }]);
                 }
                 let cy = ry + ROW_HEIGHT * 0.5;
                 p.text(
                     &profile.name,
-                    [row_rect[0] + 12., ry, row_rect[2] - 28., ry + ROW_HEIGHT],
+                    [row_rect[0] + 12., ry, row_rect[2] - 24., ry + ROW_HEIGHT],
                     if profile.checked || hover { ink } else { soft_ink },
-                    &self.item_font,
+                    if profile.checked { &self.item_active_font } else { &self.item_font },
                 );
                 if profile.checked {
-                    self.check_glyph.draw(
-                        &p.canvas,
-                        p.point([row_rect[2] - 14., cy]),
-                        p.pixel(11.5),
-                        rgba_color(check_accent),
-                        p.pixel(1.75),
+                    p.tile(
+                        [row_rect[2] - 16., cy - 2., row_rect[2] - 12., cy + 2.],
+                        2.,
+                        dot_color,
                     );
                 }
                 self.areas.push((row_rect, hit));

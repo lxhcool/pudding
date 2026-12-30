@@ -141,6 +141,8 @@ enum Hit {
     DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
+    DockDatePreset(usize),
+    ApplyDateFormat,
     Exit,
     Close,
     Minimize,
@@ -200,6 +202,7 @@ pub enum Action {
     DockSeason(Season),
     WaveStyle(u8),
     WaveColorFromCover,
+    DockDateFormat(String),
     Appearance(Controls, bool),
     Pins(Vec<App>),
 }
@@ -275,6 +278,7 @@ struct State {
     widget_tab: u8,
     widget_category: crate::desktop_clock::layout::Category,
     widget_search: String,
+    date_format_draft: Option<String>,
     editor: Option<Editor>,
     drafts: Vec<Editor>,
     input: Option<Field>,
@@ -312,6 +316,7 @@ impl State {
             widget_tab: 0,
             widget_category: crate::desktop_clock::layout::Category::All,
             widget_search: String::new(),
+            date_format_draft: None,
             editor: None,
             drafts: Vec::new(),
             input: None,
@@ -1405,7 +1410,19 @@ impl AppWindow {
                 self.state.selected_card = kind;
                 None
             }
-            Hit::Input(field) => { self.state.input = Some(field); None }
+            Hit::Input(field) => {
+                if field == Field::DockDateFormat && self.state.date_format_draft.is_none() {
+                    self.state.date_format_draft = Some(
+                        model
+                            .settings
+                            .preferences
+                            .dock_date_format()
+                            .to_string(),
+                    );
+                }
+                self.state.input = Some(field);
+                None
+            }
             Hit::Form(command) => self.form_action(command, model),
             Hit::PickApps(_)
             | Hit::ChooseApp(_)
@@ -1568,6 +1585,30 @@ impl AppWindow {
             Hit::DockSeason(season) => Some(Action::DockSeason(season)),
             Hit::WaveStyle(style) => Some(Action::WaveStyle(style)),
             Hit::WaveColorFromCover => Some(Action::WaveColorFromCover),
+            Hit::DockDatePreset(index) => {
+                if let Some(&preset) = crate::appearance::DATE_FORMAT_PRESETS.get(index) {
+                    self.state.date_format_draft = Some(preset.to_string());
+                    Some(Action::DockDateFormat(preset.to_string()))
+                } else {
+                    None
+                }
+            }
+            Hit::ApplyDateFormat => {
+                let value = self
+                    .state
+                    .date_format_draft
+                    .as_deref()
+                    .unwrap_or_else(|| model.settings.preferences.dock_date_format())
+                    .trim()
+                    .to_string();
+                let next = if value.is_empty() {
+                    crate::appearance::DEFAULT_DATE_FORMAT.to_string()
+                } else {
+                    value
+                };
+                self.state.date_format_draft = Some(next.clone());
+                Some(Action::DockDateFormat(next))
+            }
             Hit::Exit => Some(Action::Exit),
             Hit::Close => Some(Action::Close),
             Hit::Minimize | Hit::Maximize => {

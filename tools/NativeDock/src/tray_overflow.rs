@@ -390,13 +390,13 @@ pub struct Panel {
 const MAX_COLS: usize = 4;
 const MAX_ROWS: usize = 5;
 const PAGE_SIZE: usize = MAX_COLS * MAX_ROWS;
-const CELL_W: f32 = 42.;
-const CELL_H: f32 = 42.;
+const CELL_W: f32 = 44.;
+const CELL_H: f32 = 44.;
 const ICON_SIZE: f32 = 20.5;
 const ICON_MAX_SIZE: f32 = 22.5;
 const ICON_INK_SIZE: f32 = 19.;
 const GAP: f32 = 4.;
-const PAD: f32 = 8.;
+const PAD: f32 = 10.;
 const PAGE_DOTS_H: f32 = 14.;
 const EMPTY_WIDTH: f32 = 156.;
 const EMPTY_HEIGHT: f32 = 44.;
@@ -772,39 +772,17 @@ impl Panel {
                         (rect[1] + rect[3]) / 2.,
                     ];
                     if is_dragging || is_pressed || t > 0.004 {
-                        let px = p.rect(rect);
-                        let top_a = if is_dragging {
-                            if p.light { 22 } else { 30 }
-                        } else if is_pressed {
-                            if p.light { 26 } else { 36 }
+                        let a: u8 = if is_dragging || is_pressed {
+                            if p.light { 16 } else { 24 }
                         } else {
-                            ((if p.light { 18. } else { 26. }) * t).round() as u8
+                            ((if p.light { 10. } else { 16. }) * t).round() as u8
                         };
-                        let bot_a = if is_dragging {
-                            if p.light { 12 } else { 16 }
-                        } else if is_pressed {
-                            if p.light { 16 } else { 22 }
-                        } else {
-                            ((if p.light { 10. } else { 12. }) * t).round() as u8
-                        };
-                        let hl = if p.light { [0, 0, 0] } else { [236, 248, 244] };
-                        if let Ok(brush) = p.canvas.gradient(
-                            px[1],
-                            px[3],
-                            &[(0., [hl[0], hl[1], hl[2], top_a]), (1., [hl[0], hl[1], hl[2], bot_a])],
-                        ) {
-                            p.canvas.fill_gradient(px, p.pixel(11.), &brush);
-                        } else {
-                            p.tile(rect, 11., [hl[0], hl[1], hl[2], top_a]);
-                        }
-                        if is_dragging {
-                            p.stroke(rect, 11., [hl[0], hl[1], hl[2], 46]);
-                        }
+                        p.tile(rect, 10., [shade, shade, shade, a]);
                     }
                     let scale_factor = if is_pressed {
-                        0.92
+                        0.94
                     } else {
-                        1. + 0.08 * t
+                        1. + 0.06 * t
                     };
                     if !is_dragging || self.drag_image.is_none() {
                         self.paint_entry_icon(start + index, entry, center, scale_factor, &mut icon_pass);

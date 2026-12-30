@@ -20,10 +20,10 @@ use windows::{
 };
 
 pub const POPUP_GAP: f64 = 8.;
-pub const DARK_SURFACE_TINT: [u8; 4] = [14, 18, 22, 132];
+pub const DARK_SURFACE_TINT: [u8; 4] = [20, 22, 26, 214];
 pub const SPOTLIGHT_SURFACE_TINT: [u8; 4] = [24, 27, 35, 174];
-pub const PLAIN_DARK_TOP: [u8; 4] = [26, 31, 37, 244];
-pub const PLAIN_DARK_BOTTOM: [u8; 4] = [16, 20, 25, 244];
+pub const PLAIN_DARK_TOP: [u8; 4] = [28, 30, 35, 246];
+pub const PLAIN_DARK_BOTTOM: [u8; 4] = [20, 22, 26, 246];
 pub const PLAIN_DARK_BORDER: [u8; 4] = [212, 232, 228, 36];
 pub const PLAIN_LIGHT_TOP: [u8; 4] = [248, 250, 253, 246];
 pub const PLAIN_LIGHT_BOTTOM: [u8; 4] = [238, 241, 247, 246];
@@ -600,30 +600,26 @@ impl Popup {
             self.canvas.fill_gradient([0., 0., w, h], r, &brush);
             let sheen_stops = if self.light {
                 [
-                    (0., [255, 255, 255, 46]),
-                    (0.32, [255, 255, 255, 10]),
+                    (0., [255, 255, 255, 42]),
+                    (0.35, [255, 255, 255, 8]),
                     (1., [0, 0, 0, 4]),
                 ]
             } else {
                 [
-                    (0., [228, 248, 238, 12]),
-                    (0.35, [228, 248, 238, 2]),
-                    (1., [0, 0, 0, 14]),
+                    (0., [255, 255, 255, 7]),
+                    (0.3, [255, 255, 255, 0]),
+                    (1., [0, 0, 0, 10]),
                 ]
             };
             let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
             self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
             let border_stops = if self.light {
-                [
-                    (0., [255, 255, 255, 120]),
-                    (0.45, PLAIN_LIGHT_BORDER),
-                    (1., [0, 0, 0, 26]),
-                ]
+                [(0., [255, 255, 255, 130]), (0.45, [0, 0, 0, 12]), (1., [0, 0, 0, 18])]
             } else {
                 [
-                    (0., [243, 255, 249, 58]),
-                    (0.45, [191, 212, 213, 34]),
-                    (1., [230, 250, 240, 24]),
+                    (0., [255, 255, 255, 28]),
+                    (0.45, [255, 255, 255, 14]),
+                    (1., [255, 255, 255, 10]),
                 ]
             };
             let border = self.canvas.gradient(0., h, &border_stops)?;
@@ -642,33 +638,29 @@ impl Popup {
         );
         let sheen_stops = if self.light {
             [
-                (0., [255, 255, 255, 54]),
-                (0.38, [255, 255, 255, 16]),
-                (1., [255, 255, 255, 6]),
+                (0., [255, 255, 255, 42]),
+                (0.35, [255, 255, 255, 8]),
+                (1., [0, 0, 0, 4]),
             ]
         } else {
             [
-                (0., [228, 248, 238, 12]),
-                (0.35, [228, 248, 238, 2]),
-                (1., [0, 0, 0, 14]),
+                (0., [255, 255, 255, 7]),
+                (0.3, [255, 255, 255, 0]),
+                (1., [0, 0, 0, 10]),
             ]
         };
         let sheen = self.canvas.gradient(0., h, &sheen_stops)?;
         self.canvas.fill_gradient([0., 0., w, h], r, &sheen);
-        let stops = if self.light {
-            [
-                (0., [255, 255, 255, 92]),
-                (0.45, [255, 255, 255, 42]),
-                (1., [255, 255, 255, 54]),
-            ]
+        let border_stops = if self.light {
+            [(0., [255, 255, 255, 130]), (0.45, [0, 0, 0, 12]), (1., [0, 0, 0, 18])]
         } else {
             [
-                (0., [243, 255, 249, 58]),
-                (0.45, [191, 212, 213, 34]),
-                (1., [230, 250, 240, 24]),
+                (0., [255, 255, 255, 28]),
+                (0.45, [255, 255, 255, 14]),
+                (1., [255, 255, 255, 10]),
             ]
         };
-        let border = self.canvas.gradient(0., h, &stops)?;
+        let border = self.canvas.gradient(0., h, &border_stops)?;
         self.canvas.outline(
             [0.5, 0.5, w - 0.5, h - 0.5],
             (r - 0.5).max(0.),

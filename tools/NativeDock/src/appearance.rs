@@ -3,7 +3,127 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use windows::Win32::System::{Com::CoCreateGuid, SystemInformation::GetLocalTime};
+use windows::Win32::{
+    Foundation::SYSTEMTIME,
+    System::{Com::CoCreateGuid, SystemInformation::GetLocalTime},
+};
+
+pub const DEFAULT_DATE_FORMAT: &str = "M月d日 周W";
+pub const DATE_FORMAT_PRESETS: [&str; 6] = [
+    "M月d日 周W",
+    "YYYY/MM/DD",
+    "YYYY-MM-DD",
+    "MM/DD 周W",
+    "M.d 周W",
+    "MM-DD EEE",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DateFormat {
+    buf: [u8; 48],
+    len: u8,
+}
+
+impl Default for DateFormat {
+    fn default() -> Self {
+        Self {
+            buf: [0; 48],
+            len: 0,
+        }
+    }
+}
+
+impl DateFormat {
+    pub fn from_str_trunc(value: &str) -> Self {
+        let trimmed = value.trim();
+        let mut end = trimmed.len().min(48);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut buf = [0u8; 48];
+        buf[..end].copy_from_slice(&trimmed.as_bytes()[..end]);
+        Self {
+            buf,
+            len: end as u8,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        let raw = std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("");
+        if raw.trim().is_empty() {
+            DEFAULT_DATE_FORMAT
+        } else {
+            raw
+        }
+    }
+}
+
+impl Serialize for DateFormat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw = std::str::from_utf8(&self.buf[..usize::from(self.len)]).unwrap_or("");
+        serializer.serialize_str(raw)
+    }
+}
+
+impl<'de> Deserialize<'de> for DateFormat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::from_str_trunc(&s))
+    }
+}
+
+pub fn format_dock_date(pattern: &str, time: SYSTEMTIME) -> String {
+    let pattern = pattern.trim();
+    let pattern = if pattern.is_empty() {
+        DEFAULT_DATE_FORMAT
+    } else {
+        pattern
+    };
+    const CN_WEEK: [&str; 7] = ["日", "一", "二", "三", "四", "五", "六"];
+    const EN_WEEK: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let dow = (time.wDayOfWeek as usize).min(6);
+    let mut out = String::with_capacity(pattern.len() + 12);
+    let mut rest = pattern;
+    while !rest.is_empty() {
+        if rest.starts_with("YYYY") || rest.starts_with("yyyy") {
+            out.push_str(&format!("{:04}", time.wYear));
+            rest = &rest[4..];
+        } else if rest.starts_with("YY") || rest.starts_with("yy") {
+            out.push_str(&format!("{:02}", time.wYear % 100));
+            rest = &rest[2..];
+        } else if rest.starts_with("WWWW") || rest.starts_with("dddd") {
+            out.push_str("星期");
+            out.push_str(CN_WEEK[dow]);
+            rest = &rest[4..];
+        } else if rest.starts_with("WWW") || rest.starts_with("ddd") {
+            out.push('周');
+            out.push_str(CN_WEEK[dow]);
+            rest = &rest[3..];
+        } else if rest.starts_with("EEE") {
+            out.push_str(EN_WEEK[dow]);
+            rest = &rest[3..];
+        } else if rest.starts_with("MM") {
+            out.push_str(&format!("{:02}", time.wMonth));
+            rest = &rest[2..];
+        } else if rest.starts_with('M') {
+            out.push_str(&time.wMonth.to_string());
+            rest = &rest[1..];
+        } else if rest.starts_with("DD") || rest.starts_with("dd") {
+            out.push_str(&format!("{:02}", time.wDay));
+            rest = &rest[2..];
+        } else if rest.starts_with('D') || rest.starts_with('d') {
+            out.push_str(&time.wDay.to_string());
+            rest = &rest[1..];
+        } else if rest.starts_with('W') {
+            out.push_str(CN_WEEK[dow]);
+            rest = &rest[1..];
+        } else if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
 
 pub const BASE_ICON_SIZE: f64 = 32.;
 const MAX_DOCK_SCALE: f64 = 1.5;
@@ -196,6 +316,8 @@ pub struct Preferences {
     pub wave_style: u8,
     #[serde(alias = "waveColorFromCover")]
     pub wave_color_from_cover: bool,
+    #[serde(alias = "dockDateFormat")]
+    pub dock_date_format: DateFormat,
 }
 
 impl Default for Preferences {
@@ -220,6 +342,7 @@ impl Default for Preferences {
             quick_controls: 203,
             wave_style: 0,
             wave_color_from_cover: false,
+            dock_date_format: DateFormat::default(),
         }
     }
 }
@@ -232,6 +355,10 @@ impl Preferences {
             } else {
                 Season::Auto
             })
+    }
+
+    pub fn dock_date_format(&self) -> &str {
+        self.dock_date_format.as_str()
     }
 }
 
@@ -573,5 +700,27 @@ mod tests {
             parse::<Preferences>(r#"{"showRecycleBin":false,"showMusicPlayer":true}"#).unwrap();
         assert!(!camel.show_recycle_bin);
         assert!(camel.show_music_player);
+    }
+
+    #[test]
+    fn custom_dock_date_format_renders_tokens_and_roundtrips() {
+        let sample = super::SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 3,
+            wDayOfWeek: 1,
+            wDay: 5,
+            ..Default::default()
+        };
+        assert_eq!(super::format_dock_date("", sample), "3月5日 周一");
+        assert_eq!(super::format_dock_date("M月d日 周W", sample), "3月5日 周一");
+        assert_eq!(super::format_dock_date("YYYY/MM/DD", sample), "2026/03/05");
+        assert_eq!(super::format_dock_date("YY-M-D EEE", sample), "26-3-5 Mon");
+        assert_eq!(super::format_dock_date("MM.DD WWWW", sample), "03.05 星期一");
+        assert_eq!(super::format_dock_date("MM/DD WWW", sample), "03/05 周一");
+
+        let parsed = parse::<Preferences>(r#"{"DockDateFormat":"YYYY-MM-DD"}"#).unwrap();
+        assert_eq!(parsed.dock_date_format(), "YYYY-MM-DD");
+        let defaults = parse::<Preferences>("{}").unwrap();
+        assert_eq!(defaults.dock_date_format(), super::DEFAULT_DATE_FORMAT);
     }
 }

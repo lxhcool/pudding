@@ -166,6 +166,43 @@ impl Cards {
         }
     }
 
+    pub fn adjust_brightness_ratio(&self, key: usize, ratio: f32) {
+        let Some((lamp, _)) = self.rows.iter().find(|(lamp, _)| lamp.key == key) else {
+            return;
+        };
+        let Some(s) = lamp.view().snapshot else {
+            return;
+        };
+        let Some(prop) = s.writable("brightness") else {
+            return;
+        };
+        let span = prop.maximum.saturating_sub(prop.minimum);
+        let step = prop.step.max(1);
+        let value = prop.minimum
+            + ((ratio.clamp(0., 1.) * span as f32 / step as f32).round() as u32 * step).min(span);
+        if s.power() == Some(false) && value > 0 {
+            lamp.change(Change::Power(true));
+        }
+        lamp.change(Change::Brightness(value));
+    }
+
+    pub fn nudge_brightness(&self, key: usize, delta_percent: f32) {
+        let Some((lamp, _)) = self.rows.iter().find(|(lamp, _)| lamp.key == key) else {
+            return;
+        };
+        let Some(s) = lamp.view().snapshot else {
+            return;
+        };
+        let Some(prop) = s.writable("brightness") else {
+            return;
+        };
+        let span = prop.maximum.saturating_sub(prop.minimum).max(1) as f32;
+        let current = s.number("brightness").unwrap_or(prop.minimum);
+        let current_ratio = current.saturating_sub(prop.minimum) as f32 / span;
+        let next_ratio = (current_ratio + delta_percent).clamp(0., 1.);
+        self.adjust_brightness_ratio(key, next_ratio);
+    }
+
     pub fn adjust(&self, key: usize, action: Action, x: f32, p: &Popup) {
         let Some((index, (lamp, _))) = self
             .visible_rows()

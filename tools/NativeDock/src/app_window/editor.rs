@@ -25,6 +25,7 @@ pub const ROWS: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Filter,
+    DockDateFormat,
     Font,
     GlobalFont,
     FontSearch,
@@ -59,6 +60,7 @@ impl Field {
     pub fn limit(self) -> usize {
         match self {
             Self::Date => 10,
+            Self::DockDateFormat => 48,
             Self::Start | Self::End => 5,
             Self::Pay => 2,
             Self::Minutes => 6,
@@ -182,7 +184,7 @@ impl Editor {
         use Field::*;
         let d = &self.draft;
         match f {
-            Filter => "",
+            Filter | DockDateFormat => "",
             Font => &self.font,
             GlobalFont => &d.font,
             FontSearch => &self.font_search,
@@ -220,7 +222,7 @@ impl Editor {
         let d = &mut self.draft;
         self.message = None;
         match f {
-            Filter => return,
+            Filter | DockDateFormat => return,
             Font => self.font = text,
             GlobalFont => d.font = text,
             FontSearch => {

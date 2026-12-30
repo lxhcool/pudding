@@ -84,7 +84,7 @@ const INPUT_BUTTON_RIGHT: f64 = INPUT_BUTTON_LEFT + STATUS_BUTTON_SIZE;
 const INPUT_WIDTH: f64 = 38.;
 const QUICK_WIDTH: f64 = 62.;
 const CLOCK_GAP: f64 = 12.;
-const CLOCK_WIDTH: f64 = 86.;
+const CLOCK_WIDTH: f64 = 96.;
 const DESKTOP_GAP: f64 = 8.;
 const SHOW_DESKTOP_WIDTH: f64 = 16.;
 const BASE_STRIP_WIDTH: f64 = TRAY_WIDTH
@@ -222,7 +222,7 @@ struct Status {
 }
 
 impl Status {
-    fn read(time: SYSTEMTIME) -> Self {
+    fn read(time: SYSTEMTIME, date_format: &str) -> Self {
         let connected = |profile: &windows::Networking::Connectivity::ConnectionProfile| {
             profile
                 .GetNetworkConnectivityLevel()
@@ -250,12 +250,7 @@ impl Status {
             network,
             muted: mute().unwrap_or(false),
             time: format!("{:02}:{:02}:{:02}", time.wHour, time.wMinute, time.wSecond),
-            date: format!(
-                "{}月{}日 周{}",
-                time.wMonth,
-                time.wDay,
-                ["日", "一", "二", "三", "四", "五", "六"][time.wDayOfWeek as usize]
-            ),
+            date: crate::appearance::format_dock_date(date_format, time),
         }
     }
 }
@@ -1151,6 +1146,7 @@ impl Dock {
             (options.data_dir.is_some() || options.native_app || mirror.is_some()) && options.duration.is_none();
         let pin_prune = (editable && mirror.is_none() && !settings.pins.is_empty())
             .then(|| shell::missing_pins(settings.pins.clone()));
+        let initial_date_format = settings.preferences.dock_date_format;
         let mut dock = Self {
             mirror:mirror.clone(),info:Default::default(),scene:Default::default(),hotkey:Default::default(),
             instance,
@@ -1193,7 +1189,7 @@ impl Dock {
             auto_hide_revealed: true,
             window_mode: WindowMode::Windowed,
             maximized_scan: None,
-            status: Status::read(unsafe { GetLocalTime() }),
+            status: Status::read(unsafe { GetLocalTime() }, initial_date_format.as_str()),
             hover: vec![Hover::default(); count],
             slots: Vec::with_capacity(count),
             resting_slots: Vec::with_capacity(count),
@@ -1975,6 +1971,7 @@ impl Dock {
         let pins = self.settings.pins.clone();
         let wallpaper = self.settings.preferences.show_wallpaper_engine;
         let recycle_bin = self.settings.preferences.show_recycle_bin;
+        let date_format = self.settings.preferences.dock_date_format;
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         self.window_scan = Some(receive);
         std::thread::spawn(move || {
@@ -1984,7 +1981,7 @@ impl Dock {
             if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok() {
                 let started = Instant::now();
                 let tiles = shell::tiles(&pins, wallpaper, recycle_bin);
-                let status = Status::read(unsafe { GetLocalTime() });
+                let status = Status::read(unsafe { GetLocalTime() }, date_format.as_str());
                 unsafe { RoUninitialize() };
                 let _ = send.send(WindowScan {
                     started,
@@ -2042,7 +2039,10 @@ impl Dock {
                     self.settings.preferences.show_wallpaper_engine,
                     self.settings.preferences.show_recycle_bin,
                 ),
-                Status::read(unsafe { GetLocalTime() }),
+                Status::read(
+                    unsafe { GetLocalTime() },
+                    self.settings.preferences.dock_date_format(),
+                ),
             )
         };
         if let Some(window) = &self.main_window
@@ -2993,6 +2993,22 @@ impl Dock {
                     .set_preference("WaveColorFromCover", next.into())
                     .is_ok();
                 self.settings_message = (!saved).then_some(("未能保存频谱取色设置。", true));
+            }
+            Action::DockDateFormat(format) => {
+                let normalized = crate::appearance::DateFormat::from_str_trunc(&format);
+                let saved = self
+                    .settings
+                    .set_preference("DockDateFormat", serde_json::json!(normalized))
+                    .is_ok();
+                self.settings_message = Some(if saved {
+                    ("日期格式已更新", false)
+                } else {
+                    ("未能保存日期格式设置。", true)
+                });
+                self.status.date = crate::appearance::format_dock_date(
+                    self.settings.preferences.dock_date_format(),
+                    unsafe { GetLocalTime() },
+                );
             }
             Action::Appearance(controls, commit) => {
                 return self.adjust_appearance(controls, commit);
